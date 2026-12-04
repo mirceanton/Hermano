@@ -107,6 +107,8 @@ describe("effectiveOidcConfig", () => {
       clientId: "hermano-db",
       clientSecret: "db-secret",
       redirectUrl: `${config.webBaseUrl}/auth/callback`,
+      requiredGroup: null,
+      groupsClaim: "groups",
     });
   });
 

@@ -88,3 +88,33 @@ export function consumePendingAuth(state: string): Omit<PendingAuth, "createdAt"
   if (Date.now() - entry.createdAt > PENDING_AUTH_TTL_MS) return null;
   return entry;
 }
+
+function readClaim(claims: Record<string, unknown>, path: string): unknown {
+  if (path in claims) return claims[path];
+  // Fall back to a dotted path for nested claims, e.g. Keycloak's
+  // "resource_access.<clientId>.roles".
+  let current: unknown = claims;
+  for (const key of path.split(".")) {
+    if (typeof current !== "object" || current === null || !(key in current)) return undefined;
+    current = (current as Record<string, unknown>)[key];
+  }
+  return current;
+}
+
+/**
+ * Whether the token claims satisfy OIDC_REQUIRED_GROUP. Always true when no
+ * group is required. The claim may be a string array or a single string; a
+ * leading "/" is ignored on both sides since Keycloak's group mapper emits
+ * full paths ("/ai") unless "Full group path" is turned off.
+ */
+export function isUserAllowed(
+  claims: Record<string, unknown>,
+  oidcConfig: Pick<OidcConfig, "requiredGroup" | "groupsClaim">,
+): boolean {
+  if (!oidcConfig.requiredGroup) return true;
+  const value = readClaim(claims, oidcConfig.groupsClaim);
+  const values = Array.isArray(value) ? value : [value];
+  const normalize = (v: string) => v.replace(/^\//, "");
+  const required = normalize(oidcConfig.requiredGroup);
+  return values.some((v) => typeof v === "string" && normalize(v) === required);
+}

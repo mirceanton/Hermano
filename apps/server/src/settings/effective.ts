@@ -64,6 +64,8 @@ export function effectiveOidcConfig(config: Config, settings: SettingsRow): Oidc
       clientId: settings.oidcClientId,
       clientSecret: settings.oidcClientSecret,
       redirectUrl: settings.oidcRedirectUrl || `${effectivePublicUrl(config, settings)}/auth/callback`,
+      requiredGroup: null,
+      groupsClaim: "groups",
     };
   }
 

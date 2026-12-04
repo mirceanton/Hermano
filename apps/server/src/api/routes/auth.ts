@@ -3,7 +3,7 @@ import type { FastifyInstance } from "fastify";
 import type { AuthMe } from "@hermano/shared";
 import { SESSION_COOKIE_NAME } from "../../auth/constants.js";
 import { readSessionCookie } from "../../auth/cookie.js";
-import { consumePendingAuth, createPendingAuth, getOidcClient } from "../../auth/oidc.js";
+import { consumePendingAuth, createPendingAuth, getOidcClient, isUserAllowed } from "../../auth/oidc.js";
 import { createSession, deleteSession, ensureLocalOwner, upsertOidcUser } from "../../auth/session.js";
 import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
@@ -73,6 +73,14 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient, config: C
       const claims = tokens.claims();
       if (!claims?.sub) {
         throw new Error("ID token missing sub claim");
+      }
+
+      if (!isUserAllowed(claims, oidcConfig)) {
+        request.log.warn(
+          { sub: claims.sub, claim: oidcConfig.groupsClaim },
+          "OIDC login rejected: required group missing from token claims",
+        );
+        return reply.code(403).send({ error: "forbidden: your account is not a member of the required group" });
       }
 
       const user = upsertOidcUser(db, {
