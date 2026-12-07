@@ -1,6 +1,6 @@
 [tools]
 node = "26.14.0"
-"aqua:pnpm/pnpm" = "12.26.0"
+"aqua:pnpm/pnpm" = "12.27.0"
 
 # CI Tools
 "aqua:rhysd/actionlint" = "1"
