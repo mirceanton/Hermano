@@ -1,13 +1,13 @@
-import type { HermesProfile, SettingsResponse } from "@hermano/shared"
+import type { Agent, SettingsResponse } from "@hermano/shared"
 import { Pencil, Plus, Trash2 } from "lucide-react"
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react"
-import { ProfileDialog } from "@/components/profile-dialog"
+import { AgentDialog } from "@/components/agent-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
-import { useDeleteProfile, useProfiles, useSettings, useUpdateSettings } from "@/lib/queries"
+import { useAgents, useDeleteAgent, useSettings, useUpdateAgent, useUpdateSettings } from "@/lib/queries"
 
 function EnvCaption({ envVar }: { envVar: string }) {
   return (
@@ -145,24 +145,18 @@ function GeneralSection({ general }: { general: SettingsResponse["general"] }) {
   )
 }
 
-function AgentSection({ agent }: { agent: SettingsResponse["agent"] }) {
+function DispatchSection({ agent }: { agent: SettingsResponse["agent"] }) {
   const idPrefix = useId()
   const updateSettings = useUpdateSettings()
 
-  const [agentUrl, setAgentUrl] = useState(agent.agentUrl.value)
   const [dispatchTimeoutMs, setDispatchTimeoutMs] = useState(String(agent.dispatchTimeoutMs.value))
   const [pollIntervalMs, setPollIntervalMs] = useState(String(agent.pollIntervalMs.value))
-  const [apiKeyInput, setApiKeyInput] = useState("")
-  const [clearApiKey, setClearApiKey] = useState(false)
   const [saved, setSaved] = useState(false)
 
   useEffect(() => {
-    setAgentUrl(agent.agentUrl.value)
     setDispatchTimeoutMs(String(agent.dispatchTimeoutMs.value))
     setPollIntervalMs(String(agent.pollIntervalMs.value))
-    setApiKeyInput("")
-    setClearApiKey(false)
-  }, [agent.agentUrl.value, agent.dispatchTimeoutMs.value, agent.pollIntervalMs.value])
+  }, [agent.dispatchTimeoutMs.value, agent.pollIntervalMs.value])
 
   function markDirty() {
     setSaved(false)
@@ -172,11 +166,8 @@ function AgentSection({ agent }: { agent: SettingsResponse["agent"] }) {
     e.preventDefault()
     updateSettings.mutate(
       {
-        ...(!agent.agentUrl.locked && { hermesAgentUrl: agentUrl }),
-        ...(!agent.agentApiKeyLocked && clearApiKey && { hermesAgentApiKey: null }),
-        ...(!agent.agentApiKeyLocked && !clearApiKey && apiKeyInput && { hermesAgentApiKey: apiKeyInput }),
-        ...(!agent.dispatchTimeoutMs.locked && { hermesDispatchTimeoutMs: Number(dispatchTimeoutMs) }),
-        ...(!agent.pollIntervalMs.locked && { hermesPollIntervalMs: Number(pollIntervalMs) }),
+        ...(!agent.dispatchTimeoutMs.locked && { dispatchTimeoutMs: Number(dispatchTimeoutMs) }),
+        ...(!agent.pollIntervalMs.locked && { pollIntervalMs: Number(pollIntervalMs) }),
       },
       { onSuccess: () => setSaved(true) },
     )
@@ -185,48 +176,11 @@ function AgentSection({ agent }: { agent: SettingsResponse["agent"] }) {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Agent</CardTitle>
-        <CardDescription>
-          Where and how alerts get dispatched to an A2A agent for investigation. This is the <strong>default</strong> endpoint — used by every
-          rule that doesn't route to one of the profiles below. The timeouts here apply to all profiles.
-        </CardDescription>
+        <CardTitle>Dispatch</CardTitle>
+        <CardDescription>How long Hermano waits for an agent's task to finish, and how often it checks on it. These apply to every agent.</CardDescription>
       </CardHeader>
       <CardContent>
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          <Field label="Agent card URL" htmlFor={`${idPrefix}-url`} caption={agent.agentUrl.locked ? <EnvCaption envVar="HERMANO_AGENT_URL" /> : undefined}>
-            <Input
-              id={`${idPrefix}-url`}
-              type="url"
-              disabled={agent.agentUrl.locked}
-              value={agentUrl}
-              onChange={(e) => {
-                setAgentUrl(e.target.value)
-                markDirty()
-              }}
-              placeholder="http://agent.example.svc.cluster.local:8080/.well-known/agent-card.json"
-            />
-          </Field>
-
-          <SecretField
-            id={`${idPrefix}-key`}
-            label="API Key"
-            isSet={agent.agentApiKeySet}
-            locked={agent.agentApiKeyLocked}
-            envVar="HERMANO_AGENT_TOKEN"
-            value={apiKeyInput}
-            clearing={clearApiKey}
-            onChange={(v) => {
-              setApiKeyInput(v)
-              setClearApiKey(false)
-              markDirty()
-            }}
-            onClear={() => {
-              setClearApiKey(true)
-              setApiKeyInput("")
-              markDirty()
-            }}
-          />
-
           <div className="grid grid-cols-2 gap-4">
             <Field
               label="Dispatch timeout (ms)"
@@ -278,63 +232,94 @@ function AgentSection({ agent }: { agent: SettingsResponse["agent"] }) {
   )
 }
 
-function ProfilesSection() {
-  const { data: profiles, isPending } = useProfiles()
-  const deleteProfile = useDeleteProfile()
-  const [editing, setEditing] = useState<HermesProfile | "new" | null>(null)
+function authSummary(auth: Agent["auth"]): string {
+  if (auth.type === "bearer") return "Bearer token"
+  if (auth.type === "headers") return `Headers: ${auth.headerNames.join(", ")}`
+  return "None"
+}
+
+function AgentsSection() {
+  const { data: agents, isPending } = useAgents()
+  const updateAgent = useUpdateAgent()
+  const deleteAgent = useDeleteAgent()
+  const [editing, setEditing] = useState<Agent | "new" | null>(null)
+  const hasEnvAgent = agents?.some((agent) => agent.isEnv) ?? false
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Agent Profiles</CardTitle>
+        <CardTitle>Agents</CardTitle>
         <CardDescription>
-          Additional A2A agents — e.g. one per kind of task — that individual delegation rules can route to instead of the default
-          above. Each is identified by the URL of its agent card.
+          A2A agents that alerts are delegated to, each identified by the URL of its agent card. Exactly one is the <strong>default</strong>:
+          it handles rules that don't pick an agent, and manual delegations.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
         {isPending && <Skeleton className="h-10" />}
 
-        {profiles && profiles.length === 0 && (
-          <p className="text-sm text-muted-foreground">No profiles yet — every rule uses the default endpoint.</p>
+        {agents && agents.length === 0 && (
+          <p className="text-sm text-muted-foreground">
+            No agents yet — alerts that match a rule will fail to dispatch until you add one (or set{" "}
+            <code className="rounded bg-muted px-1 py-0.5">HERMANO_AGENT_URL</code>).
+          </p>
         )}
 
-        {profiles && profiles.length > 0 && (
+        {agents && agents.length > 0 && (
           <div className="overflow-x-auto rounded-xl border">
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b bg-muted/50 text-left text-xs text-muted-foreground uppercase">
                   <th className="px-3 py-2 font-medium">Name</th>
                   <th className="px-3 py-2 font-medium">Agent card URL</th>
-                  <th className="px-3 py-2 font-medium">Token</th>
+                  <th className="px-3 py-2 font-medium">Auth</th>
                   <th className="px-3 py-2 font-medium"></th>
                 </tr>
               </thead>
               <tbody>
-                {profiles.map((profile) => (
-                  <tr key={profile.id} className="border-b last:border-b-0">
-                    <td className="px-3 py-2 font-medium">{profile.name}</td>
-                    <td className="px-3 py-2 break-all text-muted-foreground">{profile.url}</td>
-                    <td className="px-3 py-2">
-                      <Badge variant={profile.apiKeySet ? "default" : "outline"}>{profile.apiKeySet ? "set" : "none"}</Badge>
-                    </td>
-                    <td className="px-3 py-2">
-                      <div className="flex justify-end gap-1">
-                        <Button variant="secondary" size="icon-sm" aria-label={`Edit ${profile.name}`} onClick={() => setEditing(profile)}>
-                          <Pencil className="size-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          aria-label={`Delete ${profile.name}`}
-                          className="text-destructive hover:bg-destructive/10"
-                          onClick={() => {
-                            if (window.confirm(`Delete the "${profile.name}" profile?`)) deleteProfile.mutate(profile.id)
-                          }}
-                        >
-                          <Trash2 className="size-3.5" />
-                        </Button>
+                {agents.map((agent) => (
+                  <tr key={agent.id} className="border-b last:border-b-0">
+                    <td className="px-3 py-2 font-medium">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {agent.name}
+                        {agent.isDefault && <Badge>default</Badge>}
+                        {agent.isEnv && <Badge variant="outline">env</Badge>}
                       </div>
+                    </td>
+                    <td className="px-3 py-2 break-all text-muted-foreground">{agent.cardUrl}</td>
+                    <td className="px-3 py-2 text-muted-foreground">{authSummary(agent.auth)}</td>
+                    <td className="px-3 py-2">
+                      {agent.isEnv ? (
+                        <p className="text-right text-xs text-muted-foreground">
+                          Set via <code className="rounded bg-muted px-1 py-0.5">HERMANO_AGENT_URL</code>
+                        </p>
+                      ) : (
+                        <div className="flex justify-end gap-1">
+                          {!agent.isDefault && !hasEnvAgent && (
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              disabled={updateAgent.isPending}
+                              onClick={() => updateAgent.mutate({ id: agent.id, patch: { isDefault: true } })}
+                            >
+                              Make default
+                            </Button>
+                          )}
+                          <Button variant="secondary" size="icon-sm" aria-label={`Edit ${agent.name}`} onClick={() => setEditing(agent)}>
+                            <Pencil className="size-3.5" />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            aria-label={`Delete ${agent.name}`}
+                            className="text-destructive hover:bg-destructive/10"
+                            onClick={() => {
+                              if (window.confirm(`Delete the "${agent.name}" agent?`)) deleteAgent.mutate(agent.id)
+                            }}
+                          >
+                            <Trash2 className="size-3.5" />
+                          </Button>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -343,22 +328,23 @@ function ProfilesSection() {
           </div>
         )}
 
-        {/* e.g. "profile is still used by rule: crashloops" — a profile in use can't be deleted. */}
-        {deleteProfile.isError && <p className="text-sm text-destructive">{deleteProfile.error.message}</p>}
+        {/* e.g. "agent is still used by rule: crashloops", or "the default agent can't be deleted". */}
+        {deleteAgent.isError && <p className="text-sm text-destructive">{deleteAgent.error.message}</p>}
+        {updateAgent.isError && <p className="text-sm text-destructive">{updateAgent.error.message}</p>}
 
         <div>
           <Button type="button" variant="outline" onClick={() => setEditing("new")}>
-            <Plus className="size-4" /> Add profile
+            <Plus className="size-4" /> Add agent
           </Button>
         </div>
       </CardContent>
 
       {editing && (
-        <ProfileDialog
+        <AgentDialog
           key={editing === "new" ? "new" : editing.id}
           open
           onOpenChange={(open) => !open && setEditing(null)}
-          profile={editing === "new" ? undefined : editing}
+          agent={editing === "new" ? undefined : editing}
         />
       )}
     </Card>
@@ -637,8 +623,8 @@ export function SettingsPage() {
       {settings && (
         <div className="flex flex-col gap-6">
           <GeneralSection general={settings.general} />
-          <AgentSection agent={settings.agent} />
-          <ProfilesSection />
+          <AgentsSection />
+          <DispatchSection agent={settings.agent} />
           <PushoverSection pushover={settings.pushover} />
           <OidcSection oidc={settings.oidc} />
         </div>

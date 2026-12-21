@@ -57,6 +57,13 @@
       "when": 1791208800000,
       "tag": "0007_a2a_dispatch",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1791295200000,
+      "tag": "0008_a2a_agents",
+      "breakpoints": true
     }
   ]
 }

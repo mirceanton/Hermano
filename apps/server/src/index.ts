@@ -1,4 +1,5 @@
 import { buildApp } from "./api/app.js";
+import { syncEnvAgent } from "./agents/queries.js";
 import { initOidcClient } from "./auth/oidc.js";
 import { loadConfig, type Config } from "./config.js";
 import { createDbClient } from "./db/client.js";
@@ -12,6 +13,7 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const db = createDbClient(config.databasePath);
   runMigrations(db);
+  syncEnvAgent(db, config.envAgent);
 
   // Merge the Settings page's DB-persisted OIDC config (if any) into the
   // env-only config loadConfig() returned — env still always wins (see
@@ -41,9 +43,9 @@ async function main(): Promise<void> {
         : `OIDC auth configured (issuer: ${runtimeConfig.oidc.issuerUrl}) but discovery did not complete — login is unavailable until the next restart`,
   );
   app.log.info(
-    config.hermes.baseUrl !== ""
-      ? `A2A dispatch enabled (agent card: ${config.hermes.baseUrl})`
-      : "A2A dispatch is not configured via environment (HERMANO_AGENT_URL unset) — check the Settings page",
+    config.envAgent
+      ? `default (env) agent enabled (agent card: ${config.envAgent.cardUrl})`
+      : "no agent defined via environment (HERMANO_AGENT_URL unset) — manage agents on the Settings page",
   );
   app.log.info(
     config.alertmanager.baseUrl !== ""

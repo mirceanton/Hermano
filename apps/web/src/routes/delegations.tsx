@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
-import { formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
+import { agentNameOf, formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
 import { useDelegations } from "@/lib/queries"
 
 type StatusFilter = "all" | DelegationState | DelegationOutcome
@@ -63,7 +63,7 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
               ))}
             </div>
           )}
-          {entry.rule.profile && <p className="mt-1.5 text-sm text-muted-foreground">Agent profile: {entry.rule.profile}</p>}
+          {agentNameOf(entry.rule) && <p className="mt-1.5 text-sm text-muted-foreground">Agent: {agentNameOf(entry.rule)}</p>}
           {entry.rule.name !== "manual" && (
             <p className="mt-1 text-xs text-muted-foreground">
               Snapshotted at the time this delegation was created — the rule may have since been renamed, edited, or deleted.
@@ -176,7 +176,7 @@ export function DelegationsPage() {
                   </td>
                   <td className="px-3 py-2 text-muted-foreground">
                     {entry.rule.name === "manual" ? "Manual" : entry.rule.name}
-                    {entry.rule.profile && <div className="text-xs">→ {entry.rule.profile}</div>}
+                    {agentNameOf(entry.rule) && <div className="text-xs">→ {agentNameOf(entry.rule)}</div>}
                   </td>
                   <td className="px-3 py-2">
                     <StatusBadge state={entry.state} outcome={entry.outcome} />

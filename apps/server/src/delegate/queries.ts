@@ -10,7 +10,7 @@ import {
   type DelegationRow,
 } from "../db/schema.js";
 import type { DelegationOutcome } from "@hermano/shared";
-import { getProfile } from "../profiles/queries.js";
+import { resolveAgent } from "../agents/queries.js";
 import { matchRule } from "../rules/matcher.js";
 
 export class AlertNotFoundError extends Error {
@@ -78,10 +78,10 @@ function hasInFlightDelegation(db: DbClient, alertId: number): boolean {
  * actually dispatching the returned alert.
  *
  * It's not *caused* by a rule, but it is still *routed* by them: the agent
- * profile comes from whichever enabled rule currently matches the alert,
- * else the default endpoint. That keeps a retry of, say, an alert pinned to
- * a specialist profile from quietly landing on the default bot, and makes
- * a retry after fixing a rule's profile follow the fix.
+ * comes from whichever enabled rule currently matches the alert, else the
+ * default agent. That keeps a retry of, say, an alert pinned to a specialist
+ * agent from quietly landing on the default bot, and makes a retry after
+ * fixing a rule's agent follow the fix.
  */
 export function markManualDelegation(db: DbClient, alertId: number): AlertRow {
   const alert = db
@@ -93,14 +93,14 @@ export function markManualDelegation(db: DbClient, alertId: number): AlertRow {
   if (hasInFlightDelegation(db, alertId)) throw new DelegationInFlightError();
 
   const rule = matchRule(alert.labels, db.select().from(delegationRules).where(eq(delegationRules.enabled, true)).all());
-  const profile = rule?.profileId == null ? null : getProfile(db, rule.profileId);
+  const agent = resolveAgent(db, rule?.agentId);
 
   const now = new Date();
   db.insert(delegations)
     .values({
       alertId,
-      profileId: profile?.id ?? null,
-      ruleSnapshot: { name: "manual", ...(profile && { profile: profile.name }) },
+      agentId: agent?.id ?? null,
+      ruleSnapshot: { name: "manual", ...(agent && { agent: agent.name }) },
       state: "pending",
       delegatedAt: now,
       createdAt: now,

@@ -31,7 +31,7 @@ By default nothing is forwarded anywhere. The app just surfaces all of your curr
 
 From the dashboard you can look through active alerts or history and decide that a given *kind* of alert (matched by labels, e.g. `alertname=KubePodCrashLooping`) should start being delegated to your A2A agent from then on. A matching alert is dispatched to the agent over A2A and its outcome is tracked end-to-end (state `pending` → `running` → `finished`, with an outcome such as `unreported`, `failed`, `timed_out`, `cancelled` or `dispatch_failed`) by polling the agent for the task's status — see [Delegating over A2A](#delegating-over-a2a) below.
 
-Each rule can also pick *which* agent profile handles its alerts — see [Routing rules to different agents](#routing-rules-to-different-agents).
+Each rule can also pick *which* agent handles its alerts — see [Agents](#agents).
 
 ![Delegation rules](.github/assets/rules.png)
 
@@ -49,15 +49,15 @@ All configuration options are exposed via environment variables — see `apps/se
 | `HERMANO_PORT` | `8080` | HTTP listen port |
 | `HERMANO_PUBLIC_URL` | *(unset)* | The externally-reachable origin Hermano is served at, e.g. `https://hermano.example.com`. Used to build links back into the dashboard (Pushover's "View in Hermano" link, OIDC's redirect default). Left unset, those links fall back to `http://127.0.0.1:<port>`, which only works from the server itself |
 | `HERMANO_WEBHOOK_SHARED_SECRET` | *(unset = open)* | Optional bearer-token check on `POST /api/webhook` — Alertmanager can't do OIDC, so this is the only auth available for that endpoint |
-| `HERMANO_AGENT_URL` | *(unset)* | The URL of the A2A agent's agent card, e.g. `http://agent.ai.svc.cluster.local:8080/.well-known/agent-card.json`. Unset = rules still match, but nothing is ever dispatched (every match ends up `dispatch_failed`) |
-| `HERMANO_AGENT_TOKEN` | *(unset)* | Bearer token sent to that agent, if it requires one |
+| `HERMANO_AGENT_URL` | *(unset)* | The URL of an A2A agent's agent card, e.g. `http://agent.ai.svc.cluster.local:8080/.well-known/agent-card.json`. Set = a read-only `default (env)` agent is created or updated at startup and is always the default agent. Unset = agents are managed from the Settings page only — see [Agents](#agents) |
+| `HERMANO_AGENT_TOKEN` | *(unset)* | Bearer token sent to the `default (env)` agent, if it requires one |
 | `HERMANO_DISPATCH_TIMEOUT_MS` | `1800000` (30m) | How long to poll a dispatched task before giving up and marking it `timed_out` (the agent is also asked to cancel the task) |
 | `HERMANO_POLL_INTERVAL_MS` | `3000` | How often to poll a dispatched task's status |
 | `HERMANO_ALERTMANAGER_URL` | *(unset = disabled)* | Alertmanager's own API root, e.g. `http://alertmanager.monitoring.svc.cluster.local:9093`. Unset = alerts are resolved solely via webhook delivery; set = a periodic job also reconciles against Alertmanager's live alert list — see [Alert Archival on Resolution](#alert-archival-on-resolution) |
 | `HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` | `300000` (5m) | How often the reconciliation job above polls Alertmanager |
 | `STATIC_WEB_DIR` | *(unset)* | Absolute path to the built web SPA — set in production so this same process serves both the API and the frontend |
 
-> **Upgrading:** the former `HERMANO_HERMES_*` variables were renamed (`HERMANO_HERMES_AGENT_URL` → `HERMANO_AGENT_URL`, `HERMANO_HERMES_AGENT_API_KEY` → `HERMANO_AGENT_TOKEN`, `HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS` → `HERMANO_DISPATCH_TIMEOUT_MS`, `HERMANO_HERMES_POLL_INTERVAL_MS` → `HERMANO_POLL_INTERVAL_MS`). There are no aliases: Hermano refuses to start while any `HERMANO_HERMES_*` variable is set. Values saved on the Settings page carry over unchanged.
+> **Upgrading:** the former `HERMANO_HERMES_*` variables were renamed (`HERMANO_HERMES_AGENT_URL` → `HERMANO_AGENT_URL`, `HERMANO_HERMES_AGENT_API_KEY` → `HERMANO_AGENT_TOKEN`, `HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS` → `HERMANO_DISPATCH_TIMEOUT_MS`, `HERMANO_HERMES_POLL_INTERVAL_MS` → `HERMANO_POLL_INTERVAL_MS`). There are no aliases: Hermano refuses to start while any `HERMANO_HERMES_*` variable is set. The dispatch timeout and poll interval saved on the Settings page carry over unchanged; the Hermes URL and key saved there, and all Hermes profiles, are discarded — see [Agents](#agents).
 | `OIDC_ISSUER_URL` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` / `OIDC_REDIRECT_URL` / `SESSION_SECRET` | *(unset = single-user mode)* | Gate the dashboard behind OIDC login (Authelia, Authentik, Keycloak, ...). If any of the first three is set, all three plus `SESSION_SECRET` (32+ chars) are required |
 | `OIDC_REQUIRED_GROUP` / `OIDC_GROUPS_CLAIM` | *(unset = any authenticated user)* / `groups` | Restrict login to users whose ID token claim `OIDC_GROUPS_CLAIM` (a string array or string; dotted paths like `resource_access.<clientId>.roles` reach nested claims) contains `OIDC_REQUIRED_GROUP`. Others get a 403. Keycloak's leading `/` on full group paths is ignored. The claim must be present in the **ID token** (Keycloak: enable "Add to ID token" on the mapper). Only applies when OIDC is configured via env vars |
 | `HERMANO_PUSHOVER_API_TOKEN` / `HERMANO_PUSHOVER_USER_KEY` | *(unset = disabled)* | [Pushover](https://pushover.net) application token and user/group key. Leave both unset to disable notifications entirely |
@@ -95,44 +95,52 @@ Hermano is a generic client for the [A2A (Agent2Agent) protocol](https://a2a-pro
 The flow, entirely inside one background worker per delegated alert:
 
 1. A delegation rule matches an alert → its state becomes `pending`.
-2. Hermano fetches the agent card from the configured URL and sends the alert's details as a message in a fresh A2A context, asking the agent to return as soon as it has created a task (`returnImmediately`). It stores the returned task ID → `running`. If the agent doesn't return a task within 15 seconds, it doesn't support non-blocking send, and the delegation ends as `dispatch_failed`.
+2. Hermano fetches the agent card of the delegation's [agent](#agents) and sends the alert's details as a message in a fresh A2A context, asking the agent to return as soon as it has created a task (`returnImmediately`). It stores the returned task ID → `running`. If the agent doesn't return a task within 15 seconds, it doesn't support non-blocking send, and the delegation ends as `dispatch_failed`.
 3. Hermano polls `GetTask` every `HERMANO_POLL_INTERVAL_MS` until the task finishes. A task the agent already finished in its send response is handled without polling.
 4. A finished task ends the delegation. Until agents can report a structured outcome, a task that completes ends as `unreported`, with the agent's last message as the summary shown on the [Delegations page](#using-the-dashboard). A task that is `failed` or `rejected` ends as `failed`, and one that was `canceled` ends as `cancelled`.
 5. If the task hasn't finished within `HERMANO_DISPATCH_TIMEOUT_MS`, Hermano calls `CancelTask` and finishes the delegation as `timed_out`. Cancelling a delegation from the dashboard also calls `CancelTask`. Either way the outcome is recorded locally even if the cancel fails, including when the agent answers that the task isn't cancelable.
 
 ![Delegation detail](.github/assets/delegation-detail.png)
 
-Point Hermano at your agent:
+## Agents
+
+An **agent** is an A2A agent that delegations are sent to. Each has:
+
+- a **name**;
+- the URL of its **agent card**, e.g. `http://agent.ai.svc.cluster.local:8080/.well-known/agent-card.json`;
+- **authentication**: none, a bearer token (sent as `Authorization: Bearer <token>`), or custom fixed headers (sent as-is with every request). Secrets are write-only: the dashboard never shows them again once saved.
+
+Agents are created, edited and deleted under **Settings → Agents**. Exactly one agent is the **default**. It handles every rule that doesn't pick an agent, and manual *delegate*/*retry* actions from the dashboard. The first agent you add becomes the default; use **Make default** to move it.
+
+To use a different agent for some alerts, pick it under **Rules → add or edit a rule → Agent**; leave it empty to use the default. A typical split looks like this:
+
+| Rule | Matchers | Agent |
+| --- | --- | --- |
+| everything critical | `severity=critical` | *Default* |
+| database trouble | `severity=critical`, `team=data` | `db-bot` |
+
+When several rules match one alert, **the most specific rule wins** — the one with the most matchers — and a tie goes to the older rule. So `db-bot` gets the `team=data` alerts even though the broader rule was created first.
+
+### Defining the default agent with environment variables
+
+Set `HERMANO_AGENT_URL` (and `HERMANO_AGENT_TOKEN`, if the agent needs a bearer token) and Hermano creates or updates an agent named `default (env)` at every startup:
 
 ```text
 HERMANO_AGENT_URL=http://agent.<namespace>.svc.cluster.local:8080/.well-known/agent-card.json
 HERMANO_AGENT_TOKEN=<bearer token, if the agent requires one>
 ```
 
-### Routing rules to different agents
-
-If you run several agents (say, a general-purpose one and a specialist one) you can send different alerts to different ones. A **Hermano profile** is just a named agent — the URL of its agent card plus an optional bearer token.
-
-1. **Settings → Agent Profiles → Add profile**: give it a name, its agent card URL, and its bearer token.
-2. **Rules → add or edit a rule → Agent profile**: pick the profile that should handle alerts matching that rule.
-
-The endpoint configured under **Settings → Agent** (or via `HERMANO_AGENT_URL`) is the **default**: any rule that doesn't pick a profile uses it, so existing setups keep working unchanged. A typical split looks like this:
-
-| Rule | Matchers | Profile |
-| --- | --- | --- |
-| everything critical | `severity=critical` | *Default* |
-| database trouble | `severity=critical`, `team=data` | `db-bot` |
-
-When several rules match one alert, **the most specific rule wins** — the one with the most matchers — and a tie goes to the older rule. So `db-bot` gets the `team=data` alerts even though the broader rule was created first. (Before profiles existed, overlapping rules were resolved purely oldest-first; if you have overlapping rules, check this still routes the way you expect.)
+It is read-only in the dashboard and always the default agent, so no other agent can be made the default while it exists. Unsetting `HERMANO_AGENT_URL` removes it again at the next startup (rules that picked it fall back to the default agent).
 
 Worth knowing:
 
-- There's no catch-all rule: every rule still needs at least one matcher. To send "most" alerts to one bot, use a broad matcher such as `severity=critical`, and add narrower rules for the exceptions.
-- A profile's token is its own. It is never borrowed from the default endpoint, so one endpoint's credential is never sent to another URL.
-- Each delegation records which profile it was sent to, shown on the alert, Delegations page and timeline. Cancelling a task cancels it on that same endpoint, and a manual *delegate*/*retry* from the dashboard is routed by whichever rule currently matches the alert (the default endpoint if none does).
-- A profile still used by a rule can't be deleted — move or delete those rules first — so a rule can never silently fall back to a different agent.
-- The dispatch timeout and poll interval are shared by all profiles.
-- Profiles are managed from the dashboard only; there are no environment variables for them.
+- There's no catch-all rule: every rule still needs at least one matcher. To send "most" alerts to one agent, use a broad matcher such as `severity=critical`, and add narrower rules for the exceptions.
+- An agent's credentials are its own and are only ever sent to that agent's URL.
+- The default agent can't be deleted until another agent is made the default, and an agent still used by a rule can't be deleted — move or delete those rules first — so a rule can never silently fall back to a different agent.
+- Each delegation records which agent it was sent to, shown on the alert, Delegations page and timeline. Cancelling a task cancels it on that same agent, even if the default has changed since. If that agent has since been deleted, the cancel is recorded locally only.
+- A delegation that needs the default agent when none exists ends as `dispatch_failed` with the summary "no default agent configured".
+- The dispatch timeout and poll interval are shared by all agents (Settings → Dispatch).
+- **Upgrading from Hermes profiles:** profiles, and the Hermes URL and key that were saved on the Settings page, are discarded rather than migrated. Every rule moves to the default agent, so add your agent(s) again (or set `HERMANO_AGENT_URL`) after upgrading. Past delegations keep the profile name stored with them, so history still shows where they went.
 
 ## Notifying you via Pushover
 

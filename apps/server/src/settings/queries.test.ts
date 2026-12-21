@@ -7,16 +7,16 @@ describe("getSettingsRow", () => {
     const db = createTestDb();
     const row = getSettingsRow(db);
     expect(row.id).toBe(1);
-    expect(row.hermesAgentUrl).toBeNull();
+    expect(row.publicUrl).toBeNull();
   });
 
   it("returns the same row on subsequent reads", () => {
     const db = createTestDb();
     const first = getSettingsRow(db);
-    updateSettingsRow(db, { hermesAgentUrl: "http://example.com" });
+    updateSettingsRow(db, { publicUrl: "http://example.com" });
     const second = getSettingsRow(db);
     expect(second.id).toBe(first.id);
-    expect(second.hermesAgentUrl).toBe("http://example.com");
+    expect(second.publicUrl).toBe("http://example.com");
   });
 });
 
@@ -26,7 +26,7 @@ describe("updateSettingsRow", () => {
     const before = getSettingsRow(db);
     const updated = updateSettingsRow(db, { publicUrl: "https://hermano.test" });
     expect(updated.publicUrl).toBe("https://hermano.test");
-    expect(updated.hermesAgentUrl).toBeNull();
+    expect(updated.dispatchTimeoutMs).toBeNull();
     expect(updated.updatedAt.getTime()).toBeGreaterThanOrEqual(before.updatedAt.getTime());
   });
 });

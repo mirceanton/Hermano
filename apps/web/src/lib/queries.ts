@@ -1,22 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import type { HermesProfileCreateInput, HermesProfileUpdateInput, LabelMap, SettingsUpdateInput } from "@hermano/shared"
+import type { AgentCreateInput, AgentUpdateInput, LabelMap, SettingsUpdateInput } from "@hermano/shared"
 import {
   cancelDelegation,
-  createProfile,
+  createAgent,
   createRule,
   delegateAlert,
-  deleteProfile,
+  deleteAgent,
   deleteRule,
   fetchAlert,
   fetchAlerts,
   fetchAuthMe,
   fetchDelegations,
   fetchOverview,
-  fetchProfiles,
+  fetchAgents,
   fetchRules,
   fetchSettings,
   logout,
-  updateProfile,
+  updateAgent,
   updateRule,
   updateSettings,
   type AlertFilters,
@@ -112,7 +112,7 @@ export function useRules() {
 export function useCreateRule() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (input: { name: string; matchers: LabelMap; enabled: boolean; profileId: number | null }) => createRule(input),
+    mutationFn: (input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null }) => createRule(input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
     },
@@ -127,7 +127,7 @@ export function useUpdateRule() {
       patch,
     }: {
       id: number
-      patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; profileId: number | null }>
+      patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null }>
     }) => updateRule(id, patch),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
@@ -145,39 +145,39 @@ export function useDeleteRule() {
   })
 }
 
-export function useProfiles() {
+export function useAgents() {
   return useQuery({
-    queryKey: ["profiles"],
-    queryFn: fetchProfiles,
+    queryKey: ["agents"],
+    queryFn: fetchAgents,
   })
 }
 
-export function useCreateProfile() {
+export function useCreateAgent() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (input: HermesProfileCreateInput) => createProfile(input),
+    mutationFn: (input: AgentCreateInput) => createAgent(input),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["profiles"] })
+      void queryClient.invalidateQueries({ queryKey: ["agents"] })
     },
   })
 }
 
-export function useUpdateProfile() {
+export function useUpdateAgent() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: ({ id, patch }: { id: number; patch: HermesProfileUpdateInput }) => updateProfile(id, patch),
+    mutationFn: ({ id, patch }: { id: number; patch: AgentUpdateInput }) => updateAgent(id, patch),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["profiles"] })
+      void queryClient.invalidateQueries({ queryKey: ["agents"] })
     },
   })
 }
 
-export function useDeleteProfile() {
+export function useDeleteAgent() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (id: number) => deleteProfile(id),
+    mutationFn: (id: number) => deleteAgent(id),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["profiles"] })
+      void queryClient.invalidateQueries({ queryKey: ["agents"] })
     },
   })
 }

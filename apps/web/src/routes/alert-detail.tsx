@@ -7,7 +7,7 @@ import { SummaryMarkdown } from "@/components/summary-markdown"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Skeleton } from "@/components/ui/skeleton"
-import { formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
+import { agentNameOf, formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
 import { useAlert, useCancelDelegation, useDelegateAlert } from "@/lib/queries"
 import { severityTextClass } from "@/lib/severity"
 
@@ -24,7 +24,7 @@ function DelegationDialog({ delegation, alertName, onClose }: { delegation: Dele
           <StatusBadge state={delegation.state} outcome={delegation.outcome} />
           <span className="text-sm text-muted-foreground">
             via {delegation.rule.name}
-            {delegation.rule.profile && ` → ${delegation.rule.profile}`}
+            {agentNameOf(delegation.rule) && ` → ${agentNameOf(delegation.rule)}`}
           </span>
         </div>
 
@@ -245,7 +245,7 @@ export function AlertDetailPage() {
                   <tr key={d.id} className="border-b last:border-b-0">
                     <td className="px-3 py-2">
                       {d.rule.name}
-                      {d.rule.profile && <div className="text-xs text-muted-foreground">→ {d.rule.profile}</div>}
+                      {agentNameOf(d.rule) && <div className="text-xs text-muted-foreground">→ {agentNameOf(d.rule)}</div>}
                     </td>
                     <td className="px-3 py-2">
                       <StatusBadge state={d.state} outcome={d.outcome} />

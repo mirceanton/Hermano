@@ -1,3 +1,5 @@
+import type { RuleSnapshot } from "@hermano/shared"
+
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
@@ -63,4 +65,9 @@ export function truncate(s: string, max: number): string {
   const chars = Array.from(s.trim())
   if (chars.length <= max) return chars.join("")
   return chars.slice(0, max).join("") + "…"
+}
+
+/** The agent a delegation went to, falling back to the Hermes profile name that old history carries instead. */
+export function agentNameOf(rule: RuleSnapshot): string | undefined {
+  return rule.agent ?? rule.profile
 }

@@ -3,13 +3,13 @@ import { z } from "zod";
 import type { SettingsResponse } from "@hermano/shared";
 import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
-import { effectiveHermesConfig, effectivePublicUrl, effectivePushoverConfig } from "../../settings/effective.js";
+import { effectiveDispatchConfig, effectivePublicUrl, effectivePushoverConfig } from "../../settings/effective.js";
 import { getSettingsRow, updateSettingsRow, type SettingsPatch } from "../../settings/queries.js";
 
 function toSettingsResponse(config: Config, db: DbClient): SettingsResponse {
   const settings = getSettingsRow(db);
   const locks = config.envLocks;
-  const agent = effectiveHermesConfig(config, settings);
+  const dispatch = effectiveDispatchConfig(config, settings);
   const pushover = effectivePushoverConfig(config, settings);
 
   return {
@@ -17,11 +17,8 @@ function toSettingsResponse(config: Config, db: DbClient): SettingsResponse {
       publicUrl: { value: effectivePublicUrl(config, settings), locked: locks.publicUrl },
     },
     agent: {
-      agentUrl: { value: agent.baseUrl, locked: locks.hermesAgentUrl },
-      agentApiKeySet: Boolean(agent.apiKey),
-      agentApiKeyLocked: locks.hermesAgentApiKey,
-      dispatchTimeoutMs: { value: agent.dispatchTimeoutMs, locked: locks.hermesDispatchTimeoutMs },
-      pollIntervalMs: { value: agent.pollIntervalMs, locked: locks.hermesPollIntervalMs },
+      dispatchTimeoutMs: { value: dispatch.dispatchTimeoutMs, locked: locks.dispatchTimeoutMs },
+      pollIntervalMs: { value: dispatch.pollIntervalMs, locked: locks.pollIntervalMs },
     },
     oidc: {
       locked: locks.oidc,
@@ -54,10 +51,8 @@ const nullableBoolean = z.boolean().nullable().optional();
 
 const updateBodySchema = z.object({
   publicUrl: nullableString,
-  hermesAgentUrl: nullableString,
-  hermesAgentApiKey: nullableString,
-  hermesDispatchTimeoutMs: nullablePositiveInt,
-  hermesPollIntervalMs: nullablePositiveInt,
+  dispatchTimeoutMs: nullablePositiveInt,
+  pollIntervalMs: nullablePositiveInt,
   oidcIssuerUrl: nullableString,
   oidcClientId: nullableString,
   oidcClientSecret: nullableString,
@@ -70,10 +65,8 @@ const updateBodySchema = z.object({
 // Maps each editable body field to the EnvLocks key (if any) that locks it.
 const FIELD_LOCKS = {
   publicUrl: "publicUrl",
-  hermesAgentUrl: "hermesAgentUrl",
-  hermesAgentApiKey: "hermesAgentApiKey",
-  hermesDispatchTimeoutMs: "hermesDispatchTimeoutMs",
-  hermesPollIntervalMs: "hermesPollIntervalMs",
+  dispatchTimeoutMs: "dispatchTimeoutMs",
+  pollIntervalMs: "pollIntervalMs",
   oidcIssuerUrl: "oidc",
   oidcClientId: "oidc",
   oidcClientSecret: "oidc",

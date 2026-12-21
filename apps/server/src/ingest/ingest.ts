@@ -1,11 +1,11 @@
 import { and, count, desc, eq, isNull } from "drizzle-orm";
+import { resolveAgent } from "../agents/queries.js";
 import type { DbClient } from "../db/client.js";
 import {
   alertTriggers,
   alerts,
   delegationRules,
   delegations,
-  hermesProfiles,
   type AlertRow,
   type DelegationRow,
 } from "../db/schema.js";
@@ -171,18 +171,17 @@ function applyFiring(
     const rule = matchRule(labels, enabledRules);
     if (rule) {
       matchedRule = true;
-      // The rule's profile is frozen onto the delegation (by id for routing,
-      // by name for display) so a later edit to the rule or profile can't
-      // change where an already-created delegation goes.
-      const profile =
-        rule.profileId == null ? undefined : tx.select().from(hermesProfiles).where(eq(hermesProfiles.id, rule.profileId)).get();
+      // The agent is frozen onto the delegation (by id for routing, by name
+      // for display) so a later edit to the rule, or to which agent is the
+      // default, can't change where an already-created delegation goes.
+      const agent = resolveAgent(tx, rule.agentId);
       tx.insert(delegations)
         .values({
           alertId: alert.id,
           triggerId: trigger.id,
           ruleId: rule.id,
-          profileId: profile?.id ?? null,
-          ruleSnapshot: { name: rule.name, matchers: rule.matchers, ...(profile && { profile: profile.name }) },
+          agentId: agent?.id ?? null,
+          ruleSnapshot: { name: rule.name, matchers: rule.matchers, ...(agent && { agent: agent.name }) },
           state: "pending",
           delegatedAt: now,
           createdAt: now,

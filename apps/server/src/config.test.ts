@@ -10,9 +10,8 @@ describe("loadConfig", () => {
     const config = loadConfig(BASE_ENV);
     expect(config.port).toBe(8080);
     expect(config.webhookSharedSecret).toBeNull();
-    expect(config.hermes).toEqual({
-      baseUrl: "",
-      apiKey: undefined,
+    expect(config.envAgent).toBeNull();
+    expect(config.dispatch).toEqual({
       dispatchTimeoutMs: 30 * 60_000,
       pollIntervalMs: 3_000,
     });
@@ -29,10 +28,8 @@ describe("loadConfig", () => {
     expect(config.staticWebDir).toBeNull();
     expect(config.publicUrl).toBe(config.webBaseUrl);
     expect(config.envLocks).toEqual({
-      hermesAgentUrl: false,
-      hermesAgentApiKey: false,
-      hermesDispatchTimeoutMs: false,
-      hermesPollIntervalMs: false,
+      dispatchTimeoutMs: false,
+      pollIntervalMs: false,
       oidc: false,
       pushoverApiToken: false,
       pushoverUserKey: false,
@@ -51,7 +48,7 @@ describe("loadConfig", () => {
       ...BASE_ENV,
       HERMANO_PORT: "5050",
       HERMANO_WEBHOOK_SHARED_SECRET: "shh",
-      HERMANO_AGENT_URL: "http://hermes.internal:8642",
+      HERMANO_AGENT_URL: "http://agent.internal:8080/card.json",
       HERMANO_AGENT_TOKEN: "key123",
       HERMANO_DISPATCH_TIMEOUT_MS: "60000",
       HERMANO_POLL_INTERVAL_MS: "1000",
@@ -65,9 +62,8 @@ describe("loadConfig", () => {
     });
     expect(config.port).toBe(5050);
     expect(config.webhookSharedSecret).toBe("shh");
-    expect(config.hermes).toEqual({
-      baseUrl: "http://hermes.internal:8642",
-      apiKey: "key123",
+    expect(config.envAgent).toEqual({ cardUrl: "http://agent.internal:8080/card.json", token: "key123" });
+    expect(config.dispatch).toEqual({
       dispatchTimeoutMs: 60_000,
       pollIntervalMs: 1_000,
     });
@@ -83,10 +79,8 @@ describe("loadConfig", () => {
     expect(config.logLevel).toBe("debug");
     expect(config.publicUrl).toBe("https://hermano.example.com");
     expect(config.envLocks).toEqual({
-      hermesAgentUrl: true,
-      hermesAgentApiKey: true,
-      hermesDispatchTimeoutMs: true,
-      hermesPollIntervalMs: true,
+      dispatchTimeoutMs: true,
+      pollIntervalMs: true,
       oidc: false,
       pushoverApiToken: true,
       pushoverUserKey: true,

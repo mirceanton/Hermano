@@ -132,8 +132,9 @@ function buildTimeline(triggers: AlertTriggerRow[], delegations: DelegationRow[]
 
   for (const d of delegations) {
     const rule = d.ruleSnapshot.name === "manual" ? "a manual delegation" : d.ruleSnapshot.name;
-    const profile = d.ruleSnapshot.profile ? ` → ${d.ruleSnapshot.profile}` : "";
-    if (d.delegatedAt) events.push({ at: d.delegatedAt.getTime(), label: `Delegated to ${rule}${profile}` });
+    const agentName = d.ruleSnapshot.agent ?? d.ruleSnapshot.profile;
+    const agent = agentName ? ` → ${agentName}` : "";
+    if (d.delegatedAt) events.push({ at: d.delegatedAt.getTime(), label: `Delegated to ${rule}${agent}` });
     if (d.dispatchedAt) events.push({ at: d.dispatchedAt.getTime(), label: "Dispatched to agent" });
     if (d.completedAt) events.push({ at: d.completedAt.getTime(), label: `Agent ${delegationLabel(d.outcome)}` });
   }

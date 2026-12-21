@@ -1,12 +1,12 @@
 import type {
+  Agent,
+  AgentCreateInput,
+  AgentUpdateInput,
   AlertDetail,
   AlertListItem,
   AuthMe,
   DelegationLogEntry,
   DelegationRule,
-  HermesProfile,
-  HermesProfileCreateInput,
-  HermesProfileUpdateInput,
   LabelMap,
   OverviewStats,
   Paginated,
@@ -72,7 +72,7 @@ export function createRule(input: {
   name: string
   matchers: LabelMap
   enabled: boolean
-  profileId: number | null
+  agentId: number | null
 }): Promise<DelegationRule> {
   return request<DelegationRule>("/api/rules", {
     method: "POST",
@@ -83,7 +83,7 @@ export function createRule(input: {
 
 export function updateRule(
   id: number,
-  patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; profileId: number | null }>,
+  patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null }>,
 ): Promise<DelegationRule> {
   return request<DelegationRule>(`/api/rules/${id}`, {
     method: "PATCH",
@@ -96,28 +96,28 @@ export function deleteRule(id: number): Promise<void> {
   return request<void>(`/api/rules/${id}`, { method: "DELETE" })
 }
 
-export function fetchProfiles(): Promise<HermesProfile[]> {
-  return request<HermesProfile[]>("/api/profiles")
+export function fetchAgents(): Promise<Agent[]> {
+  return request<Agent[]>("/api/agents")
 }
 
-export function createProfile(input: HermesProfileCreateInput): Promise<HermesProfile> {
-  return request<HermesProfile>("/api/profiles", {
+export function createAgent(input: AgentCreateInput): Promise<Agent> {
+  return request<Agent>("/api/agents", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   })
 }
 
-export function updateProfile(id: number, patch: HermesProfileUpdateInput): Promise<HermesProfile> {
-  return request<HermesProfile>(`/api/profiles/${id}`, {
+export function updateAgent(id: number, patch: AgentUpdateInput): Promise<Agent> {
+  return request<Agent>(`/api/agents/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
   })
 }
 
-export function deleteProfile(id: number): Promise<void> {
-  return request<void>(`/api/profiles/${id}`, { method: "DELETE" })
+export function deleteAgent(id: number): Promise<void> {
+  return request<void>(`/api/agents/${id}`, { method: "DELETE" })
 }
 
 export function fetchAuthMe(): Promise<AuthMe> {

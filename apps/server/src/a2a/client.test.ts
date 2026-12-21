@@ -15,11 +15,6 @@ afterEach(async () => {
 });
 
 describe("A2aClient", () => {
-  it("is not enabled without an agent card URL", () => {
-    expect(new A2aClient({ agentCardUrl: "" }).enabled()).toBe(false);
-    expect(new A2aClient({ agentCardUrl: "http://agent.test/card.json" }).enabled()).toBe(true);
-  });
-
   it("sends the message without waiting and returns the task", async () => {
     const agent = await startAgent();
     agent.behavior = "run-forever";
@@ -59,11 +54,22 @@ describe("A2aClient", () => {
 
   it("authenticates with the bearer token", async () => {
     const agent = await startAgent({ token: "s3cret" });
-    const client = new A2aClient({ agentCardUrl: agent.agentCardUrl, token: "s3cret" });
+    const client = new A2aClient({ agentCardUrl: agent.agentCardUrl, headers: { Authorization: "Bearer s3cret" } });
     await expect(client.sendMessage("hi", 2000)).resolves.toMatchObject({ taskId: expect.any(String) });
 
-    const wrong = new A2aClient({ agentCardUrl: agent.agentCardUrl, token: "nope" });
+    const wrong = new A2aClient({ agentCardUrl: agent.agentCardUrl, headers: { Authorization: "Bearer nope" } });
     await expect(wrong.sendMessage("hi", 2000)).rejects.toThrow();
+  });
+
+  it("sends its fixed headers on every request", async () => {
+    const agent = await startAgent();
+    const client = new A2aClient({ agentCardUrl: agent.agentCardUrl, headers: { "X-Api-Key": "k-123" } });
+
+    const sent = await client.sendMessage("hi", 2000);
+    await client.getTask(sent.taskId);
+
+    expect(agent.calls.length).toBeGreaterThanOrEqual(2);
+    for (const call of agent.calls) expect(call.headers["x-api-key"]).toBe("k-123");
   });
 
   it("reports a task that has already finished in the send response", async () => {

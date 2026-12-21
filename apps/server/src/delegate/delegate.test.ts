@@ -6,8 +6,7 @@ import { A2aClient, type A2aClientLike } from "../a2a/client.js";
 import { FakeA2aServer, type FakeA2aServerOptions } from "../a2a/fake-server.js";
 import { loadConfig } from "../config.js";
 import { alerts, delegations, type AlertRow } from "../db/schema.js";
-import { createProfile, deleteProfile } from "../profiles/queries.js";
-import { updateSettingsRow } from "../settings/queries.js";
+import { createAgent, deleteAgent, NO_AUTH, type StoredAgentAuth } from "../agents/queries.js";
 import { cancelDelegation, cancelDelegationWithEffectiveConfig, dispatch, dispatchWithEffectiveConfig, startSweeper } from "./delegate.js";
 import { getLatestDelegation, markDispatched, NoCancellableDelegationError } from "./queries.js";
 const BASE_ENV = { HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" };
@@ -150,18 +149,6 @@ describe("dispatch", () => {
     await waitForOutcome(db, alert.id, "cancelled");
   });
 
-  it("fails as dispatch_failed, without invoking onOutcome, when the agent isn't configured", async () => {
-    const db = createTestDb();
-    const alert = createPendingAlert(db, "fp1");
-    const onOutcome = vi.fn();
-
-    dispatch(db, new A2aClient({ agentCardUrl: "" }), [alert], { ...FAST, onOutcome });
-
-    const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
-    expect(latest.summary).toContain("no agent configured");
-    expect(onOutcome).not.toHaveBeenCalled();
-  });
-
   it("fails as dispatch_failed when the agent can't be reached", async () => {
     const agent = await startAgent();
     const client = clientFor(agent);
@@ -223,7 +210,6 @@ describe("dispatch", () => {
     const real = clientFor(agent);
     let failures = 2;
     const flaky: A2aClientLike = {
-      enabled: () => true,
       sendMessage: (text, ms) => real.sendMessage(text, ms),
       getTask: async (id) => {
         if (failures-- > 0) throw new Error("connection reset");
@@ -362,67 +348,71 @@ describe("startSweeper", () => {
   });
 });
 
-describe("dispatchWithEffectiveConfig", () => {
-  it("dispatches against the Settings-page-configured agent card URL when no env var is set", async () => {
-    const agent = await startAgent();
-    const db = createTestDb();
-    const alert = createPendingAlert(db, "fp1");
-    updateSettingsRow(db, { hermesAgentUrl: agent.agentCardUrl, hermesPollIntervalMs: 10 });
+describe("agent-aware dispatch", () => {
+  /** Creates an agent pointed at a fake server, authenticated with whatever the test passes. */
+  function addAgent(db: Db, name: string, server: FakeA2aServer, auth: StoredAgentAuth = NO_AUTH) {
+    return createAgent(db, { name, cardUrl: server.agentCardUrl, ...auth });
+  }
 
-    dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [alert]);
-
-    await waitForOutcome(db, alert.id, "unreported");
-    expect(agent.received).toHaveLength(1);
-  });
-});
-
-describe("profile-aware dispatch", () => {
-  /** A pending delegation already routed to profileId (null = default), as ingest would have left it. */
-  function createRoutedAlert(db: Db, fingerprint: string, profile: { id: number; name: string } | null): AlertRow {
+  /** A pending delegation already routed to an agent (null = none), as ingest would have left it. */
+  function createRoutedAlert(db: Db, fingerprint: string, agent: { id: number; name: string } | null): AlertRow {
     const alert = createPendingAlert(db, fingerprint);
     db.update(delegations)
-      .set({ profileId: profile?.id ?? null, ruleSnapshot: { name: "rule", ...(profile && { profile: profile.name }) } })
+      .set({ agentId: agent?.id ?? null, ruleSnapshot: { name: "rule", ...(agent && { agent: agent.name }) } })
       .where(eq(delegations.alertId, alert.id))
       .run();
     return alert;
   }
 
-  function bearerOf(agent: FakeA2aServer): string | undefined {
-    const header = agent.calls[0]?.headers.authorization;
+  function headerOf(agent: FakeA2aServer, name: string): string | undefined {
+    const header = agent.calls[0]?.headers[name];
     return typeof header === "string" ? header : undefined;
   }
 
-  it("sends each alert in one batch to its own profile's agent and token, and the default's to the default", async () => {
+  const fast = () => ({ HERMANO_POLL_INTERVAL_MS: "10" });
+
+  it("sends each alert in one batch to its own agent, with that agent's own credentials", async () => {
     const sre = await startAgent({ token: "sre-key" });
     const dbBot = await startAgent();
-    const fallback = await startAgent({ token: "default-key" });
+    const custom = await startAgent();
     const db = createTestDb();
-    const sreProfile = createProfile(db, { name: "sre-bot", url: sre.agentCardUrl, apiKey: "sre-key" });
-    const dbProfile = createProfile(db, { name: "db-bot", url: dbBot.agentCardUrl, apiKey: null });
-    updateSettingsRow(db, { hermesAgentUrl: fallback.agentCardUrl, hermesAgentApiKey: "default-key", hermesPollIntervalMs: 10 });
-    const a = createRoutedAlert(db, "fp-sre", sreProfile);
-    const b = createRoutedAlert(db, "fp-db", dbProfile);
-    const c = createRoutedAlert(db, "fp-default", null);
+    const sreAgent = addAgent(db, "sre-bot", sre, { authType: "bearer", bearerToken: "sre-key", headers: null });
+    const dbAgent = addAgent(db, "db-bot", dbBot);
+    const customAgent = addAgent(db, "custom", custom, { authType: "headers", bearerToken: null, headers: { "X-Api-Key": "k-1" } });
+    const a = createRoutedAlert(db, "fp-sre", sreAgent);
+    const b = createRoutedAlert(db, "fp-db", dbAgent);
+    const c = createRoutedAlert(db, "fp-custom", customAgent);
 
-    dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [a, b, c]);
+    dispatchWithEffectiveConfig(db, loadConfig({ ...BASE_ENV, ...fast() }), [a, b, c]);
     await waitForOutcome(db, a.id, "unreported");
     await waitForOutcome(db, b.id, "unreported");
     await waitForOutcome(db, c.id, "unreported");
 
-    expect([sre, dbBot, fallback].map((agent) => agent.received.length)).toEqual([1, 1, 1]);
-    // Each agent gets only its own credential — never another profile's, never the default's.
-    expect(bearerOf(sre)).toBe("Bearer sre-key");
-    expect(bearerOf(dbBot)).toBeUndefined();
-    expect(bearerOf(fallback)).toBe("Bearer default-key");
+    expect([sre, dbBot, custom].map((agent) => agent.received.length)).toEqual([1, 1, 1]);
+    // Each agent gets only its own credential.
+    expect(headerOf(sre, "authorization")).toBe("Bearer sre-key");
+    expect(headerOf(dbBot, "authorization")).toBeUndefined();
+    expect(headerOf(custom, "x-api-key")).toBe("k-1");
+    expect(headerOf(custom, "authorization")).toBeUndefined();
   });
 
-  it("fails the delegation — rather than falling back to the default endpoint — when its profile was deleted", async () => {
+  it("ends as dispatch_failed, 'no default agent configured', when the delegation has no agent", async () => {
+    const db = createTestDb();
+    const alert = createRoutedAlert(db, "fp1", null);
+
+    dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [alert]);
+
+    const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
+    expect(latest.summary).toBe("no default agent configured");
+  });
+
+  it("fails the delegation — rather than falling back to the default agent — when its agent was deleted", async () => {
     const fallback = await startAgent();
     const db = createTestDb();
-    const profile = createProfile(db, { name: "sre-bot", url: "http://sre.test/card.json", apiKey: "sre-key" });
-    updateSettingsRow(db, { hermesAgentUrl: fallback.agentCardUrl });
-    const alert = createRoutedAlert(db, "fp1", profile);
-    deleteProfile(db, profile.id);
+    addAgent(db, "default-bot", fallback);
+    const agent = createAgent(db, { name: "sre-bot", cardUrl: "http://sre.test/card.json", ...NO_AUTH });
+    const alert = createRoutedAlert(db, "fp1", agent);
+    deleteAgent(db, agent.id);
 
     dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [alert]);
 
@@ -431,34 +421,34 @@ describe("profile-aware dispatch", () => {
     expect(fallback.calls).toHaveLength(0);
   });
 
-  it("cancels on the profile the task was dispatched to, not the default endpoint", async () => {
+  it("cancels on the agent the task was dispatched to, not the current default", async () => {
     const sre = await startAgent();
     const fallback = await startAgent();
     sre.behavior = "run-forever";
     const db = createTestDb();
-    const profile = createProfile(db, { name: "sre-bot", url: sre.agentCardUrl, apiKey: null });
-    updateSettingsRow(db, { hermesAgentUrl: fallback.agentCardUrl });
-    const alert = createRoutedAlert(db, "fp1", profile);
+    addAgent(db, "default-bot", fallback);
+    const agent = addAgent(db, "sre-bot", sre);
+    const alert = createRoutedAlert(db, "fp1", agent);
     const { taskId } = await clientFor(sre).sendMessage("hi", 2000);
     markDispatched(db, alert.id, taskId);
 
-    await cancelDelegationWithEffectiveConfig(db, loadConfig(BASE_ENV), alert.id);
+    await cancelDelegationWithEffectiveConfig(db, alert.id);
 
     expect(sre.canceledTaskIds).toEqual([taskId]);
     expect(fallback.callsTo("CancelTask")).toBe(0);
     expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
   });
 
-  it("still marks a task cancelled when its profile was deleted, without calling any agent", async () => {
+  it("still marks a task cancelled when its agent was deleted, without calling any agent", async () => {
     const fallback = await startAgent();
     const db = createTestDb();
-    const profile = createProfile(db, { name: "sre-bot", url: "http://sre.test/card.json", apiKey: null });
-    updateSettingsRow(db, { hermesAgentUrl: fallback.agentCardUrl });
-    const alert = createRoutedAlert(db, "fp1", profile);
+    addAgent(db, "default-bot", fallback);
+    const agent = createAgent(db, { name: "sre-bot", cardUrl: "http://sre.test/card.json", ...NO_AUTH });
+    const alert = createRoutedAlert(db, "fp1", agent);
     markDispatched(db, alert.id, "task-1");
-    deleteProfile(db, profile.id);
+    deleteAgent(db, agent.id);
 
-    await cancelDelegationWithEffectiveConfig(db, loadConfig(BASE_ENV), alert.id);
+    await cancelDelegationWithEffectiveConfig(db, alert.id);
 
     expect(fallback.calls).toHaveLength(0);
     expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");

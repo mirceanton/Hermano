@@ -16,37 +16,61 @@ export interface RuleSnapshot {
   name: string;
   /** Absent for "manual" delegations (operator-triggered, not caused by any rule). */
   matchers?: LabelMap;
-  /** Name of the agent profile this delegation was routed to, frozen at match time. Absent when it went to the default agent endpoint (Settings → Agent). */
+  /** Name of the agent this delegation was routed to, frozen at match time. Absent when no default agent existed then, and on delegations from before agents replaced profiles. */
+  agent?: string;
+  /** Name of the Hermes profile this delegation was routed to before agents replaced profiles. Only ever present on old history; kept so it still displays. */
   profile?: string;
 }
 
+/** How Hermano authenticates against an agent: not at all, a bearer token, or fixed custom headers. */
+export type AgentAuthType = "none" | "bearer" | "headers";
+
+/** An agent's auth as shown by the API. Secrets are never returned, only whether (or which of) them are set. */
+export type AgentAuth =
+  | { type: "none" }
+  | { type: "bearer"; tokenSet: boolean }
+  | { type: "headers"; headerNames: string[] };
+
 /**
- * A named A2A agent a delegation rule can route to, identified by the URL of
- * its agent card. Rules with no profile use the default endpoint configured
- * under Settings → Agent.
+ * An A2A agent delegations are sent to, identified by the URL of its agent
+ * card. Exactly one agent is the default: the one rules without an agent,
+ * and manual delegations, use. The env-defined agent (`default (env)`) is
+ * read-only and always the default.
  */
-export interface HermesProfile {
+export interface Agent {
   id: number;
   name: string;
-  url: string;
-  /** Never the actual token — just whether one is configured for this profile. */
-  apiKeySet: boolean;
+  /** The agent card URL. */
+  cardUrl: string;
+  auth: AgentAuth;
+  isDefault: boolean;
+  /** Defined by HERMANO_AGENT_URL / HERMANO_AGENT_TOKEN: read-only, always the default. */
+  isEnv: boolean;
   createdAt: number;
   updatedAt: number;
 }
 
-export interface HermesProfileCreateInput {
+/** Auth as submitted when creating or editing an agent. */
+export type AgentAuthInput =
+  | { type: "none" }
+  /** `token` may be omitted when editing an agent that already has a bearer token, to keep it. */
+  | { type: "bearer"; token?: string }
+  /** Each header's `value` may be omitted when editing, to keep the stored value of the header of the same name. */
+  | { type: "headers"; headers: { name: string; value?: string }[] };
+
+export interface AgentCreateInput {
   name: string;
-  /** The agent card URL. */
-  url: string;
-  apiKey?: string | null;
+  cardUrl: string;
+  auth?: AgentAuthInput;
 }
 
-export interface HermesProfileUpdateInput {
+export interface AgentUpdateInput {
   name?: string;
-  url?: string;
-  /** A new token to store, or null to clear the stored one. Omit to keep it as is. */
-  apiKey?: string | null;
+  cardUrl?: string;
+  /** Omit to keep the current auth as is. */
+  auth?: AgentAuthInput;
+  /** Only `true` is accepted: the default is changed by making another agent the default. */
+  isDefault?: true;
 }
 
 export interface AlertTrigger {
@@ -61,8 +85,8 @@ export interface DelegationRule {
   name: string;
   matchers: LabelMap;
   enabled: boolean;
-  /** The agent profile matching alerts are routed to; null = the default agent endpoint. */
-  profileId: number | null;
+  /** The agent matching alerts are routed to; null = the default agent. */
+  agentId: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -195,10 +219,6 @@ export interface SettingsResponse {
     publicUrl: LockableField<string>;
   };
   agent: {
-    agentUrl: LockableField<string>;
-    /** Never the actual key — just whether one is currently configured (env or DB). */
-    agentApiKeySet: boolean;
-    agentApiKeyLocked: boolean;
     dispatchTimeoutMs: LockableField<number>;
     pollIntervalMs: LockableField<number>;
   };
@@ -221,10 +241,8 @@ export interface SettingsResponse {
 
 export interface SettingsUpdateInput {
   publicUrl?: string | null;
-  hermesAgentUrl?: string | null;
-  hermesAgentApiKey?: string | null;
-  hermesDispatchTimeoutMs?: number | null;
-  hermesPollIntervalMs?: number | null;
+  dispatchTimeoutMs?: number | null;
+  pollIntervalMs?: number | null;
   oidcIssuerUrl?: string | null;
   oidcClientId?: string | null;
   oidcClientSecret?: string | null;

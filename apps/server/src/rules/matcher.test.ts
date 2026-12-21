@@ -36,7 +36,7 @@ function rule(overrides: Partial<DelegationRuleRow>): DelegationRuleRow {
     name: "rule",
     matchers: {},
     enabled: true,
-    profileId: null,
+    agentId: null,
     createdAt: now,
     updatedAt: now,
     ...overrides,

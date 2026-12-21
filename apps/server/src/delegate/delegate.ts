@@ -1,12 +1,12 @@
-import { A2aClient, A2aSendTimeoutError, isTerminalState, type A2aClientLike, type A2aTaskSnapshot } from "../a2a/client.js";
+import { A2aClient, isTerminalState, type A2aClientLike, type A2aTaskSnapshot } from "../a2a/client.js";
 import { buildAlertMessage } from "../a2a/message.js";
 import type { DelegationOutcome } from "@hermano/shared";
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
-import type { AlertRow, DelegationRow, SettingsRow } from "../db/schema.js";
-import { getProfile } from "../profiles/queries.js";
+import type { AgentRow, AlertRow, DelegationRow } from "../db/schema.js";
+import { getAgent } from "../agents/queries.js";
 import { notifyDelegationOutcome } from "../pushover/notify.js";
-import { effectiveHermesConfig } from "../settings/effective.js";
+import { effectiveDispatchConfig } from "../settings/effective.js";
 import { getSettingsRow } from "../settings/queries.js";
 import { outcomeOfTask, pollTask, PollTimeoutError } from "./poll.js";
 import {
@@ -68,51 +68,54 @@ export function dispatch(db: DbClient, client: A2aClientLike, alertsToDispatch: 
   }
 }
 
-/**
- * Builds the A2aClient for wherever a delegation was routed: its recorded
- * profile's own agent card URL and token, or — when it has none — the
- * default endpoint (env override, else the Settings page, see
- * settings/effective.ts). Returns null when the delegation names a profile
- * that has since been deleted; callers must treat that as "unreachable"
- * rather than falling back to the default endpoint, which would hand the
- * alert to a different agent than the rule asked for. Timeouts and poll
- * interval are deliberately not per-profile: they stay the global settings.
- */
-function clientForDelegation(
-  db: DbClient,
-  config: Config,
-  settings: SettingsRow,
-  delegation: DelegationRow | null,
-): A2aClient | null {
-  if (delegation?.profileId != null) {
-    const profile = getProfile(db, delegation.profileId);
-    if (!profile) return null;
-    return new A2aClient({ agentCardUrl: profile.url ?? "", token: profile.apiKey ?? undefined });
-  }
-  // profileId is nulled out when its profile is deleted, but the name frozen
-  // in the snapshot survives — that's how "deleted" differs from "default".
-  if (delegation?.ruleSnapshot.profile) return null;
+/** The A2aClient for an agent, authenticating the way the agent is configured. */
+function clientForAgent(agent: AgentRow): A2aClient {
+  const headers =
+    agent.authType === "bearer" && agent.bearerToken
+      ? { Authorization: `Bearer ${agent.bearerToken}` }
+      : agent.authType === "headers"
+        ? (agent.headers ?? {})
+        : {};
+  return new A2aClient({ agentCardUrl: agent.cardUrl, headers });
+}
 
-  const agent = effectiveHermesConfig(config, settings);
-  return new A2aClient({ agentCardUrl: agent.baseUrl, token: agent.apiKey });
+/** Why a delegation has no agent to talk to, for the dispatch_failed summary. */
+function noAgentReason(delegation: DelegationRow | null): string {
+  // agentId is nulled out when its agent is deleted, but the name frozen in
+  // the snapshot survives — that's how "deleted" differs from "no default".
+  const name = delegation?.ruleSnapshot.agent;
+  return name ? `agent "${name}" no longer exists` : "no default agent configured";
+}
+
+/**
+ * Builds the A2aClient for the agent a delegation was routed to when it was
+ * created. Returns null when it has none: callers must treat that as
+ * "unreachable" rather than falling back to whatever the default is now,
+ * which would hand the alert to a different agent than the one it was
+ * routed to. Timeouts and poll interval are deliberately not per-agent:
+ * they stay the global settings.
+ */
+function clientForDelegation(db: DbClient, delegation: DelegationRow | null): A2aClient | null {
+  if (delegation?.agentId == null) return null;
+  const agent = getAgent(db, delegation.agentId);
+  return agent ? clientForAgent(agent) : null;
 }
 
 /**
  * The entry point route handlers actually call: resolves the current
- * effective agent config (env override, else whatever's saved on the
+ * effective dispatch config (env override, else whatever's saved on the
  * Settings page — see settings/effective.ts) fresh for this dispatch,
- * builds an A2aClient for each alert's own routing (clientForDelegation —
+ * builds an A2aClient for each alert's own agent (clientForDelegation —
  * different alerts in one webhook batch can go to different agents), and
  * hands off to dispatch() above. Keeping dispatch() itself taking an
  * injectable client is what keeps it directly unit-testable with a fake
  * client, unrelated to this settings-resolution concern.
  */
 export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alertsToDispatch: AlertRow[]): void {
-  const settings = getSettingsRow(db);
-  const agent = effectiveHermesConfig(config, settings);
+  const dispatchConfig = effectiveDispatchConfig(config, getSettingsRow(db));
   const opts: DispatchOptions = {
-    dispatchTimeoutMs: agent.dispatchTimeoutMs,
-    pollIntervalMs: agent.pollIntervalMs,
+    dispatchTimeoutMs: dispatchConfig.dispatchTimeoutMs,
+    pollIntervalMs: dispatchConfig.pollIntervalMs,
     onOutcome: (alert, outcome, summary) => {
       void notifyDelegationOutcome(db, config, alert, outcome, summary).catch((err) => {
         console.error(`pushover: notifying delegation outcome failed for ${alert.fingerprint}`, err);
@@ -122,9 +125,9 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
 
   for (const alert of alertsToDispatch) {
     const delegation = getLatestDelegation(db, alert.id);
-    const client = clientForDelegation(db, config, settings, delegation);
+    const client = clientForDelegation(db, delegation);
     if (!client) {
-      markDispatchFailed(db, alert.id, `agent profile "${delegation?.ruleSnapshot.profile}" no longer exists`);
+      markDispatchFailed(db, alert.id, noAgentReason(delegation));
       continue;
     }
     dispatch(db, client, [alert], opts);
@@ -152,10 +155,10 @@ export async function cancelDelegation(db: DbClient, client: A2aClientLike | nul
   if (client) {
     await cancelTaskBestEffort(client, taskId);
   } else {
-    // A null client means the task's agent profile has been deleted, so
+    // A null client means the task's agent has been deleted, so
     // there's nowhere left to send the cancel to — same best-effort stance as
     // a failed cancel above: the operator's Cancel still takes effect locally.
-    console.warn(`delegate: agent profile for task ${taskId} no longer exists; marking it cancelled without cancelling it`);
+    console.warn(`delegate: agent for task ${taskId} no longer exists; marking it cancelled without cancelling it`);
   }
 
   cancelRunningDelegation(db, alertId, "cancelled by user");
@@ -163,24 +166,18 @@ export async function cancelDelegation(db: DbClient, client: A2aClientLike | nul
 
 /**
  * The entry point route handlers actually call for cancellation — builds
- * the A2aClient for the endpoint the delegation was actually dispatched to
- * (its profile, not whatever the default is today: a cancel sent to the
+ * the A2aClient for the agent the delegation was actually dispatched to
+ * (the one it recorded, not whatever the default is today: a cancel sent to the
  * wrong agent would silently leave the real task going), and hands off to
  * cancelDelegation() above (kept separately injectable-client for direct
  * unit testing with a fake client).
  */
-export function cancelDelegationWithEffectiveConfig(db: DbClient, config: Config, alertId: number): Promise<void> {
-  const settings = getSettingsRow(db);
-  const client = clientForDelegation(db, config, settings, getLatestDelegation(db, alertId));
+export function cancelDelegationWithEffectiveConfig(db: DbClient, alertId: number): Promise<void> {
+  const client = clientForDelegation(db, getLatestDelegation(db, alertId));
   return cancelDelegation(db, client, alertId);
 }
 
 async function dispatchOne(db: DbClient, client: A2aClientLike, alert: AlertRow, opts: DispatchOptions): Promise<void> {
-  if (!client.enabled()) {
-    markDispatchFailed(db, alert.id, "no agent configured (HERMANO_AGENT_URL unset)");
-    return;
-  }
-
   const message = buildAlertMessage(alert, countAlertTriggers(db, alert.id));
 
   let sent: A2aTaskSnapshot;
@@ -256,7 +253,7 @@ export function startSweeper(db: DbClient, config: Config, opts: SweeperOptions 
   const intervalMs = opts.intervalMs ?? SWEEP_INTERVAL_MS;
 
   const timer = setInterval(() => {
-    const dispatchTimeoutMs = effectiveHermesConfig(config, getSettingsRow(db)).dispatchTimeoutMs;
+    const dispatchTimeoutMs = effectiveDispatchConfig(config, getSettingsRow(db)).dispatchTimeoutMs;
     const { failed, timedOut } = sweepStaleDelegations(db, pendingGraceMs, dispatchTimeoutMs);
     if (failed > 0 || timedOut > 0) {
       console.info(`delegate: swept stale delegations (failed=${failed}, timed_out=${timedOut})`);

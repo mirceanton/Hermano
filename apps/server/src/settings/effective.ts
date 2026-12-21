@@ -1,23 +1,21 @@
-import type { Config, HermesConfig, OidcConfig, PushoverConfig } from "../config.js";
+import type { Config, DispatchConfig, OidcConfig, PushoverConfig } from "../config.js";
 import type { SettingsRow } from "../db/schema.js";
 
 /**
  * Merges env-var config with DB-persisted settings-page overrides: an env
  * var, when set, always wins (see EnvLocks); otherwise the DB value is used
- * if set, falling back to config.hermes's own default (env value or the
+ * if set, falling back to config.dispatch's own default (env value or the
  * zod-schema default, whichever loadConfig already resolved).
  */
-export function effectiveHermesConfig(config: Config, settings: SettingsRow): HermesConfig {
+export function effectiveDispatchConfig(config: Config, settings: SettingsRow): DispatchConfig {
   const locks = config.envLocks;
   return {
-    baseUrl: locks.hermesAgentUrl ? config.hermes.baseUrl : (settings.hermesAgentUrl ?? config.hermes.baseUrl),
-    apiKey: locks.hermesAgentApiKey ? config.hermes.apiKey : (settings.hermesAgentApiKey ?? config.hermes.apiKey),
-    dispatchTimeoutMs: locks.hermesDispatchTimeoutMs
-      ? config.hermes.dispatchTimeoutMs
-      : (settings.hermesDispatchTimeoutMs ?? config.hermes.dispatchTimeoutMs),
-    pollIntervalMs: locks.hermesPollIntervalMs
-      ? config.hermes.pollIntervalMs
-      : (settings.hermesPollIntervalMs ?? config.hermes.pollIntervalMs),
+    dispatchTimeoutMs: locks.dispatchTimeoutMs
+      ? config.dispatch.dispatchTimeoutMs
+      : (settings.dispatchTimeoutMs ?? config.dispatch.dispatchTimeoutMs),
+    pollIntervalMs: locks.pollIntervalMs
+      ? config.dispatch.pollIntervalMs
+      : (settings.pollIntervalMs ?? config.dispatch.pollIntervalMs),
   };
 }
 

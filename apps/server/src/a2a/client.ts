@@ -45,15 +45,14 @@ export class A2aSendTimeoutError extends Error {
 }
 
 export interface A2aClientConfig {
-  /** URL of the agent card (e.g. ".../.well-known/agent-card.json"). Empty means not configured. */
+  /** URL of the agent card (e.g. ".../.well-known/agent-card.json"). */
   agentCardUrl: string;
-  /** Sent as a bearer token on every request to the agent. */
-  token?: string | undefined;
+  /** Fixed headers (e.g. `Authorization`) sent on every request to the agent. */
+  headers?: Record<string, string> | undefined;
 }
 
 /** The subset of A2aClient the delegation logic depends on — lets tests substitute a fake. */
 export interface A2aClientLike {
-  enabled(): boolean;
   sendMessage(text: string, acceptTimeoutMs: number): Promise<A2aTaskSnapshot>;
   getTask(taskId: string): Promise<A2aTaskSnapshot>;
   cancelTask(taskId: string): Promise<void>;
@@ -67,24 +66,20 @@ export interface A2aClientLike {
  */
 export class A2aClient implements A2aClientLike {
   private readonly agentCardUrl: string;
-  private readonly token: string | undefined;
+  private readonly headers: Record<string, string>;
   private sdkClient: Promise<Client> | undefined;
 
   constructor(config: A2aClientConfig) {
     this.agentCardUrl = config.agentCardUrl;
-    this.token = config.token;
+    this.headers = config.headers ?? {};
   }
 
-  enabled(): boolean {
-    return this.agentCardUrl !== "";
-  }
-
-  /** The SDK's `fetch` with the agent's bearer token (if any) added to every request. */
+  /** The SDK's `fetch` with the agent's fixed headers added to every request. */
   private authenticatedFetch(): typeof fetch {
-    const token = this.token;
+    const fixedHeaders = this.headers;
     return async (input, init) => {
       const headers = new Headers(init?.headers);
-      if (token) headers.set("Authorization", `Bearer ${token}`);
+      for (const [name, value] of Object.entries(fixedHeaders)) headers.set(name, value);
       return fetch(input, { ...init, headers });
     };
   }

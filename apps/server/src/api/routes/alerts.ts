@@ -69,7 +69,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
     }
 
     try {
-      await cancelDelegationWithEffectiveConfig(db, config, id);
+      await cancelDelegationWithEffectiveConfig(db, id);
     } catch (err) {
       if (err instanceof NoCancellableDelegationError) {
         reply.code(409).send({ error: "no dispatched delegation to cancel" });

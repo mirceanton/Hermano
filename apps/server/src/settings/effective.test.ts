@@ -3,7 +3,7 @@ import { loadConfig } from "../config.js";
 import { createTestDb } from "../db/test-helpers.js";
 import { getSettingsRow, updateSettingsRow } from "./queries.js";
 import {
-  effectiveHermesConfig,
+  effectiveDispatchConfig,
   effectiveOidcConfig,
   effectivePublicUrl,
   effectivePushoverConfig,
@@ -11,32 +11,31 @@ import {
 
 const BASE_ENV = { HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" };
 
-describe("effectiveHermesConfig", () => {
+describe("effectiveDispatchConfig", () => {
   it("uses the DB value when the env var is unset", () => {
     const config = loadConfig(BASE_ENV);
     const db = createTestDb();
-    updateSettingsRow(db, { hermesAgentUrl: "http://db-configured:8642", hermesPollIntervalMs: 500 });
+    updateSettingsRow(db, { dispatchTimeoutMs: 120_000, pollIntervalMs: 500 });
 
-    const effective = effectiveHermesConfig(config, getSettingsRow(db));
-    expect(effective.baseUrl).toBe("http://db-configured:8642");
+    const effective = effectiveDispatchConfig(config, getSettingsRow(db));
+    expect(effective.dispatchTimeoutMs).toBe(120_000);
     expect(effective.pollIntervalMs).toBe(500);
   });
 
   it("prefers the env var over a DB value when both are set", () => {
-    const config = loadConfig({ ...BASE_ENV, HERMANO_AGENT_URL: "http://env-configured:8642" });
+    const config = loadConfig({ ...BASE_ENV, HERMANO_POLL_INTERVAL_MS: "1000" });
     const db = createTestDb();
-    updateSettingsRow(db, { hermesAgentUrl: "http://db-configured:8642" });
+    updateSettingsRow(db, { pollIntervalMs: 500 });
 
-    const effective = effectiveHermesConfig(config, getSettingsRow(db));
-    expect(effective.baseUrl).toBe("http://env-configured:8642");
+    const effective = effectiveDispatchConfig(config, getSettingsRow(db));
+    expect(effective.pollIntervalMs).toBe(1000);
   });
 
   it("falls back to the built-in default when neither env nor DB is set", () => {
     const config = loadConfig(BASE_ENV);
     const db = createTestDb();
 
-    const effective = effectiveHermesConfig(config, getSettingsRow(db));
-    expect(effective.baseUrl).toBe("");
+    const effective = effectiveDispatchConfig(config, getSettingsRow(db));
     expect(effective.dispatchTimeoutMs).toBe(30 * 60_000);
     expect(effective.pollIntervalMs).toBe(3_000);
   });

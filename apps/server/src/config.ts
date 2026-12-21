@@ -6,6 +6,8 @@ const envSchema = z.object({
     .min(1, "HERMANO_DATABASE_PATH must be set to the path of the SQLite database file"),
   HERMANO_PORT: z.coerce.number().int().positive().default(8080),
   HERMANO_WEBHOOK_SHARED_SECRET: z.string().min(1).optional(),
+  // URL of an A2A agent card. When set, a read-only `default (env)` agent is
+  // created or updated at startup and is always the default agent.
   HERMANO_AGENT_URL: z.string().url().optional(),
   HERMANO_AGENT_TOKEN: z.string().min(1).optional(),
   HERMANO_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
@@ -54,9 +56,14 @@ export interface OidcConfig {
   groupsClaim: string;
 }
 
-export interface HermesConfig {
-  baseUrl: string;
-  apiKey: string | undefined;
+/** The agent defined by HERMANO_AGENT_URL / HERMANO_AGENT_TOKEN, which becomes the read-only `default (env)` agent at startup. */
+export interface EnvAgentConfig {
+  /** URL of the agent card. */
+  cardUrl: string;
+  token: string | undefined;
+}
+
+export interface DispatchConfig {
   dispatchTimeoutMs: number;
   pollIntervalMs: number;
 }
@@ -68,7 +75,7 @@ export interface PushoverConfig {
 }
 
 export interface AlertmanagerConfig {
-  /** Alertmanager's API root, e.g. "http://alertmanager.monitoring.svc.cluster.local:9093" — no trailing slash or path. Empty string (the default) disables the reconciliation job entirely, same "unset" convention as HermesConfig.baseUrl. */
+  /** Alertmanager's API root, e.g. "http://alertmanager.monitoring.svc.cluster.local:9093" — no trailing slash or path. Empty string (the default) disables the reconciliation job entirely, the "unset" convention used by the other optional integrations. */
   baseUrl: string;
   /** How often the reconciliation job polls GET /api/v2/alerts — see reconcile/reconcile.ts. */
   reconcileIntervalMs: number;
@@ -83,10 +90,8 @@ export interface AlertmanagerConfig {
  * loadConfig already requires its three env vars all-or-nothing.
  */
 export interface EnvLocks {
-  hermesAgentUrl: boolean;
-  hermesAgentApiKey: boolean;
-  hermesDispatchTimeoutMs: boolean;
-  hermesPollIntervalMs: boolean;
+  dispatchTimeoutMs: boolean;
+  pollIntervalMs: boolean;
   oidc: boolean;
   pushoverApiToken: boolean;
   pushoverUserKey: boolean;
@@ -98,7 +103,9 @@ export type Config = {
   databasePath: string;
   port: number;
   webhookSharedSecret: string | null;
-  hermes: HermesConfig;
+  /** null when HERMANO_AGENT_URL is unset: agents are then managed from the Settings page only. */
+  envAgent: EnvAgentConfig | null;
+  dispatch: DispatchConfig;
   pushover: PushoverConfig;
   alertmanager: AlertmanagerConfig;
   logLevel: "fatal" | "error" | "warn" | "info" | "debug" | "trace";
@@ -179,9 +186,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     databasePath: parsed.HERMANO_DATABASE_PATH,
     port: parsed.HERMANO_PORT,
     webhookSharedSecret: parsed.HERMANO_WEBHOOK_SHARED_SECRET ?? null,
-    hermes: {
-      baseUrl: parsed.HERMANO_AGENT_URL ?? "",
-      apiKey: parsed.HERMANO_AGENT_TOKEN,
+    envAgent: parsed.HERMANO_AGENT_URL ? { cardUrl: parsed.HERMANO_AGENT_URL, token: parsed.HERMANO_AGENT_TOKEN } : null,
+    dispatch: {
       dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,
       pollIntervalMs: parsed.HERMANO_POLL_INTERVAL_MS,
     },
@@ -201,10 +207,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     oidc,
     sessionSecret: parsed.SESSION_SECRET ?? null,
     envLocks: {
-      hermesAgentUrl: env.HERMANO_AGENT_URL != null,
-      hermesAgentApiKey: env.HERMANO_AGENT_TOKEN != null,
-      hermesDispatchTimeoutMs: env.HERMANO_DISPATCH_TIMEOUT_MS != null,
-      hermesPollIntervalMs: env.HERMANO_POLL_INTERVAL_MS != null,
+      dispatchTimeoutMs: env.HERMANO_DISPATCH_TIMEOUT_MS != null,
+      pollIntervalMs: env.HERMANO_POLL_INTERVAL_MS != null,
       oidc: allOidcFieldsSet,
       pushoverApiToken: env.HERMANO_PUSHOVER_API_TOKEN != null,
       pushoverUserKey: env.HERMANO_PUSHOVER_USER_KEY != null,
