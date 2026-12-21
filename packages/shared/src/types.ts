@@ -18,7 +18,7 @@ export interface RuleSnapshot {
   matchers?: LabelMap;
   /** Name of the agent this delegation was routed to, frozen at match time. Absent when no default agent existed then, and on delegations from before agents replaced profiles. */
   agent?: string;
-  /** Name of the Hermes profile this delegation was routed to before agents replaced profiles. Only ever present on old history; kept so it still displays. */
+  /** Name of the legacy profile this delegation was routed to before agents replaced profiles. Only ever present on old history; kept so it still displays. */
   profile?: string;
   /** Whether the rule (or the manual delegation) had yolo mode on: tool approvals are approved automatically. */
   yolo?: boolean;

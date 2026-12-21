@@ -67,7 +67,7 @@ export function truncate(s: string, max: number): string {
   return chars.slice(0, max).join("") + "…"
 }
 
-/** The agent a delegation went to, falling back to the Hermes profile name that old history carries instead. */
+/** The agent a delegation went to, falling back to the legacy profile name that old history carries instead. */
 export function agentNameOf(rule: RuleSnapshot): string | undefined {
   return rule.agent ?? rule.profile
 }
