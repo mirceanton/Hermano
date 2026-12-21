@@ -9,7 +9,7 @@ import { alerts, delegations, type AlertRow } from "../db/schema.js";
 import { createRule } from "../rules/queries.js";
 import { updateSettingsRow } from "../settings/queries.js";
 import { createAgent, deleteAgent, NO_AUTH, type StoredAgentAuth } from "../agents/queries.js";
-import { cancelDelegation, cancelDelegationWithEffectiveConfig, dispatch, dispatchWithEffectiveConfig, startSweeper } from "./delegate.js";
+import { cancelDelegation, cancelDelegationWithEffectiveConfig, dispatch, dispatchWithEffectiveConfig, resumeRunningDelegations, startSweeper } from "./delegate.js";
 import { getLatestDelegation, markDispatched, NoCancellableDelegationError, recordAgentReport } from "./queries.js";
 const BASE_ENV = { HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" };
 
@@ -549,5 +549,104 @@ describe("agent-aware dispatch", () => {
 
     expect(fallback.calls).toHaveLength(0);
     expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
+  });
+});
+
+describe("resumeRunningDelegations", () => {
+  const config = () => loadConfig({ ...BASE_ENV, HERMANO_POLL_INTERVAL_MS: "10", HERMANO_DISPATCH_TIMEOUT_MS: "5000" });
+
+  /** A delegation left "running" by a previous process: its task is on the agent, nothing is polling it. */
+  async function leaveRunning(db: Db, agent: FakeA2aServer, fingerprint: string, dispatchedAgoMs = 0) {
+    const sent = await clientFor(agent).sendMessage("alert", 2000);
+    const alert = createPendingAlert(db, fingerprint);
+    const registered = createAgent(db, { name: `agent-${fingerprint}`, cardUrl: agent.agentCardUrl, ...NO_AUTH });
+    db.update(delegations)
+      .set({
+        agentId: registered.id,
+        ruleSnapshot: { name: "rule", agent: registered.name },
+        state: "running",
+        runId: sent.taskId,
+        dispatchedAt: new Date(Date.now() - dispatchedAgoMs),
+      })
+      .where(eq(delegations.alertId, alert.id))
+      .run();
+    return { alert, registered, taskId: sent.taskId };
+  }
+
+  it("resumes polling a running task and records its outcome once it ends", async () => {
+    const agent = await startAgent();
+    agent.workMs = 150;
+    agent.reply = "finished after the restart";
+    const db = createTestDb();
+    const { alert } = await leaveRunning(db, agent, "fp1");
+
+    resumeRunningDelegations(db, config());
+
+    const latest = await waitForOutcome(db, alert.id, "unreported");
+    expect(latest.summary).toBe("finished after the restart");
+    expect(agent.callsTo("SendMessage")).toBe(1);
+  });
+
+  it("keeps a reported outcome when the resumed task ends", async () => {
+    const agent = await startAgent();
+    agent.workMs = 100;
+    const db = createTestDb();
+    const { alert } = await leaveRunning(db, agent, "fp1");
+    recordAgentReport(db, getLatestDelegation(db, alert.id)!.delegationToken!, { outcome: "mitigated", summary: "scaled up" });
+
+    resumeRunningDelegations(db, config());
+
+    const latest = await waitForOutcome(db, alert.id, "mitigated");
+    expect(latest.summary).toBe("scaled up");
+  });
+
+  it("keeps the original deadline: a task already past it is cancelled and timed out", async () => {
+    const agent = await startAgent();
+    agent.behavior = "run-forever";
+    const db = createTestDb();
+    const { alert, taskId } = await leaveRunning(db, agent, "fp1", 10_000);
+
+    resumeRunningDelegations(db, loadConfig({ ...BASE_ENV, HERMANO_POLL_INTERVAL_MS: "10", HERMANO_DISPATCH_TIMEOUT_MS: "1000" }));
+
+    await waitForOutcome(db, alert.id, "timed_out");
+    expect(agent.canceledTaskIds).toEqual([taskId]);
+  });
+
+  it("fails the delegation when the agent no longer knows the task", async () => {
+    const agent = await startAgent();
+    const db = createTestDb();
+    const { alert } = await leaveRunning(db, agent, "fp1");
+    db.update(delegations).set({ runId: "forgotten-task" }).where(eq(delegations.alertId, alert.id)).run();
+
+    resumeRunningDelegations(db, config());
+
+    const latest = await waitForOutcome(db, alert.id, "failed");
+    expect(latest.summary).toContain("no longer knows this task");
+  });
+
+  it("fails the delegation when its agent was deleted", async () => {
+    const agent = await startAgent();
+    agent.behavior = "run-forever";
+    const db = createTestDb();
+    const { alert, registered } = await leaveRunning(db, agent, "fp1");
+    deleteAgent(db, registered.id);
+
+    resumeRunningDelegations(db, config());
+
+    const latest = await waitForOutcome(db, alert.id, "failed");
+    expect(latest.summary).toContain("no longer exists");
+    expect(agent.callsTo("GetTask")).toBe(0);
+  });
+
+  it("leaves a pending delegation, with no task, alone", async () => {
+    const agent = await startAgent();
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+
+    resumeRunningDelegations(db, config());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "pending", outcome: null });
+    expect(agent.calls).toEqual([]);
   });
 });

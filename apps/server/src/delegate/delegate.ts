@@ -1,10 +1,12 @@
+import { TaskNotFoundError } from "@a2a-js/sdk/errors";
+import { and, eq, isNotNull } from "drizzle-orm";
 import { A2aClient, isTerminalState, type A2aClientLike, type A2aTaskSnapshot } from "../a2a/client.js";
 import { withReportFooter } from "../a2a/message.js";
 import { effectiveMessageTemplate, renderMessageTemplate, templateVariables } from "../a2a/template.js";
 import type { DelegationOutcome } from "@hermano/shared";
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
-import type { AgentRow, AlertRow, DelegationRow } from "../db/schema.js";
+import { alerts, delegations, type AgentRow, type AlertRow, type DelegationRow } from "../db/schema.js";
 import { getAgent } from "../agents/queries.js";
 import { getRule } from "../rules/queries.js";
 import { notifyDelegationOutcome } from "../pushover/notify.js";
@@ -106,6 +108,21 @@ function clientForDelegation(db: DbClient, delegation: DelegationRow | null): A2
   return agent ? clientForAgent(agent) : null;
 }
 
+/** The dispatch options resolved fresh from the env override, else the Settings page, with Pushover notification on every recorded outcome. */
+function effectiveDispatchOptions(db: DbClient, config: Config): DispatchOptions {
+  const dispatchConfig = effectiveDispatchConfig(config, getSettingsRow(db));
+  return {
+    dispatchTimeoutMs: dispatchConfig.dispatchTimeoutMs,
+    pollIntervalMs: dispatchConfig.pollIntervalMs,
+    publicUrl: effectivePublicUrl(config, getSettingsRow(db)),
+    onOutcome: (alert, outcome, summary) => {
+      void notifyDelegationOutcome(db, config, alert, outcome, summary).catch((err) => {
+        console.error(`pushover: notifying delegation outcome failed for ${alert.fingerprint}`, err);
+      });
+    },
+  };
+}
+
 /**
  * The entry point route handlers actually call: resolves the current
  * effective dispatch config (env override, else whatever's saved on the
@@ -117,17 +134,7 @@ function clientForDelegation(db: DbClient, delegation: DelegationRow | null): A2
  * client, unrelated to this settings-resolution concern.
  */
 export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alertsToDispatch: AlertRow[]): void {
-  const dispatchConfig = effectiveDispatchConfig(config, getSettingsRow(db));
-  const opts: DispatchOptions = {
-    dispatchTimeoutMs: dispatchConfig.dispatchTimeoutMs,
-    pollIntervalMs: dispatchConfig.pollIntervalMs,
-    publicUrl: effectivePublicUrl(config, getSettingsRow(db)),
-    onOutcome: (alert, outcome, summary) => {
-      void notifyDelegationOutcome(db, config, alert, outcome, summary).catch((err) => {
-        console.error(`pushover: notifying delegation outcome failed for ${alert.fingerprint}`, err);
-      });
-    },
-  };
+  const opts = effectiveDispatchOptions(db, config);
 
   for (const alert of alertsToDispatch) {
     const delegation = getLatestDelegation(db, alert.id);
@@ -212,22 +219,36 @@ async function dispatchOne(db: DbClient, client: A2aClientLike, alert: AlertRow,
   console.info(`delegate: sent ${alert.fingerprint} to the agent (task_id=${sent.taskId || "none"}, state=${sent.state})`);
   markDispatched(db, alert.id, sent.taskId || null);
 
+  await trackTask(db, client, alert, sent, Date.now() + opts.dispatchTimeoutMs, opts);
+}
+
+/**
+ * Polls an accepted task until it ends or deadlineAt passes, then records
+ * Hermano's outcome for it (which yields to one the agent already reported).
+ * Shared by a fresh dispatch and by re-attaching to a task after a restart.
+ */
+async function trackTask(
+  db: DbClient,
+  client: A2aClientLike,
+  alert: AlertRow,
+  sent: A2aTaskSnapshot,
+  deadlineAt: number,
+  opts: Pick<DispatchOptions, "pollIntervalMs" | "onOutcome">,
+): Promise<void> {
   let final = sent;
   if (!isTerminalState(sent.state)) {
     try {
-      final = await pollTask(client, sent.taskId, {
-        pollIntervalMs: opts.pollIntervalMs,
-        deadlineAt: Date.now() + opts.dispatchTimeoutMs,
-      });
+      final = await pollTask(client, sent.taskId, { pollIntervalMs: opts.pollIntervalMs, deadlineAt });
     } catch (err) {
       if (err instanceof PollTimeoutError) {
-        console.warn(`delegate: giving up on task ${sent.taskId} for ${alert.fingerprint} after ${opts.dispatchTimeoutMs}ms`);
+        console.warn(`delegate: giving up on task ${sent.taskId} for ${alert.fingerprint} after its deadline`);
         await cancelTaskBestEffort(client, sent.taskId);
         recordOrWarn(db, alert, sent.taskId, "timed_out", "gave up waiting for the agent's task to finish", opts.onOutcome);
         return;
       }
       console.error(`delegate: polling task ${sent.taskId} failed for ${alert.fingerprint}`, err);
-      recordOrWarn(db, alert, sent.taskId, "failed", err instanceof Error ? err.message : String(err), opts.onOutcome);
+      const reason = err instanceof TaskNotFoundError ? "the agent no longer knows this task" : err instanceof Error ? err.message : String(err);
+      recordOrWarn(db, alert, sent.taskId, "failed", reason, opts.onOutcome);
       return;
     }
   }
@@ -235,6 +256,40 @@ async function dispatchOne(db: DbClient, client: A2aClientLike, alert: AlertRow,
   const { outcome, summary } = outcomeOfTask(final);
   console.info(`delegate: task ${sent.taskId} ended for ${alert.fingerprint} (state=${final.state}, outcome=${outcome})`);
   recordOrWarn(db, alert, sent.taskId, outcome, summary, opts.onOutcome);
+}
+
+/**
+ * Re-attaches to the A2A tasks of delegations that were running when the
+ * server last stopped: each resumes polling against the agent it was sent
+ * to, with its original deadline (dispatch time + dispatch timeout, not
+ * restarted). One whose agent has since been deleted is failed with that
+ * reason; a task the agent no longer knows fails too. Delegations without a
+ * task ID (still pending) are left to the sweeper. Like dispatch(), it
+ * returns immediately and the trackers run on their own.
+ */
+export function resumeRunningDelegations(db: DbClient, config: Config): void {
+  const opts = effectiveDispatchOptions(db, config);
+  const rows = db
+    .select({ delegation: delegations, alert: alerts })
+    .from(delegations)
+    .innerJoin(alerts, eq(delegations.alertId, alerts.id))
+    .where(and(eq(delegations.state, "running"), isNotNull(delegations.runId)))
+    .all();
+
+  for (const { delegation, alert } of rows) {
+    const taskId = delegation.runId!;
+    const client = clientForDelegation(db, delegation);
+    if (!client) {
+      recordOrWarn(db, alert, taskId, "failed", `${noAgentReason(delegation)}, so its task can't be tracked after the restart`, opts.onOutcome);
+      continue;
+    }
+    console.info(`delegate: resuming task ${taskId} for ${alert.fingerprint}`);
+    const deadlineAt = (delegation.dispatchedAt ?? delegation.delegatedAt).getTime() + opts.dispatchTimeoutMs;
+    const snapshot: A2aTaskSnapshot = { taskId, state: "unknown", lastMessage: "" };
+    void trackTask(db, client, alert, snapshot, deadlineAt, opts).catch((err) => {
+      console.error(`delegate: unexpected error resuming task ${taskId} for ${alert.fingerprint}`, err);
+    });
+  }
 }
 
 function recordOrWarn(

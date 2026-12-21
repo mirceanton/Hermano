@@ -4,7 +4,7 @@ import { initOidcClient } from "./auth/oidc.js";
 import { loadConfig, type Config } from "./config.js";
 import { createDbClient } from "./db/client.js";
 import { runMigrations } from "./db/migrate.js";
-import { startSweeper } from "./delegate/delegate.js";
+import { resumeRunningDelegations, startSweeper } from "./delegate/delegate.js";
 import { startReconciler } from "./reconcile/reconcile.js";
 import { effectiveOidcConfig } from "./settings/effective.js";
 import { ensureSessionSecret, getSettingsRow } from "./settings/queries.js";
@@ -53,6 +53,7 @@ async function main(): Promise<void> {
       : "Alertmanager reconciliation is not configured (HERMANO_ALERTMANAGER_URL unset) — resolved alerts rely solely on webhook delivery",
   );
 
+  resumeRunningDelegations(db, runtimeConfig);
   const stopSweeper = startSweeper(db, runtimeConfig);
   const stopReconciler = startReconciler(db, runtimeConfig);
   app.addHook("onClose", async () => {

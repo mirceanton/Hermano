@@ -1,3 +1,4 @@
+import { TaskNotFoundError } from "@a2a-js/sdk/errors";
 import { isTerminalState, type A2aClientLike, type A2aTaskSnapshot } from "../a2a/client.js";
 import type { DelegationOutcome } from "@hermano/shared";
 
@@ -15,9 +16,9 @@ function sleep(ms: number): Promise<void> {
 /**
  * Calls GetTask every pollIntervalMs until the task reaches a terminal A2A
  * state or deadlineAt passes (PollTimeoutError). A failed GetTask — a network
- * blip, or an agent that has lost the task — is just retried on the next tick
- * until the deadline, so a task the agent forgot ends as timed out rather
- * than hanging. Interrupted states (input/auth required) and unrecognised
+ * blip — is just retried on the next tick until the deadline. An agent that
+ * says it doesn't know the task (TaskNotFoundError) can't recover it, so that
+ * is rethrown straight away rather than waited out. Interrupted states (input/auth required) and unrecognised
  * ones count as "still running", failing open toward waiting.
  */
 export async function pollTask(
@@ -34,6 +35,7 @@ export async function pollTask(
       const snapshot = await client.getTask(taskId);
       if (isTerminalState(snapshot.state)) return snapshot;
     } catch (err) {
+      if (err instanceof TaskNotFoundError) throw err;
       console.warn(`delegate: polling task ${taskId} failed, will retry`, err);
     }
 
