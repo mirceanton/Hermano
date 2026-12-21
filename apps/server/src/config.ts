@@ -26,6 +26,10 @@ const envSchema = z.object({
   OIDC_CLIENT_ID: z.string().min(1).optional(),
   OIDC_CLIENT_SECRET: z.string().min(1).optional(),
   OIDC_REDIRECT_URL: z.string().url().optional(),
+  // Optional login restriction: when OIDC_REQUIRED_GROUP is set, the ID
+  // token's OIDC_GROUPS_CLAIM must contain that value or login gets a 403.
+  OIDC_REQUIRED_GROUP: z.string().min(1).optional(),
+  OIDC_GROUPS_CLAIM: z.string().min(1).default("groups"),
   SESSION_SECRET: z.string().min(32, "SESSION_SECRET must be at least 32 characters").optional(),
   HERMANO_PUSHOVER_API_TOKEN: z.string().min(1).optional(),
   HERMANO_PUSHOVER_USER_KEY: z.string().min(1).optional(),
@@ -44,6 +48,10 @@ export interface OidcConfig {
   clientId: string;
   clientSecret: string;
   redirectUrl: string;
+  /** When set, only users whose groups claim contains this value may log in. null = no restriction. */
+  requiredGroup: string | null;
+  /** ID token claim holding the user's groups (a string array or a single string). Dotted paths reach nested claims. */
+  groupsClaim: string;
 }
 
 export interface HermesConfig {
@@ -140,6 +148,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
         clientId: parsed.OIDC_CLIENT_ID!,
         clientSecret: parsed.OIDC_CLIENT_SECRET!,
         redirectUrl: parsed.OIDC_REDIRECT_URL ?? `${publicUrl}/auth/callback`,
+        requiredGroup: parsed.OIDC_REQUIRED_GROUP ?? null,
+        groupsClaim: parsed.OIDC_GROUPS_CLAIM,
       }
     : null;
 

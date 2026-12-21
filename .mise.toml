@@ -1,5 +1,5 @@
 [tools]
-node = "26.13.0"
+node = "26.15.1"
 
 # CI Tools
 "aqua:rhysd/actionlint" = "1"

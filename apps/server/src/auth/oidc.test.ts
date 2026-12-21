@@ -15,6 +15,8 @@ const oidcConfig: OidcConfig = {
   clientId: "hermano",
   clientSecret: "secret",
   redirectUrl: "https://hermano.test/auth/callback",
+  requiredGroup: null,
+  groupsClaim: "groups",
 };
 
 function fakeLog(): FastifyBaseLogger {
@@ -86,5 +88,43 @@ describe("initOidcClient", () => {
     expect(discoveryMock).toHaveBeenCalledTimes(5);
     expect(log.error).toHaveBeenCalledTimes(1);
     expect(() => getOidcClient()).toThrow(/OIDC is not available/);
+  });
+});
+
+describe("isUserAllowed", () => {
+  it("allows everyone when no group is required", async () => {
+    const { isUserAllowed } = await import("./oidc.js");
+    expect(isUserAllowed({}, oidcConfig)).toBe(true);
+  });
+
+  it("allows a user whose groups claim contains the required group", async () => {
+    const { isUserAllowed } = await import("./oidc.js");
+    const cfg = { ...oidcConfig, requiredGroup: "ai" };
+    expect(isUserAllowed({ groups: ["staff", "ai"] }, cfg)).toBe(true);
+  });
+
+  it("rejects a user without the group, with a missing claim, or with a non-array junk claim", async () => {
+    const { isUserAllowed } = await import("./oidc.js");
+    const cfg = { ...oidcConfig, requiredGroup: "ai" };
+    expect(isUserAllowed({ groups: ["staff"] }, cfg)).toBe(false);
+    expect(isUserAllowed({}, cfg)).toBe(false);
+    expect(isUserAllowed({ groups: 42 }, cfg)).toBe(false);
+  });
+
+  it("accepts a single-string claim and Keycloak full group paths", async () => {
+    const { isUserAllowed } = await import("./oidc.js");
+    const cfg = { ...oidcConfig, requiredGroup: "ai" };
+    expect(isUserAllowed({ groups: "ai" }, cfg)).toBe(true);
+    expect(isUserAllowed({ groups: ["/ai"] }, cfg)).toBe(true);
+    expect(isUserAllowed({ groups: ["/ai"] }, { ...cfg, requiredGroup: "/ai" })).toBe(true);
+  });
+
+  it("supports a custom claim name and dotted paths into nested claims", async () => {
+    const { isUserAllowed } = await import("./oidc.js");
+    const claims = { resource_access: { hermano: { roles: ["admin"] } }, roles: ["x"] };
+    const nested = { ...oidcConfig, requiredGroup: "admin", groupsClaim: "resource_access.hermano.roles" };
+    expect(isUserAllowed(claims, nested)).toBe(true);
+    expect(isUserAllowed(claims, { ...nested, requiredGroup: "other" })).toBe(false);
+    expect(isUserAllowed(claims, { ...oidcConfig, requiredGroup: "x", groupsClaim: "roles" })).toBe(true);
   });
 });

@@ -134,8 +134,24 @@ describe("loadConfig", () => {
       clientId: "hermano",
       clientSecret: "secret",
       redirectUrl: `${config.webBaseUrl}/auth/callback`,
+      requiredGroup: null,
+      groupsClaim: "groups",
     });
     expect(config.envLocks.oidc).toBe(true);
+  });
+
+  it("reads OIDC_REQUIRED_GROUP and OIDC_GROUPS_CLAIM", () => {
+    const config = loadConfig({
+      ...BASE_ENV,
+      OIDC_ISSUER_URL: "https://auth.example.com",
+      OIDC_CLIENT_ID: "hermano",
+      OIDC_CLIENT_SECRET: "secret",
+      OIDC_REQUIRED_GROUP: "ai",
+      OIDC_GROUPS_CLAIM: "roles",
+      SESSION_SECRET,
+    });
+    expect(config.oidc?.requiredGroup).toBe("ai");
+    expect(config.oidc?.groupsClaim).toBe("roles");
   });
 
   it("honors an explicit OIDC_REDIRECT_URL override", () => {
