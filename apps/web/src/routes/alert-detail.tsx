@@ -2,7 +2,7 @@ import type { Delegation } from "@hermano/shared"
 import { ArrowLeft } from "lucide-react"
 import { useState } from "react"
 import { Link, useParams } from "react-router"
-import { StatusBadge } from "@/components/status-badge"
+import { isRetryableOutcome, StatusBadge } from "@/components/status-badge"
 import { SummaryMarkdown } from "@/components/summary-markdown"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -21,7 +21,7 @@ function DelegationDialog({ delegation, alertName, onClose }: { delegation: Dele
           <DialogTitle>{alertName}</DialogTitle>
         </DialogHeader>
         <div className="flex items-center gap-2">
-          <StatusBadge status={delegation.status} />
+          <StatusBadge state={delegation.state} outcome={delegation.outcome} />
           <span className="text-sm text-muted-foreground">
             via {delegation.rule.name}
             {delegation.rule.profile && ` → ${delegation.rule.profile}`}
@@ -102,7 +102,7 @@ export function AlertDetailPage() {
   }
 
   const canDelegate = alert.resolvedAt == null
-  const status = alert.latestDelegation?.status
+  const latest = alert.latestDelegation
 
   return (
     <div>
@@ -123,7 +123,7 @@ export function AlertDetailPage() {
           </div>
         </div>
 
-        {canDelegate && status === "dispatched" && (
+        {canDelegate && latest?.state === "running" && (
           <Button
             variant="destructive"
             disabled={cancelDelegation.isPending}
@@ -137,9 +137,9 @@ export function AlertDetailPage() {
           </Button>
         )}
 
-        {canDelegate && status !== "dispatched" && (
+        {canDelegate && latest?.state !== "running" && (
           <Button disabled={delegateNow.isPending} onClick={() => delegateNow.mutate()}>
-            {status === "failed" || status === "timed_out" || status === "cancelled" ? "Retry" : status ? "Delegate again" : "Delegate now"}
+            {isRetryableOutcome(latest?.outcome) ? "Retry" : latest ? "Delegate again" : "Delegate now"}
           </Button>
         )}
       </div>
@@ -226,7 +226,7 @@ export function AlertDetailPage() {
                   <span className="text-muted-foreground">·</span>
                   <span className="text-muted-foreground">{ep.timesFired}× fired</span>
                 </span>
-                {ep.latestDelegationStatus && <StatusBadge status={ep.latestDelegationStatus} />}
+                {ep.latestDelegationState && <StatusBadge state={ep.latestDelegationState} outcome={ep.latestDelegationOutcome} />}
               </Link>
             ))}
           </div>
@@ -259,7 +259,7 @@ export function AlertDetailPage() {
                       {d.rule.profile && <div className="text-xs text-muted-foreground">→ {d.rule.profile}</div>}
                     </td>
                     <td className="px-3 py-2">
-                      <StatusBadge status={d.status} />
+                      <StatusBadge state={d.state} outcome={d.outcome} />
                     </td>
                     <td className="px-3 py-2 text-muted-foreground">
                       {formatDuration(d.delegatedAt, d.dispatchedAt, d.completedAt) || "—"}

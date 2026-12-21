@@ -1,6 +1,16 @@
 import type { LabelMap } from "./label-map.js";
 
-export type DelegationStatus = "pending" | "dispatched" | "completed" | "failed" | "timed_out" | "cancelled";
+/** Where a delegation is in its lifecycle. `finished` is the only terminal state. */
+export type DelegationState = "pending" | "running" | "awaiting_input" | "finished";
+
+/** Outcomes the agent reports itself. */
+export type AgentDelegationOutcome = "resolved" | "mitigated" | "no_action_needed" | "needs_human" | "failed";
+
+/** Outcomes Hermano sets when the agent didn't (or couldn't) report one. */
+export type HermanoDelegationOutcome = "timed_out" | "cancelled" | "dispatch_failed" | "unreported";
+
+/** How a finished delegation ended. Null until the delegation's state is `finished`. */
+export type DelegationOutcome = AgentDelegationOutcome | HermanoDelegationOutcome;
 
 export interface RuleSnapshot {
   name: string;
@@ -76,7 +86,8 @@ export interface Delegation extends DelegationUsage {
   triggerId: number | null;
   ruleId: number | null;
   rule: RuleSnapshot;
-  status: DelegationStatus;
+  state: DelegationState;
+  outcome: DelegationOutcome | null;
   runId: string | null;
   delegatedAt: number;
   dispatchedAt: number | null;
@@ -94,7 +105,8 @@ export interface DelegationLogEntry extends Delegation {
 
 export interface LatestDelegationSummary extends DelegationUsage {
   id: number;
-  status: DelegationStatus;
+  state: DelegationState;
+  outcome: DelegationOutcome | null;
   ruleName: string;
   summary: string | null;
   runId: string | null;
@@ -135,7 +147,8 @@ export interface RelatedEpisode {
   startsAt: number;
   resolvedAt: number | null;
   timesFired: number;
-  latestDelegationStatus: DelegationStatus | null;
+  latestDelegationState: DelegationState | null;
+  latestDelegationOutcome: DelegationOutcome | null;
 }
 
 export interface AlertDetail extends AlertListItem {

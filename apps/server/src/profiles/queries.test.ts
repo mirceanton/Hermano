@@ -81,7 +81,8 @@ describe("deleting a profile", () => {
         alertId: alert.id,
         profileId: profile.id,
         ruleSnapshot: { name: "r", profile: "sre-bot" },
-        status: "completed",
+        state: "finished",
+        outcome: "resolved",
         delegatedAt: now,
         createdAt: now,
       })

@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import { createTestDb } from "../db/test-helpers.js";
-import type { DelegationStatus } from "@hermano/shared";
+import type { DelegationOutcome } from "@hermano/shared";
 import { loadConfig } from "../config.js";
 import { alerts, delegations, type AlertRow } from "../db/schema.js";
 import type { HermesClientLike, HermesRun } from "../hermes/client.js";
@@ -36,7 +36,7 @@ function createPendingAlert(db: Db, fingerprint: string): AlertRow {
     .values({
       alertId: alert.id,
       ruleSnapshot: { name: "manual" },
-      status: "pending",
+      state: "pending",
       delegatedAt: now,
       createdAt: now,
     })
@@ -44,11 +44,12 @@ function createPendingAlert(db: Db, fingerprint: string): AlertRow {
   return alert;
 }
 
-async function waitForStatus(db: Db, alertId: number, want: DelegationStatus, timeoutMs = 2000) {
+async function waitForOutcome(db: Db, alertId: number, want: DelegationOutcome, timeoutMs = 2000) {
   await vi.waitFor(
     () => {
       const latest = getLatestDelegation(db, alertId);
-      expect(latest?.status).toBe(want);
+      expect(latest?.state).toBe("finished");
+      expect(latest?.outcome).toBe(want);
     },
     { timeout: timeoutMs, interval: 10 },
   );
@@ -76,9 +77,9 @@ describe("dispatch", () => {
 
     dispatch(db, client, [alert], { dispatchTimeoutMs: 2000, pollIntervalMs: 10, onOutcome });
 
-    const latest = await waitForStatus(db, alert.id, "completed");
+    const latest = await waitForOutcome(db, alert.id, "resolved");
     expect(latest.runId).toBe("run-1");
-    expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "completed", "fixed it");
+    expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "resolved", "fixed it");
   });
 
   it("marks failed when creating the run itself fails, without invoking onOutcome", async () => {
@@ -93,9 +94,9 @@ describe("dispatch", () => {
 
     dispatch(db, client, [alert], { dispatchTimeoutMs: 2000, pollIntervalMs: 10, onOutcome });
 
-    const latest = await waitForStatus(db, alert.id, "failed");
+    const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
     expect(latest.summary).toBeTruthy();
-    // createRun failing never reaches a "dispatched" row, so there's nothing
+    // createRun failing never reaches a "running" row, so there's nothing
     // for the dispatch worker to resolve — onOutcome is scoped to that.
     expect(onOutcome).not.toHaveBeenCalled();
   });
@@ -108,7 +109,7 @@ describe("dispatch", () => {
 
     dispatch(db, client, [alert], { dispatchTimeoutMs: 2000, pollIntervalMs: 10, onOutcome });
 
-    await waitForStatus(db, alert.id, "failed");
+    await waitForOutcome(db, alert.id, "dispatch_failed");
     expect(onOutcome).not.toHaveBeenCalled();
   });
 
@@ -124,7 +125,7 @@ describe("dispatch", () => {
 
     dispatch(db, client, [alert], { dispatchTimeoutMs: 60, pollIntervalMs: 10, onOutcome });
 
-    await waitForStatus(db, alert.id, "timed_out");
+    await waitForOutcome(db, alert.id, "timed_out");
     expect(stopRun).toHaveBeenCalledWith("run-1");
     expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "timed_out", expect.any(String));
   });
@@ -141,7 +142,7 @@ describe("dispatch", () => {
 
     dispatch(db, client, [alert], { dispatchTimeoutMs: 2000, pollIntervalMs: 10, onOutcome });
 
-    await waitForStatus(db, alert.id, "failed");
+    await waitForOutcome(db, alert.id, "failed");
     expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "failed", expect.any(String));
   });
 });
@@ -163,7 +164,7 @@ describe("cancelDelegation", () => {
 
     expect(stopRun).toHaveBeenCalledWith("run-1");
     const latest = getLatestDelegation(db, alert.id);
-    expect(latest?.status).toBe("cancelled");
+    expect(latest?.outcome).toBe("cancelled");
     expect(latest?.summary).toBe("cancelled by user");
     expect(latest?.completedAt).toBeInstanceOf(Date);
   });
@@ -180,7 +181,7 @@ describe("cancelDelegation", () => {
     await cancelDelegation(db, client, alert.id);
 
     const latest = getLatestDelegation(db, alert.id);
-    expect(latest?.status).toBe("cancelled");
+    expect(latest?.outcome).toBe("cancelled");
   });
 
   it("throws NoCancellableDelegationError and never calls stopRun when there's no dispatched delegation", async () => {
@@ -191,7 +192,7 @@ describe("cancelDelegation", () => {
 
     await expect(cancelDelegation(db, client, alert.id)).rejects.toBeInstanceOf(NoCancellableDelegationError);
     expect(stopRun).not.toHaveBeenCalled();
-    expect(getLatestDelegation(db, alert.id)?.status).toBe("pending");
+    expect(getLatestDelegation(db, alert.id)?.state).toBe("pending");
   });
 
   it("throws NoCancellableDelegationError for an alert that was never delegated at all", async () => {
@@ -234,7 +235,7 @@ describe("cancelDelegationWithEffectiveConfig", () => {
         "http://settings-configured.test/v1/runs/run-1/stop",
         expect.anything(),
       );
-      expect(getLatestDelegation(db, alert.id)?.status).toBe("cancelled");
+      expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
     } finally {
       vi.unstubAllGlobals();
     }
@@ -264,7 +265,7 @@ describe("startSweeper", () => {
       .values({
         alertId: alert.id,
         ruleSnapshot: { name: "manual" },
-        status: "dispatched",
+        state: "running",
         runId: "run-1",
         delegatedAt: new Date(now.getTime() - 3_600_000),
         dispatchedAt: new Date(now.getTime() - 3_600_000),
@@ -275,7 +276,7 @@ describe("startSweeper", () => {
     const config = loadConfig({ ...BASE_ENV, HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "60000" });
     const stop = startSweeper(db, config, { pendingGraceMs: 60_000, intervalMs: 20 });
     try {
-      await waitForStatus(db, alert.id, "timed_out");
+      await waitForOutcome(db, alert.id, "timed_out");
     } finally {
       stop();
     }
@@ -303,7 +304,7 @@ describe("dispatchWithEffectiveConfig", () => {
     try {
       const config = loadConfig(BASE_ENV);
       dispatchWithEffectiveConfig(db, config, [alert]);
-      await waitForStatus(db, alert.id, "completed");
+      await waitForOutcome(db, alert.id, "resolved");
       expect(fetchSpy).toHaveBeenCalledWith(
         "http://settings-configured.test/v1/runs",
         expect.anything(),
@@ -355,9 +356,9 @@ describe("profile-aware dispatch", () => {
     const fetchSpy = stubHermes();
     try {
       dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [a, b, c]);
-      await waitForStatus(db, a.id, "completed");
-      await waitForStatus(db, b.id, "completed");
-      await waitForStatus(db, c.id, "completed");
+      await waitForOutcome(db, a.id, "resolved");
+      await waitForOutcome(db, b.id, "resolved");
+      await waitForOutcome(db, c.id, "resolved");
 
       const created = fetchSpy.mock.calls.map(([url]) => url.toString()).filter((u) => u.endsWith("/v1/runs"));
       expect(created.sort()).toEqual(["http://db.test/p/db/v1/runs", "http://default.test/v1/runs", "http://sre.test/v1/runs"]);
@@ -381,7 +382,7 @@ describe("profile-aware dispatch", () => {
     const fetchSpy = stubHermes();
     try {
       dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [alert]);
-      const latest = await waitForStatus(db, alert.id, "failed");
+      const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
       expect(latest.summary).toContain('"sre-bot" no longer exists');
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally {
@@ -402,7 +403,7 @@ describe("profile-aware dispatch", () => {
       await cancelDelegationWithEffectiveConfig(db, loadConfig(BASE_ENV), alert.id);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       expect(fetchSpy).toHaveBeenCalledWith("http://sre.test/v1/runs/run-1/stop", expect.anything());
-      expect(getLatestDelegation(db, alert.id)?.status).toBe("cancelled");
+      expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
     } finally {
       vi.unstubAllGlobals();
     }
@@ -421,7 +422,7 @@ describe("profile-aware dispatch", () => {
       try {
         await cancelDelegationWithEffectiveConfig(db, loadConfig(BASE_ENV), alert.id);
         expect(fetchSpy).not.toHaveBeenCalled();
-        expect(getLatestDelegation(db, alert.id)?.status).toBe("cancelled");
+        expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
       } finally {
         vi.unstubAllGlobals();
       }
@@ -437,7 +438,7 @@ describe("profile-aware dispatch", () => {
       const fetchSpy = stubHermes();
       try {
         dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [alert]);
-        await waitForStatus(db, alert.id, "completed");
+        await waitForOutcome(db, alert.id, "resolved");
 
         // Must have dispatched to the shared endpoint scoped with /p/<profile>
         const created = fetchSpy.mock.calls.map(([url]) => url.toString()).filter((u) => u.endsWith("/v1/runs"));
@@ -457,7 +458,7 @@ describe("profile-aware dispatch", () => {
       const fetchSpy = stubHermes();
       try {
         dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [alert]);
-        await waitForStatus(db, alert.id, "completed");
+        await waitForOutcome(db, alert.id, "resolved");
 
         const created = fetchSpy.mock.calls.map(([url]) => url.toString()).filter((u) => u.endsWith("/v1/runs"));
         expect(created).toEqual(["http://own.test/v1/runs"]);

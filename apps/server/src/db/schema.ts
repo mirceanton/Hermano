@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { sqliteTable, integer, text, uniqueIndex, index } from "drizzle-orm/sqlite-core";
-import type { LabelMap, RuleSnapshot, DelegationStatus } from "@hermano/shared";
+import type { LabelMap, RuleSnapshot, DelegationState, DelegationOutcome } from "@hermano/shared";
 
 /**
  * One row per alert *episode* (a firing→resolved lifecycle). A given
@@ -118,11 +118,24 @@ export const delegations = sqliteTable(
     // the run on the same endpoint that created it.
     profileId: integer("profile_id").references(() => hermesProfiles.id, { onDelete: "set null" }),
     ruleSnapshot: text("rule_snapshot", { mode: "json" }).$type<RuleSnapshot>().notNull(),
-    status: text("status", {
-      enum: ["pending", "dispatched", "completed", "failed", "timed_out", "cancelled"],
-    })
-      .$type<DelegationStatus>()
-      .notNull(),
+    state: text("state", { enum: ["pending", "running", "awaiting_input", "finished"] })
+      .$type<DelegationState>()
+      .notNull()
+      .default("pending"),
+    // Null until state is "finished".
+    outcome: text("outcome", {
+      enum: [
+        "resolved",
+        "mitigated",
+        "no_action_needed",
+        "needs_human",
+        "failed",
+        "timed_out",
+        "cancelled",
+        "dispatch_failed",
+        "unreported",
+      ],
+    }).$type<DelegationOutcome>(),
     runId: text("run_id"),
     delegatedAt: integer("delegated_at", { mode: "timestamp_ms" }).notNull(),
     dispatchedAt: integer("dispatched_at", { mode: "timestamp_ms" }),
@@ -137,7 +150,7 @@ export const delegations = sqliteTable(
   },
   (table) => ({
     alertIdIdx: index("delegations_alert_id_idx").on(table.alertId),
-    statusIdx: index("delegations_status_idx").on(table.status),
+    stateIdx: index("delegations_state_idx").on(table.state),
     runIdIdx: index("delegations_run_id_idx").on(table.runId),
     delegatedAtIdx: index("delegations_delegated_at_idx").on(table.delegatedAt),
   }),

@@ -21,7 +21,8 @@ export function toDelegation(d: DelegationRow): Delegation {
     triggerId: d.triggerId,
     ruleId: d.ruleId,
     rule: d.ruleSnapshot,
-    status: d.status,
+    state: d.state,
+    outcome: d.outcome,
     runId: d.runId,
     delegatedAt: d.delegatedAt.getTime(),
     dispatchedAt: d.dispatchedAt ? d.dispatchedAt.getTime() : null,
@@ -37,7 +38,8 @@ export function toDelegation(d: DelegationRow): Delegation {
 function toLatestDelegationSummary(d: DelegationRow): LatestDelegationSummary {
   return {
     id: d.id,
-    status: d.status,
+    state: d.state,
+    outcome: d.outcome,
     ruleName: d.ruleSnapshot.name,
     summary: d.summary,
     runId: d.runId,
@@ -100,7 +102,8 @@ function getRelatedEpisodes(db: DbClient, alert: AlertRow): RelatedEpisode[] {
       startsAt: row.startsAt.getTime(),
       resolvedAt: row.resolvedAt ? row.resolvedAt.getTime() : null,
       timesFired: getAlertTriggers(db, row.id).length,
-      latestDelegationStatus: latest ? latest.status : null,
+      latestDelegationState: latest ? latest.state : null,
+      latestDelegationOutcome: latest ? latest.outcome : null,
     };
   });
 }
@@ -138,27 +141,14 @@ function buildTimeline(triggers: AlertTriggerRow[], delegations: DelegationRow[]
     const profile = d.ruleSnapshot.profile ? ` → ${d.ruleSnapshot.profile}` : "";
     if (d.delegatedAt) events.push({ at: d.delegatedAt.getTime(), label: `Delegated to ${rule}${profile}` });
     if (d.dispatchedAt) events.push({ at: d.dispatchedAt.getTime(), label: "Dispatched to Hermes" });
-    if (d.completedAt) events.push({ at: d.completedAt.getTime(), label: `Agent ${delegationLabel(d.status)}` });
+    if (d.completedAt) events.push({ at: d.completedAt.getTime(), label: `Agent ${delegationLabel(d.outcome)}` });
   }
 
   return events.sort((a, b) => a.at - b.at);
 }
 
-function delegationLabel(status: DelegationRow["status"]): string {
-  switch (status) {
-    case "pending":
-      return "pending";
-    case "dispatched":
-      return "dispatched";
-    case "completed":
-      return "completed";
-    case "failed":
-      return "failed";
-    case "timed_out":
-      return "timed out";
-    case "cancelled":
-      return "cancelled";
-  }
+function delegationLabel(outcome: DelegationRow["outcome"]): string {
+  return outcome ? outcome.replaceAll("_", " ") : "finished";
 }
 
 export function getAlertById(db: DbClient, id: number): AlertRow | null {

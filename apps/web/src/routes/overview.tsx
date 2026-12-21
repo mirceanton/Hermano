@@ -2,7 +2,7 @@ import type { AlertListItem } from "@hermano/shared"
 import { useState } from "react"
 import { useNavigate } from "react-router"
 import { RuleDialog } from "@/components/rule-dialog"
-import { StatusBadge } from "@/components/status-badge"
+import { isRetryableOutcome, StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { formatRelativeTime, formatTokenCount, truncate } from "@/lib/format"
@@ -54,7 +54,7 @@ function NeedsAttentionPanel({ undelegated, failed }: { undelegated: number; fai
 function AlertCard({ alert, onForwardKind }: { alert: AlertListItem; onForwardKind: (alert: AlertListItem) => void }) {
   const navigate = useNavigate()
   const delegateNow = useDelegateAlert(alert.id)
-  const status = alert.latestDelegation?.status
+  const latest = alert.latestDelegation
 
   return (
     <div
@@ -65,7 +65,7 @@ function AlertCard({ alert, onForwardKind }: { alert: AlertListItem; onForwardKi
         <div className={`truncate font-heading text-base font-extrabold ${severityTextClass(alert.severity)}`}>
           {alert.alertName}
         </div>
-        {status && <StatusBadge status={status} />}
+        {latest && <StatusBadge state={latest.state} outcome={latest.outcome} />}
       </div>
 
       <div className="flex gap-3 text-[11px] text-muted-foreground">
@@ -83,12 +83,12 @@ function AlertCard({ alert, onForwardKind }: { alert: AlertListItem; onForwardKi
         <Button type="button" variant="ghost" size="sm" onClick={() => onForwardKind(alert)}>
           Forward this kind →
         </Button>
-        {!status && (
+        {!latest && (
           <Button type="button" size="sm" disabled={delegateNow.isPending} onClick={() => delegateNow.mutate()}>
             Delegate now
           </Button>
         )}
-        {(status === "failed" || status === "timed_out" || status === "cancelled") && (
+        {isRetryableOutcome(latest?.outcome) && (
           <Button type="button" size="sm" disabled={delegateNow.isPending} onClick={() => delegateNow.mutate()}>
             Retry
           </Button>

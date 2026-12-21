@@ -8,9 +8,10 @@ import { notifyDelegationOutcome } from "../pushover/notify.js";
 import { effectiveHermesConfig, effectiveSystemPrompt } from "../settings/effective.js";
 import { getSettingsRow } from "../settings/queries.js";
 import {
-  cancelDispatchedDelegation,
+  cancelRunningDelegation,
   countAlertTriggers,
   getLatestDelegation,
+  type HermesRunOutcome,
   markDispatchFailed,
   markDispatched,
   NoCancellableDelegationError,
@@ -41,7 +42,7 @@ export interface DispatchOptions {
   /** Defaults to hermes/prompt.ts's RUN_INSTRUCTIONS inside HermesClient.createRun when omitted. */
   instructions?: string;
   /** Called once a terminal outcome is actually persisted (i.e. recordDelegationOutcome matched a row) — e.g. to fire a Pushover notification. Never awaited; errors are the caller's responsibility. */
-  onOutcome?: (alert: AlertRow, status: "completed" | "failed" | "timed_out", summary: string) => void;
+  onOutcome?: (alert: AlertRow, outcome: HermesRunOutcome, summary: string) => void;
 }
 
 /**
@@ -114,8 +115,8 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
     dispatchTimeoutMs: hermes.dispatchTimeoutMs,
     pollIntervalMs: hermes.pollIntervalMs,
     instructions: effectiveSystemPrompt(settings),
-    onOutcome: (alert, status, summary) => {
-      void notifyDelegationOutcome(db, config, alert, status, summary).catch((err) => {
+    onOutcome: (alert, outcome, summary) => {
+      void notifyDelegationOutcome(db, config, alert, outcome, summary).catch((err) => {
         console.error(`pushover: notifying delegation outcome failed for ${alert.fingerprint}`, err);
       });
     },
@@ -133,19 +134,19 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
 }
 
 /**
- * Cancels an alert's currently-dispatched delegation: best-effort stops the
+ * Cancels an alert's currently-running delegation: best-effort stops the
  * underlying Hermes run, then unconditionally marks the delegation
- * "cancelled" regardless of whether that stop actually succeeded — mirrors
+ * cancelled regardless of whether that stop actually succeeded — mirrors
  * dispatchOne's own handling of the dispatch-timeout path, where stopRun is
  * likewise best-effort and never blocks recording the outcome. The operator
  * clicking Cancel means "stop tracking/paging for this run," which a failed
  * remote stop shouldn't get in the way of. Throws NoCancellableDelegationError
- * if the alert's latest delegation isn't currently "dispatched" (nothing to
+ * if the alert's latest delegation isn't currently running (nothing to
  * cancel) — callers map that to a 409.
  */
 export async function cancelDelegation(db: DbClient, client: HermesClientLike | null, alertId: number): Promise<void> {
   const delegation = getLatestDelegation(db, alertId);
-  if (!delegation || delegation.status !== "dispatched" || !delegation.runId) {
+  if (!delegation || delegation.state !== "running" || !delegation.runId) {
     throw new NoCancellableDelegationError();
   }
 
@@ -161,7 +162,7 @@ export async function cancelDelegation(db: DbClient, client: HermesClientLike | 
     console.warn(`delegate: hermes profile for run ${runId} no longer exists; marking it cancelled without stopping it`);
   }
 
-  cancelDispatchedDelegation(db, alertId, "cancelled by user");
+  cancelRunningDelegation(db, alertId, "cancelled by user");
 }
 
 /**
@@ -207,8 +208,9 @@ async function dispatchOne(db: DbClient, client: HermesClientLike, alert: AlertR
       pollIntervalMs: opts.pollIntervalMs,
       deadlineAt: Date.now() + opts.dispatchTimeoutMs,
     });
-    console.info(`delegate: hermes run ${runId} finished for ${alert.fingerprint} (status=${outcome.status})`);
-    recordOrWarn(db, alert, runId, outcome.status, outcome.summary, outcome.usage, opts.onOutcome);
+    const hermesOutcome = outcome.status === "completed" ? "resolved" : "failed";
+    console.info(`delegate: hermes run ${runId} finished for ${alert.fingerprint} (outcome=${hermesOutcome})`);
+    recordOrWarn(db, alert, runId, hermesOutcome, outcome.summary, outcome.usage, opts.onOutcome);
   } catch (err) {
     if (err instanceof PollTimeoutError) {
       console.warn(`delegate: giving up on hermes run ${runId} for ${alert.fingerprint} after ${opts.dispatchTimeoutMs}ms`);
@@ -227,17 +229,17 @@ function recordOrWarn(
   db: DbClient,
   alert: AlertRow,
   runId: string,
-  status: "completed" | "failed" | "timed_out",
+  outcome: HermesRunOutcome,
   summary: string,
   usage: { inputTokens: number; outputTokens: number; totalTokens: number } | null,
   onOutcome: DispatchOptions["onOutcome"],
 ): void {
-  const matched = recordDelegationOutcome(db, alert.id, status, summary, usage);
+  const matched = recordDelegationOutcome(db, alert.id, outcome, summary, usage);
   if (!matched) {
-    console.warn(`delegate: no dispatched row found to resolve for ${alert.fingerprint} (run_id=${runId}, likely already swept)`);
+    console.warn(`delegate: no running row found to resolve for ${alert.fingerprint} (run_id=${runId}, likely already swept)`);
     return;
   }
-  onOutcome?.(alert, status, summary);
+  onOutcome?.(alert, outcome, summary);
 }
 
 export interface SweeperOptions {
@@ -246,8 +248,8 @@ export interface SweeperOptions {
 }
 
 /**
- * Periodically marks alerts stuck "pending" (past pendingGrace) as failed,
- * and alerts stuck "dispatched" (past dispatchTimeout) as timed out. In
+ * Periodically marks delegations stuck "pending" (past pendingGrace) as dispatch_failed,
+ * and delegations stuck "running" (past dispatchTimeout) as timed_out. In
  * normal operation the dispatch worker resolves its own row directly once
  * its run finishes; this only matters as a restart-recovery net if the
  * server itself crashes/restarts mid-poll. dispatchTimeoutMs is resolved

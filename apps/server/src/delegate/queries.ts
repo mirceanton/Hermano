@@ -9,6 +9,7 @@ import {
   type AlertTriggerRow,
   type DelegationRow,
 } from "../db/schema.js";
+import type { DelegationOutcome } from "@hermano/shared";
 import { getProfile } from "../profiles/queries.js";
 import { matchRule } from "../rules/matcher.js";
 
@@ -62,7 +63,7 @@ function hasInFlightDelegation(db: DbClient, alertId: number): boolean {
   const row = db
     .select({ value: count() })
     .from(delegations)
-    .where(and(eq(delegations.alertId, alertId), inArray(delegations.status, ["pending", "dispatched"])))
+    .where(and(eq(delegations.alertId, alertId), inArray(delegations.state, ["pending", "running", "awaiting_input"])))
     .get();
   return (row?.value ?? 0) > 0;
 }
@@ -100,7 +101,7 @@ export function markManualDelegation(db: DbClient, alertId: number): AlertRow {
       alertId,
       profileId: profile?.id ?? null,
       ruleSnapshot: { name: "manual", ...(profile && { profile: profile.name }) },
-      status: "pending",
+      state: "pending",
       delegatedAt: now,
       createdAt: now,
     })
@@ -111,16 +112,16 @@ export function markManualDelegation(db: DbClient, alertId: number): AlertRow {
 
 export function markDispatched(db: DbClient, alertId: number, runId: string): void {
   db.update(delegations)
-    .set({ status: "dispatched", runId, dispatchedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), eq(delegations.status, "pending")))
+    .set({ state: "running", runId, dispatchedAt: new Date() })
+    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "pending")))
     .run();
 }
 
 /** Records that creating the Hermes run itself failed — a terminal outcome reached immediately, no dispatch ever happening. */
 export function markDispatchFailed(db: DbClient, alertId: number, reason: string): void {
   db.update(delegations)
-    .set({ status: "failed", summary: reason, completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), eq(delegations.status, "pending")))
+    .set({ state: "finished", outcome: "dispatch_failed", summary: reason, completedAt: new Date() })
+    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "pending")))
     .run();
 }
 
@@ -130,48 +131,52 @@ export interface DelegationUsage {
   totalTokens: number;
 }
 
+/** The outcomes the Hermes path can record once a run it started ends. */
+export type HermesRunOutcome = Extract<DelegationOutcome, "resolved" | "failed" | "timed_out">;
+
 /**
- * Resolves a dispatched delegation to a terminal status once the dispatch
- * worker's poll loop for it finishes. Returns false if no row was still
- * "dispatched" for this alert — most likely because the stale-delegation
+ * Finishes a running delegation with an outcome once the dispatch worker's
+ * poll loop for it finishes. Returns false if no row was still "running"
+ * for this alert — most likely because the stale-delegation
  * sweeper already resolved it first (a benign race).
  */
 export function recordDelegationOutcome(
   db: DbClient,
   alertId: number,
-  status: "completed" | "failed" | "timed_out",
+  outcome: HermesRunOutcome,
   summary: string,
   usage: DelegationUsage | null,
 ): boolean {
   const rows = db
     .update(delegations)
     .set({
-      status,
+      state: "finished",
+      outcome,
       summary,
       completedAt: new Date(),
       ...(usage
         ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens }
         : {}),
     })
-    .where(and(eq(delegations.alertId, alertId), eq(delegations.status, "dispatched")))
+    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "running")))
     .returning()
     .all();
   return rows.length > 0;
 }
 
 /**
- * Atomically transitions the alert's dispatched delegation to "cancelled" —
+ * Atomically finishes the alert's running delegation with outcome "cancelled" —
  * mirrors recordDelegationOutcome's WHERE-guarded update so a race with the
  * dispatch worker's own poll-loop resolving the run first (e.g. it finishes
  * right as the operator clicks Cancel) is handled safely: zero rows matched
  * means there's nothing left to cancel, surfaced as NoCancellableDelegationError
  * rather than silently succeeding or crashing.
  */
-export function cancelDispatchedDelegation(db: DbClient, alertId: number, summary: string): DelegationRow {
+export function cancelRunningDelegation(db: DbClient, alertId: number, summary: string): DelegationRow {
   const rows = db
     .update(delegations)
-    .set({ status: "cancelled", summary, completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), eq(delegations.status, "dispatched")))
+    .set({ state: "finished", outcome: "cancelled", summary, completedAt: new Date() })
+    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "running")))
     .returning()
     .all();
   const row = rows[0];
@@ -213,9 +218,9 @@ export function listDelegations(db: DbClient, page: number): { data: DelegationL
 
 /**
  * Marks delegations stuck "pending" for longer than pendingGraceMs as
- * failed (the process likely crashed between deciding to delegate and
- * ever creating a run), and delegations stuck "dispatched" for longer
- * than dispatchTimeoutMs as timed out — a restart-recovery net: in normal
+ * dispatch_failed (the process likely crashed between deciding to delegate
+ * and ever creating a run), and delegations stuck "running" for longer
+ * than dispatchTimeoutMs as timed_out — a restart-recovery net: in normal
  * operation the dispatch worker resolves its own row directly once its
  * run finishes.
  */
@@ -228,17 +233,22 @@ export function sweepStaleDelegations(
 
   const failedRows = db
     .update(delegations)
-    .set({ status: "failed", summary: "dispatch never completed (server restart?)", completedAt: now })
-    .where(and(eq(delegations.status, "pending"), lt(delegations.delegatedAt, new Date(now.getTime() - pendingGraceMs))))
+    .set({
+      state: "finished",
+      outcome: "dispatch_failed",
+      summary: "dispatch never completed (server restart?)",
+      completedAt: now,
+    })
+    .where(and(eq(delegations.state, "pending"), lt(delegations.delegatedAt, new Date(now.getTime() - pendingGraceMs))))
     .returning()
     .all();
 
   const timedOutRows = db
     .update(delegations)
-    .set({ status: "timed_out", completedAt: now })
+    .set({ state: "finished", outcome: "timed_out", completedAt: now })
     .where(
       and(
-        eq(delegations.status, "dispatched"),
+        eq(delegations.state, "running"),
         lt(delegations.dispatchedAt, new Date(now.getTime() - dispatchTimeoutMs)),
       ),
     )

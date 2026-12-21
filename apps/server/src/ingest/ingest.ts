@@ -183,7 +183,7 @@ function applyFiring(
           ruleId: rule.id,
           profileId: profile?.id ?? null,
           ruleSnapshot: { name: rule.name, matchers: rule.matchers, ...(profile && { profile: profile.name }) },
-          status: "pending",
+          state: "pending",
           delegatedAt: now,
           createdAt: now,
         })
@@ -197,14 +197,14 @@ function applyFiring(
   // Recurrence: this firing notification arrives even though the most
   // relevant prior delegation (this episode's own, if it's still active
   // and already resolved by Hermes; otherwise the immediately-preceding
-  // episode's, if this is a brand-new one) already reads "completed" —
+  // episode's, if this is a brand-new one) already reads "resolved" —
   // the fix apparently didn't hold.
   const relevantPriorDelegation = created
     ? priorEpisode
       ? getLatestDelegationTx(tx, priorEpisode.id)
       : undefined
     : getLatestDelegationTx(tx, alert.id);
-  const recurrence = relevantPriorDelegation?.status === "completed";
+  const recurrence = relevantPriorDelegation?.outcome === "resolved";
 
   return { alert, created, newlyPending, newlyUnmanaged, recurrence };
 }

@@ -1,6 +1,7 @@
 import type { Config, PushoverConfig } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AlertRow } from "../db/schema.js";
+import type { HermesRunOutcome } from "../delegate/queries.js";
 import { effectivePublicUrl, effectivePushoverConfig } from "../settings/effective.js";
 import { getSettingsRow } from "../settings/queries.js";
 import { PushoverClient } from "./client.js";
@@ -60,7 +61,7 @@ export async function notifyUnmanagedResolved(db: DbClient, config: Config, aler
 }
 
 /**
- * An alert fired again after previously being marked "completed" by Hermes
+ * An alert fired again after previously being resolved by Hermes
  * — either the same episode never actually stopped firing, or it resolved
  * and a brand-new episode started later. Either way, the fix didn't hold.
  */
@@ -77,19 +78,19 @@ export async function notifyRecurrence(db: DbClient, config: Config, alert: Aler
   });
 }
 
-/** A delegation reached a terminal outcome. "completed" is skipped unless notifyOnCompleted is on (default off). */
+/** A delegation reached a terminal outcome. "resolved" is skipped unless notifyOnCompleted is on (default off). */
 export async function notifyDelegationOutcome(
   db: DbClient,
   config: Config,
   alert: AlertRow,
-  status: "completed" | "failed" | "timed_out",
+  outcome: HermesRunOutcome,
   summary: string,
 ): Promise<void> {
   const { pushover, client, publicUrl } = resolvePushover(db, config);
-  if (status === "completed" && !pushover.notifyOnCompleted) return;
+  if (outcome === "resolved" && !pushover.notifyOnCompleted) return;
   if (!client.enabled()) return;
 
-  if (status === "completed") {
+  if (outcome === "resolved") {
     await client.send({
       title: `🤖 ${alert.alertName} fixed`,
       message: truncate(summary, 800),
@@ -100,7 +101,7 @@ export async function notifyDelegationOutcome(
     return;
   }
 
-  const label = status === "timed_out" ? "timed out trying" : "failed";
+  const label = outcome === "timed_out" ? "timed out trying" : "failed";
   await client.send({
     title: `🚨 ${alert.alertName} needs you`,
     message: `Hermes ${label} to fix this alert.\n\n${truncate(summary, 800)}`,

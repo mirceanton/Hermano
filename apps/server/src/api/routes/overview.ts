@@ -1,9 +1,12 @@
 import { count, eq, inArray, isNotNull, isNull, sum } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
-import type { OverviewStats } from "@hermano/shared";
+import type { DelegationOutcome, OverviewStats } from "@hermano/shared";
 import type { DbClient } from "../../db/client.js";
 import { alerts, delegationRules, delegations } from "../../db/schema.js";
 import { getLatestDelegation } from "../../delegate/queries.js";
+
+/** Outcomes that count as the delegation not having worked out (previously the failed / timed_out / cancelled statuses). */
+const UNSUCCESSFUL_OUTCOMES: DelegationOutcome[] = ["failed", "timed_out", "cancelled", "dispatch_failed"];
 
 function getOverviewStats(db: DbClient): OverviewStats {
   const openAlerts = db.select({ value: count() }).from(alerts).where(isNull(alerts.resolvedAt)).get()!.value;
@@ -14,11 +17,11 @@ function getOverviewStats(db: DbClient): OverviewStats {
     .from(delegations)
     .where(isNotNull(delegations.dispatchedAt))
     .get()!.value;
-  const completed = db.select({ value: count() }).from(delegations).where(eq(delegations.status, "completed")).get()!.value;
+  const completed = db.select({ value: count() }).from(delegations).where(eq(delegations.outcome, "resolved")).get()!.value;
   const failed = db
     .select({ value: count() })
     .from(delegations)
-    .where(inArray(delegations.status, ["failed", "timed_out", "cancelled"]))
+    .where(inArray(delegations.outcome, UNSUCCESSFUL_OUTCOMES))
     .get()!.value;
 
   const totalTokens = Number(db.select({ value: sum(delegations.totalTokens) }).from(delegations).get()?.value ?? 0);
@@ -41,7 +44,7 @@ function getOverviewStats(db: DbClient): OverviewStats {
     const latest = getLatestDelegation(db, alert.id);
     if (!latest) {
       undelegatedActive++;
-    } else if (latest.status === "failed" || latest.status === "timed_out" || latest.status === "cancelled") {
+    } else if (latest.outcome != null && UNSUCCESSFUL_OUTCOMES.includes(latest.outcome)) {
       failedActive++;
     }
   }

@@ -110,7 +110,7 @@ describe("pushover/notify", () => {
   });
 
   describe("notifyDelegationOutcome", () => {
-    it("skips a completed outcome by default (notifyOnCompleted off)", async () => {
+    it("skips a resolved outcome by default (notifyOnCompleted off)", async () => {
       const db = createTestDb();
       const config = loadConfig(BASE_ENV);
       updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
@@ -118,12 +118,12 @@ describe("pushover/notify", () => {
       const fetchSpy = vi.fn();
       vi.stubGlobal("fetch", fetchSpy);
 
-      await notifyDelegationOutcome(db, config, alert, "completed", "fixed it");
+      await notifyDelegationOutcome(db, config, alert, "resolved", "fixed it");
 
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
-    it("sends a completed outcome (low priority) once notifyOnCompleted is on", async () => {
+    it("sends a resolved outcome (low priority) once notifyOnCompleted is on", async () => {
       const db = createTestDb();
       const config = loadConfig(BASE_ENV);
       updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key", pushoverNotifyOnCompleted: true });
@@ -131,14 +131,14 @@ describe("pushover/notify", () => {
       const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
       vi.stubGlobal("fetch", fetchSpy);
 
-      await notifyDelegationOutcome(db, config, alert, "completed", "fixed it");
+      await notifyDelegationOutcome(db, config, alert, "resolved", "fixed it");
 
       const body = fetchCalls(fetchSpy)[0]!;
       expect(body.get("priority")).toBe("-1");
       expect(body.get("message")).toContain("fixed it");
     });
 
-    it.each(["failed", "timed_out"] as const)("always sends a %s outcome at high priority", async (status) => {
+    it.each(["failed", "timed_out"] as const)("always sends a %s outcome at high priority", async (outcome) => {
       const db = createTestDb();
       const config = loadConfig(BASE_ENV);
       updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
@@ -146,7 +146,7 @@ describe("pushover/notify", () => {
       const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
       vi.stubGlobal("fetch", fetchSpy);
 
-      await notifyDelegationOutcome(db, config, alert, status, "could not fix it");
+      await notifyDelegationOutcome(db, config, alert, outcome, "could not fix it");
 
       const body = fetchCalls(fetchSpy)[0]!;
       expect(body.get("priority")).toBe("1");

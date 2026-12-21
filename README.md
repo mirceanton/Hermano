@@ -29,7 +29,7 @@ Resolution normally rides in on Alertmanager's own `resolved` webhook, but that'
 
 By default nothing is forwarded anywhere. The app just surfaces all of your currently firing alerts and gives you the option to manually delegate any of them. However, the better way to handle this is to create `delegation rules` based on alert labels to auto-delegate as soon as they come in.
 
-From the dashboard you can look through active alerts or history and decide that a given *kind* of alert (matched by labels, e.g. `alertname=KubePodCrashLooping`) should start being delegated to your [Hermes agent](https://github.com/NousResearch/hermes-agent) from then on. A matching alert is dispatched via Hermes' OpenAI-compatible Runs API and its outcome is tracked end-to-end (`pending` → `dispatched` → `completed`/`failed`/`timed_out`) by directly polling Hermes for the run's status — see [Delegating to Hermes](#delegating-to-hermes) below.
+From the dashboard you can look through active alerts or history and decide that a given *kind* of alert (matched by labels, e.g. `alertname=KubePodCrashLooping`) should start being delegated to your [Hermes agent](https://github.com/NousResearch/hermes-agent) from then on. A matching alert is dispatched via Hermes' OpenAI-compatible Runs API and its outcome is tracked end-to-end (state `pending` → `running` → `finished`, with an outcome such as `resolved`, `failed`, `timed_out`, `cancelled` or `dispatch_failed`) by directly polling Hermes for the run's status — see [Delegating to Hermes](#delegating-to-hermes) below.
 
 Each rule can also pick *which* Hermes profile handles its alerts — see [Routing rules to different Hermes profiles](#routing-rules-to-different-hermes-profiles).
 
@@ -92,11 +92,11 @@ Hermes exposes an [OpenAI-compatible API server](https://hermes-agent.nousresear
 
 The flow, entirely inside one background worker per delegated alert:
 
-1. A delegation rule matches an alert → its status becomes `pending`.
-2. Hermano calls `POST /v1/runs` (Bearer-authed) with the alert's details as `input` and a fixed `instructions` contract → `dispatched`.
-3. It then polls `GET /v1/runs/{id}` until Hermes reports the run `completed`/`failed`/`cancelled`.
+1. A delegation rule matches an alert → its state becomes `pending`.
+2. Hermano calls `POST /v1/runs` (Bearer-authed) with the alert's details as `input` and a fixed `instructions` contract → `running`.
+3. It then polls `GET /v1/runs/{id}` until Hermes reports the run `completed`/`failed`/`cancelled`; the delegation then finishes with outcome `resolved` or `failed`.
 4. Hermes' Runs API has no client-supplied tool-calling, so there's no structured way for the agent to signal success vs. failure — the `instructions` require the agent's response to end with a literal `STATUS: completed` or `STATUS: failed` marker as its last line, which Hermano parses out; everything before it becomes the postmortem shown on the [Delegations page](#using-the-dashboard). A response that omits the marker is conservatively reported as `failed`.
-5. If the run hasn't reached a terminal state within `HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS`, Hermano stops it and marks the alert `timed_out`.
+5. If the run hasn't reached a terminal state within `HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS`, Hermano stops it and finishes the delegation as `timed_out`.
 
 Hermes' own per-run `usage` accounting (real, server-side token counts — not the agent's self-report) is stored alongside the outcome and shown as the "Tokens Used" stat on the Overview page.
 

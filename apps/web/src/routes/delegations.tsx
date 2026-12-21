@@ -1,4 +1,4 @@
-import type { DelegationLogEntry, DelegationStatus } from "@hermano/shared"
+import type { DelegationLogEntry, DelegationOutcome, DelegationState } from "@hermano/shared"
 import { useState } from "react"
 import { Link } from "react-router"
 import { StatusBadge } from "@/components/status-badge"
@@ -10,15 +10,27 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { formatDuration, formatExactTime, formatRelativeTime, formatTokenUsage } from "@/lib/format"
 import { useDelegations } from "@/lib/queries"
 
-const STATUS_FILTERS: Array<{ label: string; value: DelegationStatus | "all" }> = [
+type StatusFilter = "all" | DelegationState | DelegationOutcome
+
+const STATUS_FILTERS: Array<{ label: string; value: StatusFilter }> = [
   { label: "All", value: "all" },
   { label: "Pending", value: "pending" },
-  { label: "Dispatched", value: "dispatched" },
-  { label: "Completed", value: "completed" },
+  { label: "Running", value: "running" },
+  { label: "Awaiting input", value: "awaiting_input" },
+  { label: "Resolved", value: "resolved" },
+  { label: "Mitigated", value: "mitigated" },
+  { label: "No action needed", value: "no_action_needed" },
+  { label: "Needs human", value: "needs_human" },
   { label: "Failed", value: "failed" },
   { label: "Timed out", value: "timed_out" },
   { label: "Cancelled", value: "cancelled" },
+  { label: "Dispatch failed", value: "dispatch_failed" },
+  { label: "Unreported", value: "unreported" },
 ]
+
+function matchesFilter(entry: DelegationLogEntry, filter: StatusFilter): boolean {
+  return filter === "all" || entry.state === filter || entry.outcome === filter
+}
 
 function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; onClose: () => void }) {
   const duration = formatDuration(entry.delegatedAt, entry.dispatchedAt, entry.completedAt)
@@ -31,7 +43,7 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
           <DialogTitle>{entry.alertName}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-wrap items-center gap-2">
-          <StatusBadge status={entry.status} />
+          <StatusBadge state={entry.state} outcome={entry.outcome} />
           <Link to={`/alerts/${entry.alertId}`} className="text-sm text-muted-foreground underline-offset-2 hover:underline">
             View alert {entry.alertActive ? "(active)" : "(resolved)"}
           </Link>
@@ -95,7 +107,7 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
 
 export function DelegationsPage() {
   const [page, setPage] = useState(1)
-  const [status, setStatus] = useState<DelegationStatus | "all">("all")
+  const [status, setStatus] = useState<StatusFilter>("all")
   const [search, setSearch] = useState("")
   const [openEntry, setOpenEntry] = useState<DelegationLogEntry | null>(null)
 
@@ -103,7 +115,7 @@ export function DelegationsPage() {
   const rows = data?.data ?? []
 
   const filtered = rows.filter((entry) => {
-    if (status !== "all" && entry.status !== status) return false
+    if (!matchesFilter(entry, status)) return false
     const q = search.trim().toLowerCase()
     if (!q) return true
     return `${entry.alertName} ${entry.rule.name}`.toLowerCase().includes(q)
@@ -173,7 +185,7 @@ export function DelegationsPage() {
                     {entry.rule.profile && <div className="text-xs">→ {entry.rule.profile}</div>}
                   </td>
                   <td className="px-3 py-2">
-                    <StatusBadge status={entry.status} />
+                    <StatusBadge state={entry.state} outcome={entry.outcome} />
                   </td>
                   <td className="px-3 py-2 whitespace-nowrap text-muted-foreground" title={formatExactTime(entry.delegatedAt)}>
                     {formatRelativeTime(entry.delegatedAt)}
