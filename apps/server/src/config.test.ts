@@ -51,10 +51,10 @@ describe("loadConfig", () => {
       ...BASE_ENV,
       HERMANO_PORT: "5050",
       HERMANO_WEBHOOK_SHARED_SECRET: "shh",
-      HERMANO_HERMES_AGENT_URL: "http://hermes.internal:8642",
-      HERMANO_HERMES_AGENT_API_KEY: "key123",
-      HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "60000",
-      HERMANO_HERMES_POLL_INTERVAL_MS: "1000",
+      HERMANO_AGENT_URL: "http://hermes.internal:8642",
+      HERMANO_AGENT_TOKEN: "key123",
+      HERMANO_DISPATCH_TIMEOUT_MS: "60000",
+      HERMANO_POLL_INTERVAL_MS: "1000",
       HERMANO_PUSHOVER_API_TOKEN: "app-token",
       HERMANO_PUSHOVER_USER_KEY: "user-key",
       HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED: "true",
@@ -98,6 +98,29 @@ describe("loadConfig", () => {
   it("derives webBaseUrl from the port", () => {
     const config = loadConfig({ ...BASE_ENV, HERMANO_PORT: "5050" });
     expect(config.webBaseUrl).toBe("http://127.0.0.1:5050");
+  });
+
+  it("reports all leftover Hermes variables even if they are empty or their replacements are set", () => {
+    expect(() =>
+      loadConfig({
+        ...BASE_ENV,
+        HERMANO_AGENT_TOKEN: "new-token",
+        HERMANO_HERMES_AGENT_URL: "http://hermes.internal:8642",
+        HERMANO_HERMES_AGENT_API_KEY: "old-token",
+        HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "60000",
+        HERMANO_HERMES_POLL_INTERVAL_MS: "",
+        HERMANO_HERMES_UNKNOWN: "configured",
+      }),
+    ).toThrow(
+      [
+        "Invalid environment configuration:",
+        "  - HERMANO_HERMES_AGENT_URL: rename to HERMANO_AGENT_URL",
+        "  - HERMANO_HERMES_AGENT_API_KEY: rename to HERMANO_AGENT_TOKEN",
+        "  - HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: rename to HERMANO_DISPATCH_TIMEOUT_MS",
+        "  - HERMANO_HERMES_POLL_INTERVAL_MS: rename to HERMANO_POLL_INTERVAL_MS",
+        "  - HERMANO_HERMES_UNKNOWN: unset this variable (no replacement)",
+      ].join("\n"),
+    );
   });
 
   it("falls back to webBaseUrl for publicUrl when HERMANO_PUBLIC_URL is unset", () => {

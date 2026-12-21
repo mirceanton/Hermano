@@ -49,10 +49,10 @@ All configuration options are exposed via environment variables — see `apps/se
 | `HERMANO_PORT` | `8080` | HTTP listen port |
 | `HERMANO_PUBLIC_URL` | *(unset)* | The externally-reachable origin Hermano is served at, e.g. `https://hermano.example.com`. Used to build links back into the dashboard (Pushover's "View in Hermano" link, OIDC's redirect default). Left unset, those links fall back to `http://127.0.0.1:<port>`, which only works from the server itself |
 | `HERMANO_WEBHOOK_SHARED_SECRET` | *(unset = open)* | Optional bearer-token check on `POST /api/webhook` — Alertmanager can't do OIDC, so this is the only auth available for that endpoint |
-| `HERMANO_HERMES_AGENT_URL` | *(unset)* | Hermes' OpenAI-compatible API server root, e.g. `http://hermes-api.ai.svc.cluster.local:8642`. Unset = rules still match, but nothing is ever dispatched (every match ends up `failed`) |
-| `HERMANO_HERMES_AGENT_API_KEY` | *(unset)* | Bearer token for that API (Hermes' configured `API_SERVER_KEY`), if it requires one |
-| `HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS` | `1800000` (30m) | How long to poll a dispatched Hermes run before giving up and marking it `timed_out` (the run is also told to stop) |
-| `HERMANO_HERMES_POLL_INTERVAL_MS` | `3000` | How often to poll a dispatched run's status |
+| `HERMANO_AGENT_URL` | *(unset)* | Default agent API server root, e.g. `http://hermes-api.ai.svc.cluster.local:8642`. If no default is configured here or in Settings, delegations without a profile fail |
+| `HERMANO_AGENT_TOKEN` | *(unset)* | Bearer token for the default agent API (Hermes' configured `API_SERVER_KEY`), if required |
+| `HERMANO_DISPATCH_TIMEOUT_MS` | `1800000` (30m) | How long to poll a dispatched run before giving up and marking it `timed_out` (the run is also told to stop) |
+| `HERMANO_POLL_INTERVAL_MS` | `3000` | How often to poll a dispatched run's status |
 | `HERMANO_ALERTMANAGER_URL` | *(unset = disabled)* | Alertmanager's own API root, e.g. `http://alertmanager.monitoring.svc.cluster.local:9093`. Unset = alerts are resolved solely via webhook delivery; set = a periodic job also reconciles against Alertmanager's live alert list — see [Alert Archival on Resolution](#alert-archival-on-resolution) |
 | `HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` | `300000` (5m) | How often the reconciliation job above polls Alertmanager |
 | `STATIC_WEB_DIR` | *(unset)* | Absolute path to the built web SPA — set in production so this same process serves both the API and the frontend |
@@ -63,6 +63,8 @@ All configuration options are exposed via environment variables — see `apps/se
 | `LOG_LEVEL` | `info` | `fatal` / `error` / `warn` / `info` / `debug` / `trace` |
 
 All of the above except `HERMANO_DATABASE_PATH`/`HERMANO_PORT`/`STATIC_WEB_DIR`/`LOG_LEVEL`/`HERMANO_WEBHOOK_SHARED_SECRET`/`HERMANO_ALERTMANAGER_URL`/`HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` (and `OIDC_*`, which requires a restart) are also editable from the in-app Settings page — an environment variable, when set, always takes priority over whatever's saved there.
+
+When upgrading, rename any legacy `HERMANO_HERMES_*` variables in your deployment. Hermano refuses to start while any remain, even if empty, and lists the replacements in the startup error. The dispatch timeout and poll interval already saved in Settings carry over; leave the corresponding environment variables unset to keep using those values.
 
 ![Settings page](.github/assets/settings.png)
 
@@ -96,7 +98,7 @@ The flow, entirely inside one background worker per delegated alert:
 2. Hermano calls `POST /v1/runs` (Bearer-authed) with the alert's details as `input` and a fixed `instructions` contract → `dispatched`.
 3. It then polls `GET /v1/runs/{id}` until Hermes reports the run `completed`/`failed`/`cancelled`.
 4. Hermes' Runs API has no client-supplied tool-calling, so there's no structured way for the agent to signal success vs. failure — the `instructions` require the agent's response to end with a literal `STATUS: completed` or `STATUS: failed` marker as its last line, which Hermano parses out; everything before it becomes the postmortem shown on the [Delegations page](#using-the-dashboard). A response that omits the marker is conservatively reported as `failed`.
-5. If the run hasn't reached a terminal state within `HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS`, Hermano stops it and marks the alert `timed_out`.
+5. If the run hasn't reached a terminal state within the configured dispatch timeout (`HERMANO_DISPATCH_TIMEOUT_MS` or Settings), Hermano stops it and marks the alert `timed_out`.
 
 Hermes' own per-run `usage` accounting (real, server-side token counts — not the agent's self-report) is stored alongside the outcome and shown as the "Tokens Used" stat on the Overview page.
 
@@ -118,8 +120,8 @@ gateway:
 Then point Hermano at it:
 
 ```text
-HERMANO_HERMES_AGENT_URL=http://hermes.<namespace>.svc.cluster.local:8642
-HERMANO_HERMES_AGENT_API_KEY=<the same API_SERVER_KEY>
+HERMANO_AGENT_URL=http://hermes.<namespace>.svc.cluster.local:8642
+HERMANO_AGENT_TOKEN=<the same API_SERVER_KEY>
 ```
 
 ### Routing rules to different Hermes profiles
@@ -129,7 +131,7 @@ If you run several Hermes profiles (say, a general-purpose bot and a specialist 
 1. **Settings → Hermes Profiles → Add profile**: give it a name, the URL of that Hermes' API server, and its API key.
 2. **Rules → add or edit a rule → Hermes profile**: pick the profile that should handle alerts matching that rule.
 
-The endpoint configured under **Settings → Hermes Agent** (or via `HERMANO_HERMES_AGENT_URL`) is the **default**: any rule that doesn't pick a profile uses it, so existing setups keep working unchanged. A typical split looks like this:
+The endpoint configured under **Settings → Hermes Agent** (or via `HERMANO_AGENT_URL`) is the **default**: any rule that doesn't pick a profile uses it. A typical split looks like this:
 
 | Rule | Matchers | Profile |
 | --- | --- | --- |

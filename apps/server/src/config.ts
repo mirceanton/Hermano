@@ -6,10 +6,10 @@ const envSchema = z.object({
     .min(1, "HERMANO_DATABASE_PATH must be set to the path of the SQLite database file"),
   HERMANO_PORT: z.coerce.number().int().positive().default(8080),
   HERMANO_WEBHOOK_SHARED_SECRET: z.string().min(1).optional(),
-  HERMANO_HERMES_AGENT_URL: z.string().url().optional(),
-  HERMANO_HERMES_AGENT_API_KEY: z.string().min(1).optional(),
-  HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
-  HERMANO_HERMES_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(3_000),
+  HERMANO_AGENT_URL: z.string().url().optional(),
+  HERMANO_AGENT_TOKEN: z.string().min(1).optional(),
+  HERMANO_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
+  HERMANO_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(3_000),
   // Alertmanager's own read API (not the webhook). Leave unset to disable
   // the reconciliation backstop entirely and rely solely on webhook
   // delivery, same as before this existed.
@@ -42,6 +42,13 @@ const envSchema = z.object({
   // server itself.
   HERMANO_PUBLIC_URL: z.string().url().optional(),
 });
+
+const legacyHermesEnvReplacements: Partial<Record<string, keyof z.input<typeof envSchema>>> = {
+  HERMANO_HERMES_AGENT_URL: "HERMANO_AGENT_URL",
+  HERMANO_HERMES_AGENT_API_KEY: "HERMANO_AGENT_TOKEN",
+  HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "HERMANO_DISPATCH_TIMEOUT_MS",
+  HERMANO_HERMES_POLL_INTERVAL_MS: "HERMANO_POLL_INTERVAL_MS",
+};
 
 export interface OidcConfig {
   issuerUrl: string;
@@ -113,6 +120,17 @@ export type Config = {
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const legacyVariables = Object.keys(env).filter(
+    (name) => name.startsWith("HERMANO_HERMES_") && env[name] !== undefined,
+  );
+  if (legacyVariables.length > 0) {
+    const issues = legacyVariables.map((name) => {
+      const replacement = legacyHermesEnvReplacements[name];
+      return `  - ${name}: ${replacement ? `rename to ${replacement}` : "unset this variable (no replacement)"}`;
+    });
+    throw new Error(`Invalid environment configuration:\n${issues.join("\n")}`);
+  }
+
   const result = envSchema.safeParse(env);
   if (!result.success) {
     const issues = result.error.issues
@@ -158,10 +176,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port: parsed.HERMANO_PORT,
     webhookSharedSecret: parsed.HERMANO_WEBHOOK_SHARED_SECRET ?? null,
     hermes: {
-      baseUrl: parsed.HERMANO_HERMES_AGENT_URL ?? "",
-      apiKey: parsed.HERMANO_HERMES_AGENT_API_KEY,
-      dispatchTimeoutMs: parsed.HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS,
-      pollIntervalMs: parsed.HERMANO_HERMES_POLL_INTERVAL_MS,
+      baseUrl: parsed.HERMANO_AGENT_URL ?? "",
+      apiKey: parsed.HERMANO_AGENT_TOKEN,
+      dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,
+      pollIntervalMs: parsed.HERMANO_POLL_INTERVAL_MS,
     },
     pushover: {
       apiToken: parsed.HERMANO_PUSHOVER_API_TOKEN,
@@ -179,10 +197,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     oidc,
     sessionSecret: parsed.SESSION_SECRET ?? null,
     envLocks: {
-      hermesAgentUrl: env.HERMANO_HERMES_AGENT_URL != null,
-      hermesAgentApiKey: env.HERMANO_HERMES_AGENT_API_KEY != null,
-      hermesDispatchTimeoutMs: env.HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS != null,
-      hermesPollIntervalMs: env.HERMANO_HERMES_POLL_INTERVAL_MS != null,
+      hermesAgentUrl: env.HERMANO_AGENT_URL != null,
+      hermesAgentApiKey: env.HERMANO_AGENT_TOKEN != null,
+      hermesDispatchTimeoutMs: env.HERMANO_DISPATCH_TIMEOUT_MS != null,
+      hermesPollIntervalMs: env.HERMANO_POLL_INTERVAL_MS != null,
       oidc: allOidcFieldsSet,
       pushoverApiToken: env.HERMANO_PUSHOVER_API_TOKEN != null,
       pushoverUserKey: env.HERMANO_PUSHOVER_USER_KEY != null,

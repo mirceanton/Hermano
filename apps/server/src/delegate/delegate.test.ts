@@ -272,7 +272,7 @@ describe("startSweeper", () => {
       })
       .run();
 
-    const config = loadConfig({ ...BASE_ENV, HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "60000" });
+    const config = loadConfig({ ...BASE_ENV, HERMANO_DISPATCH_TIMEOUT_MS: "60000" });
     const stop = startSweeper(db, config, { pendingGraceMs: 60_000, intervalMs: 20 });
     try {
       await waitForStatus(db, alert.id, "timed_out");
