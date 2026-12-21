@@ -6,6 +6,8 @@ import { A2aClient, type A2aClientLike } from "../a2a/client.js";
 import { FakeA2aServer, type FakeA2aServerOptions } from "../a2a/fake-server.js";
 import { loadConfig } from "../config.js";
 import { alerts, delegations, type AlertRow } from "../db/schema.js";
+import { createRule } from "../rules/queries.js";
+import { updateSettingsRow } from "../settings/queries.js";
 import { createAgent, deleteAgent, NO_AUTH, type StoredAgentAuth } from "../agents/queries.js";
 import { cancelDelegation, cancelDelegationWithEffectiveConfig, dispatch, dispatchWithEffectiveConfig, startSweeper } from "./delegate.js";
 import { getLatestDelegation, markDispatched, NoCancellableDelegationError, recordAgentReport } from "./queries.js";
@@ -103,6 +105,52 @@ describe("dispatch", () => {
     const text = agent.received[0]!.text;
     expect(text.indexOf("Alert: TestAlert")).toBeLessThan(text.indexOf("report_outcome"));
     expect(text.trimEnd().split("\n")).toContain(`- delegation_token: ${token}`);
+  });
+
+  it("renders the Settings-page default template, with variables, before the fixed footer", async () => {
+    const agent = await startAgent();
+    const db = createTestDb();
+    updateSettingsRow(db, { messageTemplate: "Look at {{alertName}} ({{ruleName}}), fired {{timesFired}}x: {{dashboardUrl}} {{nope}}" });
+    const alert = createPendingAlert(db, "fp1");
+    const token = getLatestDelegation(db, alert.id)!.delegationToken!;
+
+    dispatch(db, clientFor(agent), [alert], { ...FAST, publicUrl: "https://hermano.test" });
+
+    await waitForOutcome(db, alert.id, "unreported");
+    const text = agent.received[0]!.text;
+    expect(text).toMatch(/^Look at TestAlert \(manual\), fired 0x: https:\/\/hermano\.test\/alerts\/\d+\n/);
+    expect(text).toContain(`- delegation_token: ${token}`);
+  });
+
+  it("prefers the matching rule's template over the default, and the footer can't be templated away", async () => {
+    const agent = await startAgent();
+    const db = createTestDb();
+    updateSettingsRow(db, { messageTemplate: "DEFAULT {{alertName}}" });
+    const rule = createRule(db, { name: "r", matchers: { a: "b" }, enabled: true, agentId: null, messageTemplate: "RULE {{alertName}}" });
+    const alert = createPendingAlert(db, "fp1");
+    db.update(delegations).set({ ruleId: rule.id, ruleSnapshot: { name: "r" } }).where(eq(delegations.alertId, alert.id)).run();
+
+    dispatch(db, clientFor(agent), [alert], FAST);
+
+    await waitForOutcome(db, alert.id, "unreported");
+    const text = agent.received[0]!.text;
+    expect(text.startsWith("RULE TestAlert\n")).toBe(true);
+    expect(text).not.toContain("DEFAULT");
+    expect(text).toContain("report_outcome");
+  });
+
+  it("uses the default template for a rule without an override", async () => {
+    const agent = await startAgent();
+    const db = createTestDb();
+    updateSettingsRow(db, { messageTemplate: "DEFAULT {{alertName}}" });
+    const rule = createRule(db, { name: "r", matchers: { a: "b" }, enabled: true, agentId: null });
+    const alert = createPendingAlert(db, "fp1");
+    db.update(delegations).set({ ruleId: rule.id }).where(eq(delegations.alertId, alert.id)).run();
+
+    dispatch(db, clientFor(agent), [alert], FAST);
+
+    await waitForOutcome(db, alert.id, "unreported");
+    expect(agent.received[0]!.text.startsWith("DEFAULT TestAlert\n")).toBe(true);
   });
 
   it("records a report made while the task is still running, keeps tracking the task and keeps the report when it ends", async () => {

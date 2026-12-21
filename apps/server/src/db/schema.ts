@@ -101,6 +101,8 @@ export const delegationRules = sqliteTable("delegation_rules", {
   matchers: text("matchers", { mode: "json" }).$type<LabelMap>().notNull(),
   enabled: integer("enabled", { mode: "boolean" }).notNull(),
   agentId: integer("agent_id").references(() => agents.id, { onDelete: "restrict" }),
+  // Overrides the default message template (see a2a/template.ts); null = use the default.
+  messageTemplate: text("message_template"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
@@ -228,6 +230,8 @@ export const settings = sqliteTable("settings", {
   pushoverNotifyOnCompleted: integer("pushover_notify_on_completed", { mode: "boolean" }),
   // Bearer token agents must present to Hermano's MCP server (/mcp).
   mcpToken: text("mcp_token"),
+  // The default message template; null = the built-in one (a2a/template.ts).
+  messageTemplate: text("message_template"),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 

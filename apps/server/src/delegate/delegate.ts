@@ -1,12 +1,14 @@
 import { A2aClient, isTerminalState, type A2aClientLike, type A2aTaskSnapshot } from "../a2a/client.js";
-import { buildAlertMessage, withReportFooter } from "../a2a/message.js";
+import { withReportFooter } from "../a2a/message.js";
+import { effectiveMessageTemplate, renderMessageTemplate, templateVariables } from "../a2a/template.js";
 import type { DelegationOutcome } from "@hermano/shared";
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AgentRow, AlertRow, DelegationRow } from "../db/schema.js";
 import { getAgent } from "../agents/queries.js";
+import { getRule } from "../rules/queries.js";
 import { notifyDelegationOutcome } from "../pushover/notify.js";
-import { effectiveDispatchConfig } from "../settings/effective.js";
+import { effectiveDispatchConfig, effectivePublicUrl } from "../settings/effective.js";
 import { getSettingsRow } from "../settings/queries.js";
 import { outcomeOfTask, pollTask, PollTimeoutError } from "./poll.js";
 import {
@@ -50,6 +52,8 @@ export interface DispatchOptions {
   pollIntervalMs: number;
   /** How long the agent has to return a task from the non-blocking send. Defaults to 15s. */
   acceptTimeoutMs?: number;
+  /** The dashboard's externally-reachable origin, for the `dashboardUrl` template variable. */
+  publicUrl?: string;
   /** Called once a terminal outcome is actually persisted (i.e. recordDelegationOutcome matched a row) — e.g. to fire a Pushover notification. Never awaited; errors are the caller's responsibility. */
   onOutcome?: (alert: AlertRow, outcome: DelegationOutcome, summary: string) => void;
 }
@@ -117,6 +121,7 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
   const opts: DispatchOptions = {
     dispatchTimeoutMs: dispatchConfig.dispatchTimeoutMs,
     pollIntervalMs: dispatchConfig.pollIntervalMs,
+    publicUrl: effectivePublicUrl(config, getSettingsRow(db)),
     onOutcome: (alert, outcome, summary) => {
       void notifyDelegationOutcome(db, config, alert, outcome, summary).catch((err) => {
         console.error(`pushover: notifying delegation outcome failed for ${alert.fingerprint}`, err);
@@ -178,9 +183,21 @@ export function cancelDelegationWithEffectiveConfig(db: DbClient, alertId: numbe
   return cancelDelegation(db, client, alertId);
 }
 
+/** Renders the message body from the effective template: the matching rule's override, else the Settings-page default, else the built-in. */
+function renderDelegationBody(db: DbClient, alert: AlertRow, delegation: DelegationRow | null, publicUrl: string): string {
+  const rule = delegation?.ruleId != null ? getRule(db, delegation.ruleId) : null;
+  const template = effectiveMessageTemplate(rule?.messageTemplate, getSettingsRow(db).messageTemplate);
+  const vars = templateVariables(alert, {
+    timesFired: countAlertTriggers(db, alert.id),
+    ruleName: delegation?.ruleSnapshot.name ?? "",
+    publicUrl,
+  });
+  return renderMessageTemplate(template, vars);
+}
+
 async function dispatchOne(db: DbClient, client: A2aClientLike, alert: AlertRow, opts: DispatchOptions): Promise<void> {
   const delegation = getLatestDelegation(db, alert.id);
-  const body = buildAlertMessage(alert, countAlertTriggers(db, alert.id));
+  const body = renderDelegationBody(db, alert, delegation, opts.publicUrl ?? "");
   const message = delegation?.delegationToken ? withReportFooter(body, delegation.delegationToken) : body;
 
   let sent: A2aTaskSnapshot;

@@ -8,10 +8,12 @@ import type {
   DelegationLogEntry,
   DelegationRule,
   LabelMap,
+  MessageTemplatePreview,
   OverviewStats,
   Paginated,
   SettingsResponse,
   SettingsUpdateInput,
+  TemplateVariable,
 } from "@hermano/shared"
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -73,6 +75,7 @@ export function createRule(input: {
   matchers: LabelMap
   enabled: boolean
   agentId: number | null
+  messageTemplate: string | null
 }): Promise<DelegationRule> {
   return request<DelegationRule>("/api/rules", {
     method: "POST",
@@ -83,7 +86,7 @@ export function createRule(input: {
 
 export function updateRule(
   id: number,
-  patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null }>,
+  patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null }>,
 ): Promise<DelegationRule> {
   return request<DelegationRule>(`/api/rules/${id}`, {
     method: "PATCH",
@@ -137,5 +140,17 @@ export function updateSettings(patch: SettingsUpdateInput): Promise<SettingsResp
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
+  })
+}
+
+export function fetchTemplateVariables(): Promise<TemplateVariable[]> {
+  return request<TemplateVariable[]>("/api/message-template/variables")
+}
+
+export function previewMessageTemplate(input: { template: string; alertId?: number; ruleName?: string }): Promise<MessageTemplatePreview> {
+  return request<MessageTemplatePreview>("/api/message-template/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
   })
 }

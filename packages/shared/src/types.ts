@@ -87,6 +87,8 @@ export interface DelegationRule {
   enabled: boolean;
   /** The agent matching alerts are routed to; null = the default agent. */
   agentId: number | null;
+  /** Overrides the default message template; null = use the default. */
+  messageTemplate: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -226,6 +228,12 @@ export interface SettingsResponse {
     dispatchTimeoutMs: LockableField<number>;
     pollIntervalMs: LockableField<number>;
   };
+  messageTemplate: {
+    /** The default template in effect: the saved one, else the built-in. */
+    value: string;
+    /** The built-in template, which "reset" restores. */
+    builtIn: string;
+  };
   mcp: {
     tokenSet: boolean;
     /** Set via HERMANO_MCP_TOKEN, so it can't be edited here. */
@@ -248,6 +256,18 @@ export interface SettingsResponse {
   };
 }
 
+export interface MessageTemplatePreview {
+  alertId: number;
+  alertName: string;
+  /** The rendered message body; the fixed outcome-reporting footer is appended on top of this when dispatching. */
+  message: string;
+}
+
+export interface TemplateVariable {
+  name: string;
+  description: string;
+}
+
 export interface SettingsUpdateInput {
   publicUrl?: string | null;
   dispatchTimeoutMs?: number | null;
@@ -260,4 +280,6 @@ export interface SettingsUpdateInput {
   pushoverUserKey?: string | null;
   pushoverNotifyOnCompleted?: boolean | null;
   mcpToken?: string | null;
+  /** null (or blank) resets to the built-in template. */
+  messageTemplate?: string | null;
 }

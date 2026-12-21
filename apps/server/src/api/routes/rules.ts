@@ -12,6 +12,7 @@ function toApiRule(row: DelegationRuleRow): DelegationRule {
     matchers: row.matchers,
     enabled: row.enabled,
     agentId: row.agentId,
+    messageTemplate: row.messageTemplate,
     createdAt: row.createdAt.getTime(),
     updatedAt: row.updatedAt.getTime(),
   };
@@ -23,13 +24,18 @@ function invalidAgentId(db: DbClient, agentId: number | null | undefined): boole
   return !Number.isInteger(agentId) || getAgent(db, agentId) == null;
 }
 
+/** A blank template override means "use the default", stored as null. */
+function normalizeTemplate(template: string | null | undefined): string | null {
+  return template?.trim() ? template : null;
+}
+
 export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
   app.get("/api/rules", async (): Promise<DelegationRule[]> => listRules(db).map(toApiRule));
 
-  app.post<{ Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null } }>(
+  app.post<{ Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; messageTemplate?: string | null } }>(
     "/api/rules",
     async (request, reply) => {
-      const { name, matchers, enabled, agentId } = request.body ?? {};
+      const { name, matchers, enabled, agentId, messageTemplate } = request.body ?? {};
       if (!name?.trim()) {
         reply.code(400).send({ error: "name is required" });
         return;
@@ -47,7 +53,13 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
         return;
       }
 
-      const rule = createRule(db, { name: name.trim(), matchers, enabled: enabled ?? true, agentId: agentId ?? null });
+      const rule = createRule(db, {
+        name: name.trim(),
+        matchers,
+        enabled: enabled ?? true,
+        agentId: agentId ?? null,
+        messageTemplate: normalizeTemplate(messageTemplate),
+      });
       reply.code(201);
       return toApiRule(rule) satisfies DelegationRule;
     },
@@ -55,10 +67,10 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
 
   app.patch<{
     Params: { id: string };
-    Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null };
+    Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; messageTemplate?: string | null };
   }>("/api/rules/:id", async (request, reply) => {
     const id = Number.parseInt(request.params.id, 10);
-    const { name, matchers, enabled, agentId } = request.body ?? {};
+    const { name, matchers, enabled, agentId, messageTemplate } = request.body ?? {};
 
     if (matchers && Object.keys(matchers).length > 0 && ruleMatchersExist(db, matchers, id)) {
       reply.code(409).send({ error: "a rule with these exact matchers already exists" });
@@ -70,7 +82,13 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
     }
 
     // agentId: undefined (omitted) leaves it alone, null moves the rule back to the default agent.
-    const updated = updateRule(db, id, { name: name?.trim(), matchers, enabled, agentId });
+    const updated = updateRule(db, id, {
+      name: name?.trim(),
+      matchers,
+      enabled,
+      agentId,
+      messageTemplate: messageTemplate === undefined ? undefined : normalizeTemplate(messageTemplate),
+    });
     if (!updated) {
       reply.code(404).send({ error: "rule not found" });
       return;

@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { SettingsResponse } from "@hermano/shared";
 import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
+import { DEFAULT_MESSAGE_TEMPLATE, effectiveMessageTemplate } from "../../a2a/template.js";
 import { effectiveDispatchConfig, effectiveMcpToken, effectivePublicUrl, effectivePushoverConfig } from "../../settings/effective.js";
 import { getSettingsRow, updateSettingsRow, type SettingsPatch } from "../../settings/queries.js";
 
@@ -19,6 +20,10 @@ function toSettingsResponse(config: Config, db: DbClient): SettingsResponse {
     agent: {
       dispatchTimeoutMs: { value: dispatch.dispatchTimeoutMs, locked: locks.dispatchTimeoutMs },
       pollIntervalMs: { value: dispatch.pollIntervalMs, locked: locks.pollIntervalMs },
+    },
+    messageTemplate: {
+      value: effectiveMessageTemplate(null, settings.messageTemplate),
+      builtIn: DEFAULT_MESSAGE_TEMPLATE,
     },
     mcp: {
       tokenSet: Boolean(effectiveMcpToken(config, settings)),
@@ -65,6 +70,7 @@ const updateBodySchema = z.object({
   pushoverUserKey: nullableString,
   pushoverNotifyOnCompleted: nullableBoolean,
   mcpToken: nullableString,
+  messageTemplate: nullableString,
 });
 
 // Maps each editable body field to the EnvLocks key (if any) that locks it.

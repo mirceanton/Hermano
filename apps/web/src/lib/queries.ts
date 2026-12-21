@@ -15,7 +15,9 @@ import {
   fetchAgents,
   fetchRules,
   fetchSettings,
+  fetchTemplateVariables,
   logout,
+  previewMessageTemplate,
   updateAgent,
   updateRule,
   updateSettings,
@@ -112,7 +114,7 @@ export function useRules() {
 export function useCreateRule() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null }) => createRule(input),
+    mutationFn: (input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null }) => createRule(input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
     },
@@ -127,7 +129,7 @@ export function useUpdateRule() {
       patch,
     }: {
       id: number
-      patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null }>
+      patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null }>
     }) => updateRule(id, patch),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
@@ -196,5 +198,22 @@ export function useUpdateSettings() {
     onSuccess: (data) => {
       queryClient.setQueryData(["settings"], data)
     },
+  })
+}
+
+export function useTemplateVariables() {
+  return useQuery({
+    queryKey: ["message-template", "variables"],
+    queryFn: fetchTemplateVariables,
+    staleTime: Infinity,
+  })
+}
+
+/** Renders `template` against a real alert; the server falls back to the latest alert when alertId is unset. */
+export function useTemplatePreview(input: { template: string; alertId?: number; ruleName?: string }) {
+  return useQuery({
+    queryKey: ["message-template", "preview", input],
+    queryFn: () => previewMessageTemplate(input),
+    retry: false,
   })
 }

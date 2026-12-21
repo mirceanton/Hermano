@@ -4,13 +4,14 @@ import { MatcherBuilder } from "@/components/matcher-builder"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { useCreateRule, useAgents, useUpdateRule } from "@/lib/queries"
+import { TemplateEditor } from "@/components/template-editor"
+import { useCreateRule, useAgents, useSettings, useUpdateRule } from "@/lib/queries"
 
 interface RuleDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   /** Present when editing an existing rule; absent for create (optionally pre-filled via initial). */
-  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; agentId: number | null }
+  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null }
   initial?: { name?: string; matchers?: LabelMap }
 }
 
@@ -26,9 +27,12 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
   const [enabled, setEnabled] = useState(rule?.enabled ?? true)
   // null = the default agent endpoint (Settings → Agent).
   const [agentId, setAgentId] = useState<number | null>(rule?.agentId ?? null)
+  // Empty = use the default template (Settings → Message template).
+  const [messageTemplate, setMessageTemplate] = useState(rule?.messageTemplate ?? "")
   const [error, setError] = useState<string | null>(null)
 
   const { data: agents } = useAgents()
+  const { data: settings } = useSettings()
   const defaultAgent = agents?.find((agent) => agent.isDefault)
   const createRule = useCreateRule()
   const updateRule = useUpdateRule()
@@ -49,8 +53,9 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
     }
 
     const promise = isEdit
-      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, agentId } })
-      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, agentId })
+      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null },
+        })
+      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null })
 
     promise
       .then(() => onOpenChange(false))
@@ -59,7 +64,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{isEdit ? "Edit rule" : "Add rule"}</DialogTitle>
           <DialogDescription>
@@ -105,6 +110,16 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
             <p className="text-xs text-muted-foreground">
               Which agent handles alerts matching this rule; leave empty to use the default agent. Agents are managed under Settings.
             </p>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm font-medium">Message template</span>
+            <TemplateEditor
+              value={messageTemplate}
+              onChange={setMessageTemplate}
+              fallback={settings?.messageTemplate.value}
+              ruleName={name.trim() || undefined}
+              placeholder="Empty: use the default template from Settings"
+            />
           </div>
           <label className="flex items-center gap-2 text-sm">
             <input

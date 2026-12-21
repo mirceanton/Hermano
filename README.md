@@ -96,12 +96,34 @@ Hermano is a generic client for the [A2A (Agent2Agent) protocol](https://a2a-pro
 The flow, entirely inside one background worker per delegated alert:
 
 1. A delegation rule matches an alert → its state becomes `pending`.
-2. Hermano fetches the agent card of the delegation's [agent](#agents) and sends the alert's details as a message in a fresh A2A context, asking the agent to return as soon as it has created a task (`returnImmediately`). It stores the returned task ID → `running`. If the agent doesn't return a task within 15 seconds, it doesn't support non-blocking send, and the delegation ends as `dispatch_failed`.
+2. Hermano fetches the agent card of the delegation's [agent](#agents) and sends the alert, rendered through the [message template](#message-templates), as a message in a fresh A2A context, asking the agent to return as soon as it has created a task (`returnImmediately`). It stores the returned task ID → `running`. If the agent doesn't return a task within 15 seconds, it doesn't support non-blocking send, and the delegation ends as `dispatch_failed`.
 3. Hermano polls `GetTask` every `HERMANO_POLL_INTERVAL_MS` until the task finishes. A task the agent already finished in its send response is handled without polling.
 4. A finished task ends the delegation. If the agent [reported an outcome](#reporting-outcomes-over-mcp), that outcome stands. Otherwise a task that completes ends as `unreported`, with the agent's last message as the summary shown on the [Delegations page](#using-the-dashboard). A task that is `failed` or `rejected` ends as `failed`, and one that was `canceled` ends as `cancelled`.
 5. If the task hasn't finished within `HERMANO_DISPATCH_TIMEOUT_MS`, Hermano calls `CancelTask` and finishes the delegation as `timed_out`. Cancelling a delegation from the dashboard also calls `CancelTask`. Either way the outcome is recorded locally even if the cancel fails, including when the agent answers that the task isn't cancelable.
 
 ![Delegation detail](.github/assets/delegation-detail.png)
+
+## Message templates
+
+The message Hermano sends to an agent is rendered from a [Mustache](https://mustache.github.io/)-style template with no logic: only `{{variable}}` substitution. The **default template** is edited on the Settings page, starts as the built-in one and can be reset to it at any time. Each delegation rule can **override** it in its edit dialog; an empty override means the default is used. Both editors preview the rendered message against a real alert (the latest one, or any firing alert you pick).
+
+A reference to an unknown variable (or an unset label) renders as empty and never breaks dispatch. After the rendered body, Hermano always appends the fixed outcome-reporting footer (the delegation's token and the `report_outcome` instructions); templates can't change or remove it.
+
+| Variable | Value |
+|---|---|
+| `{{alertName}}` | The alert's name |
+| `{{severity}}` | The alert's severity label |
+| `{{fingerprint}}` | Alertmanager's fingerprint for the alert |
+| `{{status}}` | `firing` or `resolved` |
+| `{{timesFired}}` | How many times the alert has fired |
+| `{{startsAt}}` | When the alert first fired (ISO 8601) |
+| `{{generatorUrl}}` | Link to the alert's source (e.g. Prometheus) |
+| `{{labels}}` | All labels as `key=value` pairs |
+| `{{annotations}}` | All annotations as `key=value` pairs |
+| `{{labels.<name>}}` | A single label's value, e.g. `{{labels.namespace}}` |
+| `{{annotations.<name>}}` | A single annotation's value, e.g. `{{annotations.summary}}` |
+| `{{ruleName}}` | The name of the matching delegation rule (`manual` for manual delegations) |
+| `{{dashboardUrl}}` | Link to the alert in the Hermano dashboard (built from the public URL) |
 
 ## Reporting outcomes over MCP
 

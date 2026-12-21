@@ -153,6 +153,11 @@ export function getAlertById(db: DbClient, id: number): AlertRow | null {
   return db.select().from(alerts).where(eq(alerts.id, id)).get() ?? null;
 }
 
+/** The most recently updated alert, firing or resolved. */
+export function getLatestAlert(db: DbClient): AlertRow | null {
+  return db.select().from(alerts).orderBy(desc(alerts.updatedAt), desc(alerts.id)).limit(1).get() ?? null;
+}
+
 export function getAlertDetail(db: DbClient, id: number): AlertDetail | null {
   const alert = getAlertById(db, id);
   if (!alert) return null;

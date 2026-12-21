@@ -2,6 +2,7 @@ import type { Agent, SettingsResponse } from "@hermano/shared"
 import { Pencil, Plus, Trash2 } from "lucide-react"
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react"
 import { AgentDialog } from "@/components/agent-dialog"
+import { TemplateEditor } from "@/components/template-editor"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -605,6 +606,74 @@ function PushoverSection({ pushover }: { pushover: SettingsResponse["pushover"] 
   )
 }
 
+function MessageTemplateSection({ messageTemplate }: { messageTemplate: SettingsResponse["messageTemplate"] }) {
+  const updateSettings = useUpdateSettings()
+  const [value, setValue] = useState(messageTemplate.value)
+  const [saved, setSaved] = useState(false)
+
+  useEffect(() => {
+    setValue(messageTemplate.value)
+  }, [messageTemplate.value])
+
+  // Saving the built-in text stores nothing, so the default keeps following the built-in version.
+  function save(template: string) {
+    updateSettings.mutate(
+      { messageTemplate: template === messageTemplate.builtIn ? null : template },
+      { onSuccess: () => setSaved(true) },
+    )
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>Message template</CardTitle>
+        <CardDescription>
+          The message sent to an agent is rendered from this template; each rule can override it. Use <code>{"{{variable}}"}</code> references
+          (see the list below the editor) — there is no logic.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form
+          onSubmit={(e: FormEvent) => {
+            e.preventDefault()
+            save(value)
+          }}
+          className="flex flex-col gap-4"
+        >
+          <TemplateEditor
+            value={value}
+            onChange={(v) => {
+              setValue(v)
+              setSaved(false)
+            }}
+            fallback={messageTemplate.builtIn}
+          />
+
+          {updateSettings.isError && <p className="text-sm text-destructive">{updateSettings.error.message}</p>}
+
+          <div className="flex items-center gap-3">
+            <Button type="submit" disabled={updateSettings.isPending}>
+              Save
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={updateSettings.isPending || value === messageTemplate.builtIn}
+              onClick={() => {
+                setValue(messageTemplate.builtIn)
+                save(messageTemplate.builtIn)
+              }}
+            >
+              Reset to built-in
+            </Button>
+            <SavedNote show={saved} />
+          </div>
+        </form>
+      </CardContent>
+    </Card>
+  )
+}
+
 function McpSection({ mcp }: { mcp: SettingsResponse["mcp"] }) {
   const idPrefix = useId()
   const updateSettings = useUpdateSettings()
@@ -694,6 +763,7 @@ export function SettingsPage() {
           <GeneralSection general={settings.general} />
           <AgentsSection />
           <DispatchSection agent={settings.agent} />
+          <MessageTemplateSection messageTemplate={settings.messageTemplate} />
           <McpSection mcp={settings.mcp} />
           <PushoverSection pushover={settings.pushover} />
           <OidcSection oidc={settings.oidc} />

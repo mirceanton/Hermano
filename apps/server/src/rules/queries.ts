@@ -7,9 +7,13 @@ export function listRules(db: DbClient): DelegationRuleRow[] {
   return db.select().from(delegationRules).orderBy(desc(delegationRules.createdAt)).all();
 }
 
+export function getRule(db: DbClient, id: number): DelegationRuleRow | null {
+  return db.select().from(delegationRules).where(eq(delegationRules.id, id)).get() ?? null;
+}
+
 export function createRule(
   db: DbClient,
-  input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null },
+  input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate?: string | null },
 ): DelegationRuleRow {
   const now = new Date();
   return db
@@ -22,7 +26,7 @@ export function createRule(
 export function updateRule(
   db: DbClient,
   id: number,
-  input: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null }>,
+  input: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null }>,
 ): DelegationRuleRow | null {
   const rows = db
     .update(delegationRules)

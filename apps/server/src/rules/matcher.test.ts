@@ -37,6 +37,7 @@ function rule(overrides: Partial<DelegationRuleRow>): DelegationRuleRow {
     matchers: {},
     enabled: true,
     agentId: null,
+    messageTemplate: null,
     createdAt: now,
     updatedAt: now,
     ...overrides,
