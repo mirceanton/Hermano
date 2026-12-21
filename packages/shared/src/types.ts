@@ -176,12 +176,18 @@ export interface AlertDetail extends AlertListItem {
   relatedEpisodes: RelatedEpisode[];
 }
 
-export interface OverviewStats {
+/** Aggregates over delegations. Outcomes are counted for finished delegations only. */
+export interface DelegationOutcomeStats {
+  outcomeCounts: Record<DelegationOutcome, number>;
+  /** `resolved` + `mitigated` + `no_action_needed` as a share (0..1) of all finished delegations; null while none has finished. */
+  successRate: number | null;
+  /** Delegations whose agent is waiting on a human. */
+  awaitingInput: number;
+}
+
+export interface OverviewStats extends DelegationOutcomeStats {
   openAlerts: number;
   totalResolved: number;
-  dispatched: number;
-  completed: number;
-  failed: number;
   activeRules: number;
   totalRules: number;
   undelegatedActive: number;

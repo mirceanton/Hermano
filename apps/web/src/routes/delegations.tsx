@@ -1,6 +1,6 @@
 import type { DelegationLogEntry, DelegationOutcome, DelegationState } from "@hermano/shared"
 import { useState } from "react"
-import { Link } from "react-router"
+import { Link, useSearchParams } from "react-router"
 import { StatusBadge } from "@/components/status-badge"
 import { DelegationReport } from "@/components/delegation-report"
 import { Button } from "@/components/ui/button"
@@ -27,6 +27,10 @@ const STATUS_FILTERS: Array<{ label: string; value: StatusFilter }> = [
   { label: "Dispatch failed", value: "dispatch_failed" },
   { label: "Unreported", value: "unreported" },
 ]
+
+function parseStatusFilter(value: string | null): StatusFilter {
+  return STATUS_FILTERS.find((f) => f.value === value)?.value ?? "all"
+}
 
 function matchesFilter(entry: DelegationLogEntry, filter: StatusFilter): boolean {
   return filter === "all" || entry.state === filter || entry.outcome === filter
@@ -98,7 +102,10 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
 
 export function DelegationsPage() {
   const [page, setPage] = useState(1)
-  const [status, setStatus] = useState<StatusFilter>("all")
+  const [searchParams, setSearchParams] = useSearchParams()
+  const status = parseStatusFilter(searchParams.get("status"))
+  const setStatus = (value: StatusFilter) =>
+    setSearchParams(value === "all" ? {} : { status: value }, { replace: true })
   const [search, setSearch] = useState("")
   const [openEntry, setOpenEntry] = useState<DelegationLogEntry | null>(null)
 

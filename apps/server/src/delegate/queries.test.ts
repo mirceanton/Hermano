@@ -1,8 +1,10 @@
+import type { DelegationOutcome, DelegationState } from "@hermano/shared";
 import { describe, expect, it } from "vitest";
 import { alerts, delegations } from "../db/schema.js";
 import { createTestDb } from "../db/test-helpers.js";
 import {
   cancelRunningDelegation,
+  getDelegationStats,
   getLatestDelegation,
   markDispatchFailed,
   markDispatched,
@@ -128,5 +130,74 @@ describe("delegation state transitions", () => {
     expect(sweepStaleDelegations(db, 60_000, 60_000)).toEqual({ failed: 1, timedOut: 1 });
     expect(getLatestDelegation(db, pendingAlert.id)).toMatchObject({ state: "finished", outcome: "dispatch_failed" });
     expect(getLatestDelegation(db, runningAlert.id)).toMatchObject({ state: "finished", outcome: "timed_out" });
+  });
+});
+
+describe("getDelegationStats", () => {
+  function addDelegation(
+    db: ReturnType<typeof createTestDb>,
+    alertId: number,
+    state: DelegationState,
+    outcome: DelegationOutcome | null = null,
+  ) {
+    const now = new Date();
+    db.insert(delegations)
+      .values({ alertId, ruleSnapshot: { name: "manual" }, state, outcome, delegatedAt: now, createdAt: now })
+      .run();
+  }
+
+  it("is all zero with no success rate when nothing has finished", () => {
+    const db = createTestDb();
+    expect(getDelegationStats(db)).toEqual({
+      outcomeCounts: {
+        resolved: 0,
+        mitigated: 0,
+        no_action_needed: 0,
+        needs_human: 0,
+        failed: 0,
+        timed_out: 0,
+        cancelled: 0,
+        dispatch_failed: 0,
+        unreported: 0,
+      },
+      successRate: null,
+      awaitingInput: 0,
+    });
+  });
+
+  it("counts finished delegations per outcome and computes the success rate", () => {
+    const db = createTestDb();
+    const { id } = createAlert(db);
+    for (const outcome of ["resolved", "resolved", "mitigated", "no_action_needed", "failed", "timed_out", "cancelled"] as const) {
+      addDelegation(db, id, "finished", outcome);
+    }
+
+    const stats = getDelegationStats(db);
+    expect(stats.outcomeCounts).toMatchObject({ resolved: 2, mitigated: 1, no_action_needed: 1, failed: 1, timed_out: 1, cancelled: 1 });
+    expect(stats.successRate).toBeCloseTo(4 / 7);
+  });
+
+  it("ignores outcomes reported by delegations that haven't finished", () => {
+    const db = createTestDb();
+    const { id } = createAlert(db);
+    addDelegation(db, id, "running", "resolved");
+    addDelegation(db, id, "awaiting_input", "needs_human");
+    addDelegation(db, id, "finished", "failed");
+
+    const stats = getDelegationStats(db);
+    expect(stats.outcomeCounts.resolved).toBe(0);
+    expect(stats.outcomeCounts.needs_human).toBe(0);
+    expect(stats.successRate).toBe(0);
+  });
+
+  it("counts delegations awaiting input, whatever outcome they have reported", () => {
+    const db = createTestDb();
+    const { id } = createAlert(db);
+    addDelegation(db, id, "awaiting_input");
+    addDelegation(db, id, "awaiting_input", "mitigated");
+    addDelegation(db, id, "running");
+    addDelegation(db, id, "finished", "resolved");
+
+    expect(getDelegationStats(db).awaitingInput).toBe(2);
   });
 });

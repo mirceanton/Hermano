@@ -1,9 +1,9 @@
-import { count, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { count, eq, isNotNull, isNull } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { DelegationOutcome, OverviewStats } from "@hermano/shared";
 import type { DbClient } from "../../db/client.js";
 import { alerts, delegationRules, delegations } from "../../db/schema.js";
-import { getLatestDelegation } from "../../delegate/queries.js";
+import { getDelegationStats, getLatestDelegation } from "../../delegate/queries.js";
 
 /** Outcomes that count as the delegation not having worked out (previously the failed / timed_out / cancelled statuses). */
 const UNSUCCESSFUL_OUTCOMES: DelegationOutcome[] = ["failed", "timed_out", "cancelled", "dispatch_failed"];
@@ -11,18 +11,6 @@ const UNSUCCESSFUL_OUTCOMES: DelegationOutcome[] = ["failed", "timed_out", "canc
 function getOverviewStats(db: DbClient): OverviewStats {
   const openAlerts = db.select({ value: count() }).from(alerts).where(isNull(alerts.resolvedAt)).get()!.value;
   const totalResolved = db.select({ value: count() }).from(alerts).where(isNotNull(alerts.resolvedAt)).get()!.value;
-
-  const dispatched = db
-    .select({ value: count() })
-    .from(delegations)
-    .where(isNotNull(delegations.dispatchedAt))
-    .get()!.value;
-  const completed = db.select({ value: count() }).from(delegations).where(eq(delegations.outcome, "resolved")).get()!.value;
-  const failed = db
-    .select({ value: count() })
-    .from(delegations)
-    .where(inArray(delegations.outcome, UNSUCCESSFUL_OUTCOMES))
-    .get()!.value;
 
   const totalRules = db.select({ value: count() }).from(delegationRules).get()!.value;
   const activeRules = db
@@ -50,9 +38,7 @@ function getOverviewStats(db: DbClient): OverviewStats {
   return {
     openAlerts,
     totalResolved,
-    dispatched,
-    completed,
-    failed,
+    ...getDelegationStats(db),
     activeRules,
     totalRules,
     undelegatedActive,

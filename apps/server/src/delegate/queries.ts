@@ -9,7 +9,7 @@ import {
   type AlertTriggerRow,
   type DelegationRow,
 } from "../db/schema.js";
-import type { AgentDelegationOutcome, DelegationOutcome } from "@hermano/shared";
+import type { AgentDelegationOutcome, DelegationOutcome, DelegationOutcomeStats } from "@hermano/shared";
 import { resolveAgent } from "../agents/queries.js";
 import { matchRule } from "../rules/matcher.js";
 
@@ -316,4 +316,46 @@ export function sweepStaleDelegations(
     .all();
 
   return { failed: failedRows.length, timedOut: timedOutRows.length };
+}
+
+/** Outcomes that count towards the success rate: the alert got dealt with, or turned out not to need dealing with. */
+const SUCCESSFUL_OUTCOMES: DelegationOutcome[] = ["resolved", "mitigated", "no_action_needed"];
+
+const NO_OUTCOMES: Record<DelegationOutcome, number> = {
+  resolved: 0,
+  mitigated: 0,
+  no_action_needed: 0,
+  needs_human: 0,
+  failed: 0,
+  timed_out: 0,
+  cancelled: 0,
+  dispatch_failed: 0,
+  unreported: 0,
+};
+
+/**
+ * Per-outcome counts, the success rate and the awaiting-input count. Only
+ * `finished` delegations count towards outcomes: a delegation that's still
+ * running or awaiting input may already carry a reported outcome, but it
+ * isn't final until the task ends. The success rate is null until something
+ * has finished.
+ */
+export function getDelegationStats(db: DbClient): DelegationOutcomeStats {
+  const outcomeCounts = { ...NO_OUTCOMES };
+  let finished = 0;
+  const rows = db
+    .select({ outcome: delegations.outcome, value: count() })
+    .from(delegations)
+    .where(eq(delegations.state, "finished"))
+    .groupBy(delegations.outcome)
+    .all();
+  for (const { outcome, value } of rows) {
+    finished += value;
+    if (outcome) outcomeCounts[outcome] = value;
+  }
+
+  const successful = SUCCESSFUL_OUTCOMES.reduce((sum, outcome) => sum + outcomeCounts[outcome], 0);
+  const awaitingInput = db.select({ value: count() }).from(delegations).where(eq(delegations.state, "awaiting_input")).get()!.value;
+
+  return { outcomeCounts, successRate: finished > 0 ? successful / finished : null, awaitingInput };
 }
