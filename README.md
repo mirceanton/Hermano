@@ -51,6 +51,7 @@ All configuration options are exposed via environment variables — see `apps/se
 | `HERMANO_WEBHOOK_SHARED_SECRET` | *(unset = open)* | Optional bearer-token check on `POST /api/webhook` — Alertmanager can't do OIDC, so this is the only auth available for that endpoint |
 | `HERMANO_AGENT_URL` | *(unset)* | The URL of an A2A agent's agent card, e.g. `http://agent.ai.svc.cluster.local:8080/.well-known/agent-card.json`. Set = a read-only `default (env)` agent is created or updated at startup and is always the default agent. Unset = agents are managed from the Settings page only — see [Agents](#agents) |
 | `HERMANO_AGENT_TOKEN` | *(unset)* | Bearer token sent to the `default (env)` agent, if it requires one |
+| `HERMANO_MCP_TOKEN` | *(unset)* | Bearer token agents must present to Hermano's MCP server at `/mcp`. While unset (here and on the Settings page), the MCP server rejects every request — see [Reporting outcomes over MCP](#reporting-outcomes-over-mcp) |
 | `HERMANO_DISPATCH_TIMEOUT_MS` | `1800000` (30m) | How long to poll a dispatched task before giving up and marking it `timed_out` (the agent is also asked to cancel the task) |
 | `HERMANO_POLL_INTERVAL_MS` | `3000` | How often to poll a dispatched task's status |
 | `HERMANO_ALERTMANAGER_URL` | *(unset = disabled)* | Alertmanager's own API root, e.g. `http://alertmanager.monitoring.svc.cluster.local:9093`. Unset = alerts are resolved solely via webhook delivery; set = a periodic job also reconciles against Alertmanager's live alert list — see [Alert Archival on Resolution](#alert-archival-on-resolution) |
@@ -97,10 +98,45 @@ The flow, entirely inside one background worker per delegated alert:
 1. A delegation rule matches an alert → its state becomes `pending`.
 2. Hermano fetches the agent card of the delegation's [agent](#agents) and sends the alert's details as a message in a fresh A2A context, asking the agent to return as soon as it has created a task (`returnImmediately`). It stores the returned task ID → `running`. If the agent doesn't return a task within 15 seconds, it doesn't support non-blocking send, and the delegation ends as `dispatch_failed`.
 3. Hermano polls `GetTask` every `HERMANO_POLL_INTERVAL_MS` until the task finishes. A task the agent already finished in its send response is handled without polling.
-4. A finished task ends the delegation. Until agents can report a structured outcome, a task that completes ends as `unreported`, with the agent's last message as the summary shown on the [Delegations page](#using-the-dashboard). A task that is `failed` or `rejected` ends as `failed`, and one that was `canceled` ends as `cancelled`.
+4. A finished task ends the delegation. If the agent [reported an outcome](#reporting-outcomes-over-mcp), that outcome stands. Otherwise a task that completes ends as `unreported`, with the agent's last message as the summary shown on the [Delegations page](#using-the-dashboard). A task that is `failed` or `rejected` ends as `failed`, and one that was `canceled` ends as `cancelled`.
 5. If the task hasn't finished within `HERMANO_DISPATCH_TIMEOUT_MS`, Hermano calls `CancelTask` and finishes the delegation as `timed_out`. Cancelling a delegation from the dashboard also calls `CancelTask`. Either way the outcome is recorded locally even if the cancel fails, including when the agent answers that the task isn't cancelable.
 
 ![Delegation detail](.github/assets/delegation-detail.png)
+
+## Reporting outcomes over MCP
+
+Agents report their result by calling a tool on an MCP server that Hermano hosts, instead of Hermano parsing their text. It is served over [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http) at `/mcp` of Hermano's own origin (e.g. `https://hermano.example.com/mcp`) and offers a single tool, `report_outcome`. Point your agent runtime's MCP configuration at that URL.
+
+**Access.** Every request needs `Authorization: Bearer <token>`, where the token is `HERMANO_MCP_TOKEN` or the MCP token saved on the Settings page (the environment variable wins). It is one global token, shared by all agents, and it is the only credential for `/mcp` (OIDC doesn't apply). Without a token configured, or with a wrong one, requests are rejected (`503` and `401`).
+
+**The delegation token.** Each delegation gets its own random token, not its database ID. Hermano appends a **fixed footer** to every message it sends, after the message body, which tells the agent to call `report_outcome` with that token when it's done. Message templates can never change or remove the footer. It looks like this:
+
+```
+---
+When you are done, call the `report_outcome` tool on Hermano's MCP server exactly once, with:
+- delegation_token: <the delegation's token>
+- outcome: one of resolved, mitigated, no_action_needed, needs_human, failed
+- summary: what you found and did (Markdown)
+- optionally root_cause, actions_taken (a list) and follow_up
+```
+
+**The `report_outcome` tool:**
+
+| Argument | Required | Description |
+|---|---|---|
+| `delegation_token` | yes | The token from the footer |
+| `outcome` | yes | `resolved`, `mitigated`, `no_action_needed`, `needs_human` or `failed` |
+| `summary` | yes | What the agent found and did, in Markdown |
+| `root_cause` | no | The root cause, if found |
+| `actions_taken` | no | A list of the actions taken |
+| `follow_up` | no | Anything a human should still follow up on |
+
+**Rules.**
+
+- A valid report is recorded straight away, even while the task is still running. Hermano keeps tracking the task until it ends (and still cancels it at the dispatch timeout), but the reported outcome and summary stand.
+- The **first report wins**. A second report, a report for a delegation that has already finished, timed out or been cancelled, and an unknown token all get a tool error saying why.
+- A task that ends without a report still ends as `unreported`, with the agent's last message as the summary.
+- `summary`, `root_cause`, `actions_taken` and `follow_up` are shown as sections on the delegation's detail view and in the Pushover notification.
 
 ## Agents
 
@@ -147,7 +183,7 @@ Worth knowing:
 If you're already pushing Alertmanager notifications straight to [Pushover](https://pushover.net), point it at Hermano instead (`HERMANO_PUSHOVER_API_TOKEN`/`HERMANO_PUSHOVER_USER_KEY`, or the Settings page) and let Hermano decide what actually deserves a push:
 
 - **An alert fires that matches no delegation rule** → pushed immediately (nobody, human or agent, is on it) — and pushed again when it **resolves**, the same as AlertManager's own direct notifications would.
-- **A delegation finishes**: `failed`, `timed_out` or `unreported` → always pushed, since it needs you (`cancelled` is never pushed). `resolved` → only pushed if `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` (or the Settings-page toggle) is on — off by default, since the point of delegating is *not* getting paged for things the agent already handled.
-- **An alert fires again after previously being marked `resolved`** → always pushed, whether that's the same episode that never actually stopped firing, or a brand-new episode sometime after the alert fully resolved. Either way, the fix didn't hold.
+- **A delegation gets an outcome** (when the agent reports one, or when the task ends without a report): `needs_human`, `failed`, `unreported`, `timed_out` or `dispatch_failed` → always pushed at high priority, since it needs you; `mitigated` → always pushed at normal priority; `cancelled` is never pushed. `resolved` and `no_action_needed` → only pushed (at low priority) if `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` (or the Settings-page toggle) is on — off by default, since the point of delegating is *not* getting paged for things the agent already handled. The agent's reported summary, root cause, actions taken and follow-up are included.
+- **An alert fires again after previously being marked `resolved` or `mitigated`** → always pushed, whether that's the same episode that never actually stopped firing, or a brand-new episode sometime after the alert fully resolved. Either way, the fix didn't hold.
 
 Nothing else pushes a notification — an alert currently being investigated stays quiet until one of the above happens.

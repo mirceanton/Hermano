@@ -7,6 +7,7 @@ import { registerAuthRoutes } from "./routes/auth.js";
 import { registerHealthRoute } from "./routes/health.js";
 import { registerAlertRoutes } from "./routes/alerts.js";
 import { registerDelegationRoutes } from "./routes/delegations.js";
+import { registerMcpRoute } from "./routes/mcp.js";
 import { registerOverviewRoute } from "./routes/overview.js";
 import { registerAgentRoutes } from "./routes/agents.js";
 import { registerRuleRoutes } from "./routes/rules.js";
@@ -28,6 +29,7 @@ export function buildApp(db: DbClient, config: Config): FastifyInstance {
   registerAuthGuard(app, db, config);
   registerAuthRoutes(app, db, config);
   registerWebhookRoute(app, db, config);
+  registerMcpRoute(app, db, config);
   registerOverviewRoute(app, db);
   registerAlertRoutes(app, db, config);
   registerDelegationRoutes(app, db);

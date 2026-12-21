@@ -30,6 +30,11 @@ export function effectivePushoverConfig(config: Config, settings: SettingsRow): 
   };
 }
 
+/** The bearer token guarding the MCP server, or null when none is configured (the server then rejects everything). The env var wins over the Settings page. */
+export function effectiveMcpToken(config: Config, settings: SettingsRow): string | null {
+  return config.mcpToken ?? settings.mcpToken ?? null;
+}
+
 /**
  * The externally-reachable origin used to build links back into the
  * dashboard (Pushover's "View in Hermano", OIDC's redirect default).

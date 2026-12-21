@@ -35,7 +35,9 @@ describe("loadConfig", () => {
       pushoverUserKey: false,
       pushoverNotifyOnCompleted: false,
       publicUrl: false,
+      mcpToken: false,
     });
+    expect(config.mcpToken).toBeNull();
   });
 
   it("honors STATIC_WEB_DIR when set", () => {
@@ -50,6 +52,7 @@ describe("loadConfig", () => {
       HERMANO_WEBHOOK_SHARED_SECRET: "shh",
       HERMANO_AGENT_URL: "http://agent.internal:8080/card.json",
       HERMANO_AGENT_TOKEN: "key123",
+      HERMANO_MCP_TOKEN: "mcp-secret",
       HERMANO_DISPATCH_TIMEOUT_MS: "60000",
       HERMANO_POLL_INTERVAL_MS: "1000",
       HERMANO_PUSHOVER_API_TOKEN: "app-token",
@@ -86,7 +89,9 @@ describe("loadConfig", () => {
       pushoverUserKey: true,
       pushoverNotifyOnCompleted: true,
       publicUrl: true,
+      mcpToken: true,
     });
+    expect(config.mcpToken).toBe("mcp-secret");
   });
 
   it("derives webBaseUrl from the port", () => {

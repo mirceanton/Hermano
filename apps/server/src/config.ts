@@ -10,6 +10,10 @@ const envSchema = z.object({
   // created or updated at startup and is always the default agent.
   HERMANO_AGENT_URL: z.string().url().optional(),
   HERMANO_AGENT_TOKEN: z.string().min(1).optional(),
+  // Bearer token agents must present to Hermano's MCP server (/mcp). Can also
+  // be set on the Settings page; this env var wins. Unset everywhere, the
+  // MCP server rejects every request.
+  HERMANO_MCP_TOKEN: z.string().min(1).optional(),
   HERMANO_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
   HERMANO_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(3_000),
   // Alertmanager's own read API (not the webhook). Leave unset to disable
@@ -97,6 +101,7 @@ export interface EnvLocks {
   pushoverUserKey: boolean;
   pushoverNotifyOnCompleted: boolean;
   publicUrl: boolean;
+  mcpToken: boolean;
 }
 
 export type Config = {
@@ -105,6 +110,8 @@ export type Config = {
   webhookSharedSecret: string | null;
   /** null when HERMANO_AGENT_URL is unset: agents are then managed from the Settings page only. */
   envAgent: EnvAgentConfig | null;
+  /** HERMANO_MCP_TOKEN: null when unset (the Settings-page value, if any, is then used instead). */
+  mcpToken: string | null;
   dispatch: DispatchConfig;
   pushover: PushoverConfig;
   alertmanager: AlertmanagerConfig;
@@ -187,6 +194,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port: parsed.HERMANO_PORT,
     webhookSharedSecret: parsed.HERMANO_WEBHOOK_SHARED_SECRET ?? null,
     envAgent: parsed.HERMANO_AGENT_URL ? { cardUrl: parsed.HERMANO_AGENT_URL, token: parsed.HERMANO_AGENT_TOKEN } : null,
+    mcpToken: parsed.HERMANO_MCP_TOKEN ?? null,
     dispatch: {
       dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,
       pollIntervalMs: parsed.HERMANO_POLL_INTERVAL_MS,
@@ -214,6 +222,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       pushoverUserKey: env.HERMANO_PUSHOVER_USER_KEY != null,
       pushoverNotifyOnCompleted: env.HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED != null,
       publicUrl: env.HERMANO_PUBLIC_URL != null,
+      mcpToken: env.HERMANO_MCP_TOKEN != null,
     },
   };
 }

@@ -153,6 +153,59 @@ describe("pushover/notify", () => {
       expect(body.get("message")).toContain("could not fix it");
     });
 
+    it("sends a mitigated outcome at normal priority, with the reported sections", async () => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, "mitigated", "scaled up", {
+        rootCause: "traffic spike",
+        actionsTaken: ["added two replicas"],
+        followUp: "review the autoscaler",
+      });
+
+      const body = fetchCalls(fetchSpy)[0]!;
+      expect(body.get("priority")).toBe("0");
+      expect(body.get("message")).toContain("scaled up");
+      expect(body.get("message")).toContain("Root cause: traffic spike");
+      expect(body.get("message")).toContain("- added two replicas");
+      expect(body.get("message")).toContain("Follow-up: review the autoscaler");
+    });
+
+    it("sends needs_human at high priority", async () => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, "needs_human", "cannot get past the firewall");
+
+      const body = fetchCalls(fetchSpy)[0]!;
+      expect(body.get("priority")).toBe("1");
+      expect(body.get("message")).toContain("needs a human");
+    });
+
+    it("skips no_action_needed unless notifyOnCompleted is on", async () => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, "no_action_needed", "false alarm");
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      updateSettingsRow(db, { pushoverNotifyOnCompleted: true });
+      await notifyDelegationOutcome(db, config, alert, "no_action_needed", "false alarm");
+      expect(fetchCalls(fetchSpy)[0]?.get("priority")).toBe("-1");
+    });
+
     it("never notifies for a cancelled delegation", async () => {
       const db = createTestDb();
       const config = loadConfig(BASE_ENV);

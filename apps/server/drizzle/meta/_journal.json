@@ -64,6 +64,13 @@
       "when": 1791295200000,
       "tag": "0008_a2a_agents",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1791381600000,
+      "tag": "0009_mcp_report_outcome",
+      "breakpoints": true
     }
   ]
 }

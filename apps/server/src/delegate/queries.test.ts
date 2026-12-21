@@ -7,6 +7,8 @@ import {
   markDispatchFailed,
   markDispatched,
   markManualDelegation,
+  recordAgentReport,
+  ReportRejectedError,
   NoCancellableDelegationError,
   recordDelegationOutcome,
   sweepStaleDelegations,
@@ -80,6 +82,36 @@ describe("delegation state transitions", () => {
     cancelRunningDelegation(db, alert.id, "cancelled by user");
     expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "finished", outcome: "cancelled" });
     expect(() => cancelRunningDelegation(db, alert.id, "again")).toThrow(NoCancellableDelegationError);
+  });
+
+  it("a delegation that already holds an agent report keeps it when cancelled or swept", () => {
+    const db = createTestDb();
+    const cancelled = createAlert(db, "fp-cancelled");
+    const swept = createAlert(db, "fp-swept");
+    const old = new Date(Date.now() - 3_600_000);
+    const base = { ruleSnapshot: { name: "manual" }, delegatedAt: old, createdAt: old, state: "running" as const, dispatchedAt: old };
+    const a = db.insert(delegations).values({ ...base, alertId: cancelled.id, runId: "run-1" }).returning().get();
+    const b = db.insert(delegations).values({ ...base, alertId: swept.id, runId: "run-2" }).returning().get();
+    recordAgentReport(db, a.delegationToken!, { outcome: "resolved", summary: "fixed" });
+    recordAgentReport(db, b.delegationToken!, { outcome: "needs_human", summary: "stuck" });
+
+    cancelRunningDelegation(db, cancelled.id, "cancelled by user");
+    sweepStaleDelegations(db, 60_000, 60_000);
+
+    expect(getLatestDelegation(db, cancelled.id)).toMatchObject({ state: "finished", outcome: "resolved", summary: "fixed" });
+    expect(getLatestDelegation(db, swept.id)).toMatchObject({ state: "finished", outcome: "needs_human", summary: "stuck" });
+  });
+
+  it("refuses to record Hermano's own outcome over an agent report, and refuses a second report", () => {
+    const db = createTestDb();
+    const alert = startManualDelegation(db);
+    markDispatched(db, alert.id, "run-1");
+    const token = getLatestDelegation(db, alert.id)!.delegationToken!;
+    recordAgentReport(db, token, { outcome: "mitigated", summary: "scaled up", actionsTaken: [] });
+
+    expect(recordDelegationOutcome(db, alert.id, "unreported", "no report")).toBe(false);
+    expect(() => recordAgentReport(db, token, { outcome: "failed", summary: "no" })).toThrow(ReportRejectedError);
+    expect(getLatestDelegation(db, alert.id)).toMatchObject({ outcome: "mitigated", actionsTaken: null });
   });
 
   it("the sweeper finishes stale pending rows as dispatch_failed and stale running rows as timed_out", () => {

@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { SettingsResponse } from "@hermano/shared";
 import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
-import { effectiveDispatchConfig, effectivePublicUrl, effectivePushoverConfig } from "../../settings/effective.js";
+import { effectiveDispatchConfig, effectiveMcpToken, effectivePublicUrl, effectivePushoverConfig } from "../../settings/effective.js";
 import { getSettingsRow, updateSettingsRow, type SettingsPatch } from "../../settings/queries.js";
 
 function toSettingsResponse(config: Config, db: DbClient): SettingsResponse {
@@ -19,6 +19,10 @@ function toSettingsResponse(config: Config, db: DbClient): SettingsResponse {
     agent: {
       dispatchTimeoutMs: { value: dispatch.dispatchTimeoutMs, locked: locks.dispatchTimeoutMs },
       pollIntervalMs: { value: dispatch.pollIntervalMs, locked: locks.pollIntervalMs },
+    },
+    mcp: {
+      tokenSet: Boolean(effectiveMcpToken(config, settings)),
+      tokenLocked: locks.mcpToken,
     },
     oidc: {
       locked: locks.oidc,
@@ -60,6 +64,7 @@ const updateBodySchema = z.object({
   pushoverApiToken: nullableString,
   pushoverUserKey: nullableString,
   pushoverNotifyOnCompleted: nullableBoolean,
+  mcpToken: nullableString,
 });
 
 // Maps each editable body field to the EnvLocks key (if any) that locks it.
@@ -74,6 +79,7 @@ const FIELD_LOCKS = {
   pushoverApiToken: "pushoverApiToken",
   pushoverUserKey: "pushoverUserKey",
   pushoverNotifyOnCompleted: "pushoverNotifyOnCompleted",
+  mcpToken: "mcpToken",
 } as const;
 
 export function registerSettingsRoutes(app: FastifyInstance, db: DbClient, config: Config): void {

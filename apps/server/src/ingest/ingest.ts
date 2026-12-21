@@ -195,15 +195,15 @@ function applyFiring(
 
   // Recurrence: this firing notification arrives even though the most
   // relevant prior delegation (this episode's own, if it's still active
-  // and already resolved by the agent; otherwise the immediately-preceding
-  // episode's, if this is a brand-new one) already reads "resolved" —
+  // and already resolved or mitigated by the agent; otherwise the immediately-preceding
+  // episode's, if this is a brand-new one) already reads "resolved" or "mitigated" —
   // the fix apparently didn't hold.
   const relevantPriorDelegation = created
     ? priorEpisode
       ? getLatestDelegationTx(tx, priorEpisode.id)
       : undefined
     : getLatestDelegationTx(tx, alert.id);
-  const recurrence = relevantPriorDelegation?.outcome === "resolved";
+  const recurrence = relevantPriorDelegation?.outcome === "resolved" || relevantPriorDelegation?.outcome === "mitigated";
 
   return { alert, created, newlyPending, newlyUnmanaged, recurrence };
 }

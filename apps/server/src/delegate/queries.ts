@@ -1,4 +1,4 @@
-import { and, count, desc, eq, inArray, isNull, lt } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
 import type { DbClient } from "../db/client.js";
 import {
   alertTriggers,
@@ -9,7 +9,7 @@ import {
   type AlertTriggerRow,
   type DelegationRow,
 } from "../db/schema.js";
-import type { DelegationOutcome } from "@hermano/shared";
+import type { AgentDelegationOutcome, DelegationOutcome } from "@hermano/shared";
 import { resolveAgent } from "../agents/queries.js";
 import { matchRule } from "../rules/matcher.js";
 
@@ -24,6 +24,14 @@ export class DelegationInFlightError extends Error {
   constructor() {
     super("delegation already in flight");
     this.name = "DelegationInFlightError";
+  }
+}
+
+/** Why an agent's outcome report was refused; the message goes straight back to the agent as the tool error. */
+export class ReportRejectedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReportRejectedError";
   }
 }
 
@@ -128,8 +136,9 @@ export function markDispatchFailed(db: DbClient, alertId: number, reason: string
 /**
  * Finishes a running delegation with an outcome once the dispatch worker's
  * poll loop for it finishes. Returns false if no row was still "running"
- * for this alert — most likely because the stale-delegation
- * sweeper already resolved it first (a benign race).
+ * without an outcome for this alert — most likely because the
+ * stale-delegation sweeper already resolved it first (a benign race), or
+ * because the agent already reported one (see finishReportedDelegation).
  */
 export function recordDelegationOutcome(
   db: DbClient,
@@ -140,10 +149,79 @@ export function recordDelegationOutcome(
   const rows = db
     .update(delegations)
     .set({ state: "finished", outcome, summary, completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "running")))
+    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "running"), isNull(delegations.outcome)))
     .returning()
     .all();
   return rows.length > 0;
+}
+
+/**
+ * Finishes a running delegation whose agent already reported an outcome
+ * over MCP, once its task has ended. The reported outcome and summary stand:
+ * Hermano only closes the delegation. Returns false if no such row was running.
+ */
+export function finishReportedDelegation(db: DbClient, alertId: number): boolean {
+  const rows = db
+    .update(delegations)
+    .set({ state: "finished", completedAt: new Date() })
+    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "running"), isNotNull(delegations.outcome)))
+    .returning()
+    .all();
+  return rows.length > 0;
+}
+
+/** Hermano's own outcome and summary for a delegation ending, unless the agent already reported one: a report stands whatever happens to the task afterwards. */
+function unlessReported(outcome: DelegationOutcome, summary: string | null) {
+  return {
+    outcome: sql<DelegationOutcome>`coalesce(${delegations.outcome}, ${outcome})`,
+    summary: sql<string | null>`case when ${delegations.outcome} is null then ${summary} else ${delegations.summary} end`,
+  };
+}
+
+export interface OutcomeReport {
+  outcome: AgentDelegationOutcome;
+  summary: string;
+  rootCause?: string | undefined;
+  actionsTaken?: string[] | undefined;
+  followUp?: string | undefined;
+}
+
+/**
+ * Records the outcome an agent reported for the delegation holding
+ * `token`, straight away — the delegation stays in its state (the task may
+ * still be running; the dispatch worker keeps tracking it). The first
+ * report wins: a second one, one for a delegation that has finished, and an
+ * unknown token are all refused with a ReportRejectedError.
+ */
+export function recordAgentReport(db: DbClient, token: string, report: OutcomeReport): DelegationRow {
+  const row = db
+    .update(delegations)
+    .set({
+      outcome: report.outcome,
+      summary: report.summary,
+      rootCause: report.rootCause ?? null,
+      actionsTaken: report.actionsTaken?.length ? report.actionsTaken : null,
+      followUp: report.followUp ?? null,
+    })
+    .where(
+      and(
+        eq(delegations.delegationToken, token),
+        inArray(delegations.state, ["pending", "running", "awaiting_input"]),
+        isNull(delegations.outcome),
+      ),
+    )
+    .returning()
+    .get();
+  if (row) return row;
+
+  const existing = db.select().from(delegations).where(eq(delegations.delegationToken, token)).get();
+  if (!existing) throw new ReportRejectedError("unknown delegation_token");
+  if (existing.outcome != null && existing.state !== "finished") {
+    throw new ReportRejectedError("an outcome was already reported for this delegation; the first report wins");
+  }
+  throw new ReportRejectedError(
+    `this delegation has already finished (${existing.outcome ?? "no outcome"}); reports are only accepted while it is running`,
+  );
 }
 
 /**
@@ -157,7 +235,7 @@ export function recordDelegationOutcome(
 export function cancelRunningDelegation(db: DbClient, alertId: number, summary: string): DelegationRow {
   const rows = db
     .update(delegations)
-    .set({ state: "finished", outcome: "cancelled", summary, completedAt: new Date() })
+    .set({ state: "finished", ...unlessReported("cancelled", summary), completedAt: new Date() })
     .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "running")))
     .returning()
     .all();
@@ -227,7 +305,7 @@ export function sweepStaleDelegations(
 
   const timedOutRows = db
     .update(delegations)
-    .set({ state: "finished", outcome: "timed_out", completedAt: now })
+    .set({ state: "finished", ...unlessReported("timed_out", null), completedAt: now })
     .where(
       and(
         eq(delegations.state, "running"),

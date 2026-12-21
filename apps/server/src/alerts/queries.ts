@@ -28,6 +28,9 @@ export function toDelegation(d: DelegationRow): Delegation {
     dispatchedAt: d.dispatchedAt ? d.dispatchedAt.getTime() : null,
     completedAt: d.completedAt ? d.completedAt.getTime() : null,
     summary: d.summary,
+    rootCause: d.rootCause,
+    actionsTaken: d.actionsTaken,
+    followUp: d.followUp,
     createdAt: d.createdAt.getTime(),
   };
 }

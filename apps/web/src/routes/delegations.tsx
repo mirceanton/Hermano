@@ -2,7 +2,7 @@ import type { DelegationLogEntry, DelegationOutcome, DelegationState } from "@he
 import { useState } from "react"
 import { Link } from "react-router"
 import { StatusBadge } from "@/components/status-badge"
-import { SummaryMarkdown } from "@/components/summary-markdown"
+import { DelegationReport } from "@/components/delegation-report"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
@@ -90,10 +90,7 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
           )}
         </div>
 
-        <div>
-          <div className="mb-1.5 text-xs font-medium text-muted-foreground uppercase">Report</div>
-          {entry.summary ? <SummaryMarkdown text={entry.summary} /> : <p className="text-sm text-muted-foreground">No report yet.</p>}
-        </div>
+        <DelegationReport delegation={entry} />
       </DialogContent>
     </Dialog>
   )

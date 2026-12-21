@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { sqliteTable, integer, text, uniqueIndex, index } from "drizzle-orm/sqlite-core";
 import type { LabelMap, RuleSnapshot, DelegationState, DelegationOutcome, AgentAuthType } from "@hermano/shared";
@@ -132,7 +133,9 @@ export const delegations = sqliteTable(
       .$type<DelegationState>()
       .notNull()
       .default("pending"),
-    // Null until state is "finished".
+    // Null until the delegation has an outcome: set when state becomes
+    // "finished", or earlier when the agent reports one over MCP while the
+    // task is still running (the first report wins, see delegate/queries.ts).
     outcome: text("outcome", {
       enum: [
         "resolved",
@@ -152,6 +155,13 @@ export const delegations = sqliteTable(
     dispatchedAt: integer("dispatched_at", { mode: "timestamp_ms" }),
     completedAt: integer("completed_at", { mode: "timestamp_ms" }),
     summary: text("summary"),
+    // Unguessable secret the agent quotes back when reporting an outcome over
+    // MCP, in place of the database ID. Null only on delegations that predate it.
+    delegationToken: text("delegation_token").$defaultFn(() => randomBytes(24).toString("base64url")),
+    // Optional structured sections of an agent's reported outcome.
+    rootCause: text("root_cause"),
+    actionsTaken: text("actions_taken", { mode: "json" }).$type<string[]>(),
+    followUp: text("follow_up"),
     // Nullable, not 0-defaulted: null means the agent never reported usage for
     // this attempt, which is a different fact than "used zero tokens." Token
     // usage is no longer recorded; the columns are kept for a later tracing integration.
@@ -164,6 +174,7 @@ export const delegations = sqliteTable(
     alertIdIdx: index("delegations_alert_id_idx").on(table.alertId),
     stateIdx: index("delegations_state_idx").on(table.state),
     runIdIdx: index("delegations_run_id_idx").on(table.runId),
+    delegationTokenIdx: uniqueIndex("delegations_delegation_token_idx").on(table.delegationToken),
     delegatedAtIdx: index("delegations_delegated_at_idx").on(table.delegatedAt),
   }),
 );
@@ -215,6 +226,8 @@ export const settings = sqliteTable("settings", {
   // Nullable, not defaulted: null means "unset" (fall through to the env-or-
   // default value), not false — see settings/effective.ts.
   pushoverNotifyOnCompleted: integer("pushover_notify_on_completed", { mode: "boolean" }),
+  // Bearer token agents must present to Hermano's MCP server (/mcp).
+  mcpToken: text("mcp_token"),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 

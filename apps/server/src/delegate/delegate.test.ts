@@ -8,7 +8,7 @@ import { loadConfig } from "../config.js";
 import { alerts, delegations, type AlertRow } from "../db/schema.js";
 import { createAgent, deleteAgent, NO_AUTH, type StoredAgentAuth } from "../agents/queries.js";
 import { cancelDelegation, cancelDelegationWithEffectiveConfig, dispatch, dispatchWithEffectiveConfig, startSweeper } from "./delegate.js";
-import { getLatestDelegation, markDispatched, NoCancellableDelegationError } from "./queries.js";
+import { getLatestDelegation, markDispatched, NoCancellableDelegationError, recordAgentReport } from "./queries.js";
 const BASE_ENV = { HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" };
 
 type Db = ReturnType<typeof createTestDb>;
@@ -89,6 +89,55 @@ describe("dispatch", () => {
     expect(agent.received).toHaveLength(1);
     expect(agent.received[0]!.text).toContain("Alert: TestAlert");
     expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "unreported", "restarted the pod");
+  });
+
+  it("appends the fixed report footer, with the delegation's token, after the message body", async () => {
+    const agent = await startAgent();
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+    const token = getLatestDelegation(db, alert.id)!.delegationToken!;
+
+    dispatch(db, clientFor(agent), [alert], FAST);
+
+    await waitForOutcome(db, alert.id, "unreported");
+    const text = agent.received[0]!.text;
+    expect(text.indexOf("Alert: TestAlert")).toBeLessThan(text.indexOf("report_outcome"));
+    expect(text.trimEnd().split("\n")).toContain(`- delegation_token: ${token}`);
+  });
+
+  it("records a report made while the task is still running, keeps tracking the task and keeps the report when it ends", async () => {
+    const agent = await startAgent();
+    agent.workMs = 200;
+    agent.reply = "the agent's closing words";
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+    const onOutcome = vi.fn();
+
+    dispatch(db, clientFor(agent), [alert], { ...FAST, onOutcome });
+    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("running"), { interval: 10 });
+    recordAgentReport(db, getLatestDelegation(db, alert.id)!.delegationToken!, { outcome: "mitigated", summary: "scaled up" });
+
+    expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "running", outcome: "mitigated", summary: "scaled up" });
+    const latest = await waitForOutcome(db, alert.id, "mitigated");
+    expect(latest.summary).toBe("scaled up");
+    expect(latest.completedAt).toBeInstanceOf(Date);
+    expect(agent.canceledTaskIds).toEqual([]);
+    expect(onOutcome).not.toHaveBeenCalled();
+  });
+
+  it("still cancels the task at the deadline after a report, and keeps the reported outcome", async () => {
+    const agent = await startAgent();
+    agent.behavior = "run-forever";
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+
+    dispatch(db, clientFor(agent), [alert], { dispatchTimeoutMs: 150, pollIntervalMs: 10 });
+    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("running"), { interval: 10 });
+    recordAgentReport(db, getLatestDelegation(db, alert.id)!.delegationToken!, { outcome: "resolved", summary: "fixed" });
+
+    const latest = await waitForOutcome(db, alert.id, "resolved");
+    expect(latest.summary).toBe("fixed");
+    expect(agent.canceledTaskIds).toEqual([latest.runId]);
   });
 
   it("marks the delegation running, with the task ID, while the task is in progress", async () => {

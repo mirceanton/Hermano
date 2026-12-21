@@ -1,5 +1,5 @@
 import { A2aClient, isTerminalState, type A2aClientLike, type A2aTaskSnapshot } from "../a2a/client.js";
-import { buildAlertMessage } from "../a2a/message.js";
+import { buildAlertMessage, withReportFooter } from "../a2a/message.js";
 import type { DelegationOutcome } from "@hermano/shared";
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
@@ -12,6 +12,7 @@ import { outcomeOfTask, pollTask, PollTimeoutError } from "./poll.js";
 import {
   cancelRunningDelegation,
   countAlertTriggers,
+  finishReportedDelegation,
   getLatestDelegation,
   markDispatchFailed,
   markDispatched,
@@ -178,7 +179,9 @@ export function cancelDelegationWithEffectiveConfig(db: DbClient, alertId: numbe
 }
 
 async function dispatchOne(db: DbClient, client: A2aClientLike, alert: AlertRow, opts: DispatchOptions): Promise<void> {
-  const message = buildAlertMessage(alert, countAlertTriggers(db, alert.id));
+  const delegation = getLatestDelegation(db, alert.id);
+  const body = buildAlertMessage(alert, countAlertTriggers(db, alert.id));
+  const message = delegation?.delegationToken ? withReportFooter(body, delegation.delegationToken) : body;
 
   let sent: A2aTaskSnapshot;
   try {
@@ -227,6 +230,9 @@ function recordOrWarn(
 ): void {
   const matched = recordDelegationOutcome(db, alert.id, outcome, summary);
   if (!matched) {
+    // The agent reported its own outcome while the task ran: that stands, and
+    // was already notified when it came in.
+    if (finishReportedDelegation(db, alert.id)) return;
     console.warn(`delegate: no running row found to resolve for ${alert.fingerprint} (task_id=${taskId}, likely already swept or cancelled)`);
     return;
   }

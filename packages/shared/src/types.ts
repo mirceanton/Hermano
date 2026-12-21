@@ -104,6 +104,10 @@ export interface Delegation {
   dispatchedAt: number | null;
   completedAt: number | null;
   summary: string | null;
+  /** Optional sections of the outcome the agent reported. */
+  rootCause: string | null;
+  actionsTaken: string[] | null;
+  followUp: string | null;
   createdAt: number;
 }
 
@@ -222,6 +226,11 @@ export interface SettingsResponse {
     dispatchTimeoutMs: LockableField<number>;
     pollIntervalMs: LockableField<number>;
   };
+  mcp: {
+    tokenSet: boolean;
+    /** Set via HERMANO_MCP_TOKEN, so it can't be edited here. */
+    tokenLocked: boolean;
+  };
   oidc: {
     /** Whole-integration lock: the three OIDC env vars are validated all-or-nothing, so there's no useful per-field lock. */
     locked: boolean;
@@ -250,4 +259,5 @@ export interface SettingsUpdateInput {
   pushoverApiToken?: string | null;
   pushoverUserKey?: string | null;
   pushoverNotifyOnCompleted?: boolean | null;
+  mcpToken?: string | null;
 }

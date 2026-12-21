@@ -3,7 +3,7 @@ import { ArrowLeft } from "lucide-react"
 import { useState } from "react"
 import { Link, useParams } from "react-router"
 import { isRetryableOutcome, StatusBadge } from "@/components/status-badge"
-import { SummaryMarkdown } from "@/components/summary-markdown"
+import { DelegationReport } from "@/components/delegation-report"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -60,10 +60,7 @@ function DelegationDialog({ delegation, alertName, onClose }: { delegation: Dele
           </div>
         )}
 
-        <div>
-          <div className="mb-1.5 text-xs font-medium text-muted-foreground uppercase">Report</div>
-          {delegation.summary ? <SummaryMarkdown text={delegation.summary} /> : <p className="text-sm text-muted-foreground">No report yet.</p>}
-        </div>
+        <DelegationReport delegation={delegation} />
       </DialogContent>
     </Dialog>
   )

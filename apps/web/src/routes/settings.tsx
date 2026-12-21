@@ -605,6 +605,75 @@ function PushoverSection({ pushover }: { pushover: SettingsResponse["pushover"] 
   )
 }
 
+function McpSection({ mcp }: { mcp: SettingsResponse["mcp"] }) {
+  const idPrefix = useId()
+  const updateSettings = useUpdateSettings()
+
+  const [tokenInput, setTokenInput] = useState("")
+  const [clearToken, setClearToken] = useState(false)
+  const [saved, setSaved] = useState(false)
+
+  useEffect(() => {
+    setTokenInput("")
+    setClearToken(false)
+  }, [mcp.tokenSet])
+
+  function handleSubmit(e: FormEvent) {
+    e.preventDefault()
+    updateSettings.mutate(
+      {
+        ...(!mcp.tokenLocked && clearToken && { mcpToken: null }),
+        ...(!mcp.tokenLocked && !clearToken && tokenInput && { mcpToken: tokenInput }),
+      },
+      { onSuccess: () => setSaved(true) },
+    )
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle>MCP server</CardTitle>
+        <CardDescription>
+          Agents report their outcome through the <code>report_outcome</code> tool of Hermano's MCP server, served over Streamable HTTP at{" "}
+          <code>/mcp</code>. They must send this token as a bearer token; while it is unset, the MCP server rejects every request.
+        </CardDescription>
+      </CardHeader>
+      <CardContent>
+        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+          <SecretField
+            id={`${idPrefix}-token`}
+            label="Bearer token"
+            isSet={mcp.tokenSet}
+            locked={mcp.tokenLocked}
+            envVar="HERMANO_MCP_TOKEN"
+            value={tokenInput}
+            clearing={clearToken}
+            onChange={(v) => {
+              setTokenInput(v)
+              setClearToken(false)
+              setSaved(false)
+            }}
+            onClear={() => {
+              setClearToken(true)
+              setTokenInput("")
+              setSaved(false)
+            }}
+          />
+
+          {updateSettings.isError && <p className="text-sm text-destructive">{updateSettings.error.message}</p>}
+
+          <div className="flex items-center gap-3">
+            <Button type="submit" disabled={updateSettings.isPending}>
+              Save
+            </Button>
+            <SavedNote show={saved} />
+          </div>
+        </form>
+      </CardContent>
+    </Card>
+  )
+}
+
 export function SettingsPage() {
   const { data: settings, isPending } = useSettings()
 
@@ -625,6 +694,7 @@ export function SettingsPage() {
           <GeneralSection general={settings.general} />
           <AgentsSection />
           <DispatchSection agent={settings.agent} />
+          <McpSection mcp={settings.mcp} />
           <PushoverSection pushover={settings.pushover} />
           <OidcSection oidc={settings.oidc} />
         </div>
