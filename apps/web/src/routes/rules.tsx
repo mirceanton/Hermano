@@ -41,9 +41,9 @@ export function RulesPage() {
         <div>
           <h1 className="text-xl font-semibold">Delegation Rules</h1>
           <p className="mt-1 max-w-lg text-sm text-muted-foreground">
-            By default, no alerts are forwarded to Hermes. Add a rule to forward alerts matching a set of labels —
+            By default, no alerts are forwarded to an agent. Add a rule to forward alerts matching a set of labels —
             matching is <strong>AND</strong> across all key=value pairs. Rules apply going forward. Each rule can route to a
-            specific Hermes profile; when several rules match one alert, the most specific (most matchers) wins.
+            specific agent profile; when several rules match one alert, the most specific (most matchers) wins.
           </p>
         </div>
         <Button className="ml-auto" onClick={() => setEditing("new")}>
@@ -60,7 +60,7 @@ export function RulesPage() {
       )}
 
       {!isPending && (rules?.length ?? 0) === 0 && (
-        <p className="text-sm text-muted-foreground">No delegation rules yet — nothing is being forwarded to Hermes.</p>
+        <p className="text-sm text-muted-foreground">No delegation rules yet — nothing is being forwarded to an agent.</p>
       )}
 
       {rules && rules.length > 0 && (

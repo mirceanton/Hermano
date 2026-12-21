@@ -5,7 +5,7 @@ import { RuleDialog } from "@/components/rule-dialog"
 import { isRetryableOutcome, StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
-import { formatRelativeTime, formatTokenCount, truncate } from "@/lib/format"
+import { formatRelativeTime, truncate } from "@/lib/format"
 import { useAlerts, useDelegateAlert, useOverview } from "@/lib/queries"
 import { severityTextClass } from "@/lib/severity"
 
@@ -125,7 +125,6 @@ export function OverviewPage() {
               </>
             }
           />
-          <StatTile label="Tokens Used" value={formatTokenCount(stats.totalTokens)} />
         </div>
       )}
 

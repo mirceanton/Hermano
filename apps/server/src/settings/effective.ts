@@ -1,6 +1,5 @@
 import type { Config, HermesConfig, OidcConfig, PushoverConfig } from "../config.js";
 import type { SettingsRow } from "../db/schema.js";
-import { RUN_INSTRUCTIONS } from "../hermes/prompt.js";
 
 /**
  * Merges env-var config with DB-persisted settings-page overrides: an env
@@ -31,11 +30,6 @@ export function effectivePushoverConfig(config: Config, settings: SettingsRow): 
       ? config.pushover.notifyOnCompleted
       : (settings.pushoverNotifyOnCompleted ?? config.pushover.notifyOnCompleted),
   };
-}
-
-/** The custom prompt override if one is set (and non-blank), else the built-in RUN_INSTRUCTIONS. */
-export function effectiveSystemPrompt(settings: SettingsRow): string {
-  return settings.customSystemPrompt?.trim() || RUN_INSTRUCTIONS;
 }
 
 /**

@@ -28,9 +28,6 @@ export function toDelegation(d: DelegationRow): Delegation {
     dispatchedAt: d.dispatchedAt ? d.dispatchedAt.getTime() : null,
     completedAt: d.completedAt ? d.completedAt.getTime() : null,
     summary: d.summary,
-    inputTokens: d.inputTokens,
-    outputTokens: d.outputTokens,
-    totalTokens: d.totalTokens,
     createdAt: d.createdAt.getTime(),
   };
 }
@@ -46,9 +43,6 @@ function toLatestDelegationSummary(d: DelegationRow): LatestDelegationSummary {
     delegatedAt: d.delegatedAt.getTime(),
     dispatchedAt: d.dispatchedAt ? d.dispatchedAt.getTime() : null,
     completedAt: d.completedAt ? d.completedAt.getTime() : null,
-    inputTokens: d.inputTokens,
-    outputTokens: d.outputTokens,
-    totalTokens: d.totalTokens,
   };
 }
 
@@ -140,7 +134,7 @@ function buildTimeline(triggers: AlertTriggerRow[], delegations: DelegationRow[]
     const rule = d.ruleSnapshot.name === "manual" ? "a manual delegation" : d.ruleSnapshot.name;
     const profile = d.ruleSnapshot.profile ? ` → ${d.ruleSnapshot.profile}` : "";
     if (d.delegatedAt) events.push({ at: d.delegatedAt.getTime(), label: `Delegated to ${rule}${profile}` });
-    if (d.dispatchedAt) events.push({ at: d.dispatchedAt.getTime(), label: "Dispatched to Hermes" });
+    if (d.dispatchedAt) events.push({ at: d.dispatchedAt.getTime(), label: "Dispatched to agent" });
     if (d.completedAt) events.push({ at: d.completedAt.getTime(), label: `Agent ${delegationLabel(d.outcome)}` });
   }
 

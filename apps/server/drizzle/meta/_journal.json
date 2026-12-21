@@ -50,6 +50,13 @@
       "when": 1791122400000,
       "tag": "0006_delegation_state_outcome",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1791208800000,
+      "tag": "0007_a2a_dispatch",
+      "breakpoints": true
     }
   ]
 }

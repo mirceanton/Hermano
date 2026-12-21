@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../config.js";
-import { RUN_INSTRUCTIONS } from "../hermes/prompt.js";
 import { createTestDb } from "../db/test-helpers.js";
 import { getSettingsRow, updateSettingsRow } from "./queries.js";
 import {
@@ -8,7 +7,6 @@ import {
   effectiveOidcConfig,
   effectivePublicUrl,
   effectivePushoverConfig,
-  effectiveSystemPrompt,
 } from "./effective.js";
 
 const BASE_ENV = { HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" };
@@ -41,25 +39,6 @@ describe("effectiveHermesConfig", () => {
     expect(effective.baseUrl).toBe("");
     expect(effective.dispatchTimeoutMs).toBe(30 * 60_000);
     expect(effective.pollIntervalMs).toBe(3_000);
-  });
-});
-
-describe("effectiveSystemPrompt", () => {
-  it("returns the default when no override is set", () => {
-    const db = createTestDb();
-    expect(effectiveSystemPrompt(getSettingsRow(db))).toBe(RUN_INSTRUCTIONS);
-  });
-
-  it("returns the DB override when set", () => {
-    const db = createTestDb();
-    updateSettingsRow(db, { customSystemPrompt: "Investigate quietly." });
-    expect(effectiveSystemPrompt(getSettingsRow(db))).toBe("Investigate quietly.");
-  });
-
-  it("treats a whitespace-only override as unset", () => {
-    const db = createTestDb();
-    updateSettingsRow(db, { customSystemPrompt: "   " });
-    expect(effectiveSystemPrompt(getSettingsRow(db))).toBe(RUN_INSTRUCTIONS);
   });
 });
 

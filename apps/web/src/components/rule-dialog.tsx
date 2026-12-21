@@ -24,7 +24,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
   const [name, setName] = useState(rule?.name ?? initial?.name ?? "")
   const [matchers, setMatchers] = useState<LabelMap>(rule?.matchers ?? initial?.matchers ?? {})
   const [enabled, setEnabled] = useState(rule?.enabled ?? true)
-  // null = the default Hermes endpoint (Settings → Hermes Agent).
+  // null = the default agent endpoint (Settings → Agent).
   const [profileId, setProfileId] = useState<number | null>(rule?.profileId ?? null)
   const [error, setError] = useState<string | null>(null)
 
@@ -62,7 +62,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
         <DialogHeader>
           <DialogTitle>{isEdit ? "Edit rule" : "Add rule"}</DialogTitle>
           <DialogDescription>
-            Alerts whose labels match every matcher below get forwarded to Hermes from now on — already-firing alerts
+            Alerts whose labels match every matcher below get forwarded to the agent from now on — already-firing alerts
             of that kind get delegated the next time Alertmanager re-notifies about them. If several rules match an alert,
             the one with the most matchers wins.
           </DialogDescription>
@@ -86,7 +86,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
           </div>
           <div className="flex flex-col gap-1.5">
             <label htmlFor="rule-profile" className="text-sm font-medium">
-              Hermes profile
+              Agent profile
             </label>
             <select
               id="rule-profile"
@@ -94,7 +94,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
               onChange={(e) => setProfileId(e.target.value === "" ? null : Number(e.target.value))}
               className="h-8 w-full rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
             >
-              <option value="">Default (Settings → Hermes Agent)</option>
+              <option value="">Default (Settings → Agent)</option>
               {(profiles ?? []).map((profile) => (
                 <option key={profile.id} value={profile.id}>
                   {profile.name}
@@ -102,7 +102,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
               ))}
             </select>
             <p className="text-xs text-muted-foreground">
-              Which Hermes handles alerts matching this rule. Profiles are managed under Settings.
+              Which agent handles alerts matching this rule. Profiles are managed under Settings.
             </p>
           </div>
           <label className="flex items-center gap-2 text-sm">

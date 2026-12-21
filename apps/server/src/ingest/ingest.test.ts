@@ -247,7 +247,7 @@ describe("processWebhook", () => {
 
     // Simulate a completed dispatch, the way the delegate module would.
     markDispatched(db, alert.id, "fp1-123");
-    const matched = recordDelegationOutcome(db, alert.id, "resolved", "fixed it", null);
+    const matched = recordDelegationOutcome(db, alert.id, "resolved", "fixed it");
     expect(matched).toBe(true);
 
     processWebhook(db, resolvedPayload("fp1", "TargetAlert"));
@@ -300,7 +300,7 @@ describe("processWebhook", () => {
     const alert = getActiveAlert(db, "fp1");
     markManualDelegation(db, alert.id);
     markDispatched(db, alert.id, "run-1");
-    recordDelegationOutcome(db, alert.id, "resolved", "fixed it", null);
+    recordDelegationOutcome(db, alert.id, "resolved", "fixed it");
 
     const res = processWebhook(db, firingPayload("fp1", "TargetAlert"));
     expect(res.recurrences.map((a) => a.fingerprint)).toEqual(["fp1"]);
@@ -323,7 +323,7 @@ describe("processWebhook", () => {
     const alert = getActiveAlert(db, "fp1");
     markManualDelegation(db, alert.id);
     markDispatched(db, alert.id, "run-1");
-    recordDelegationOutcome(db, alert.id, "resolved", "fixed it", null);
+    recordDelegationOutcome(db, alert.id, "resolved", "fixed it");
     processWebhook(db, resolvedPayload("fp1", "TargetAlert"));
 
     // Same fingerprint (AlertManager fingerprints are deterministic per label set), new episode.

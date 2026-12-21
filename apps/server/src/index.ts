@@ -42,8 +42,8 @@ async function main(): Promise<void> {
   );
   app.log.info(
     config.hermes.baseUrl !== ""
-      ? `Hermes dispatch enabled (${config.hermes.baseUrl})`
-      : "Hermes dispatch is not configured via environment — check the Settings page",
+      ? `A2A dispatch enabled (agent card: ${config.hermes.baseUrl})`
+      : "A2A dispatch is not configured via environment (HERMANO_AGENT_URL unset) — check the Settings page",
   );
   app.log.info(
     config.alertmanager.baseUrl !== ""
@@ -62,7 +62,7 @@ async function main(): Promise<void> {
 
   // Graceful shutdown: stop accepting new connections and run onClose hooks
   // (including the sweeper above) before exiting. In-flight dispatchOne
-  // workers (see delegate.ts) are not awaited here — they poll a Hermes run
+  // workers (see delegate.ts) are not awaited here — they poll an A2A task
   // to completion with no cancellation hook, so waiting on them would need
   // its own bounded grace period; the sweeper's crash-recovery sweep on next
   // boot already resolves any delegation abandoned mid-flight. A repeated

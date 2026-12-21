@@ -1,4 +1,4 @@
-import { count, eq, inArray, isNotNull, isNull, sum } from "drizzle-orm";
+import { count, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
 import type { DelegationOutcome, OverviewStats } from "@hermano/shared";
 import type { DbClient } from "../../db/client.js";
@@ -23,8 +23,6 @@ function getOverviewStats(db: DbClient): OverviewStats {
     .from(delegations)
     .where(inArray(delegations.outcome, UNSUCCESSFUL_OUTCOMES))
     .get()!.value;
-
-  const totalTokens = Number(db.select({ value: sum(delegations.totalTokens) }).from(delegations).get()?.value ?? 0);
 
   const totalRules = db.select({ value: count() }).from(delegationRules).get()!.value;
   const activeRules = db
@@ -57,7 +55,6 @@ function getOverviewStats(db: DbClient): OverviewStats {
     failed,
     activeRules,
     totalRules,
-    totalTokens,
     undelegatedActive,
     failedActive,
   };

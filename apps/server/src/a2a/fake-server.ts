@@ -1,0 +1,205 @@
+import { randomUUID } from "node:crypto";
+import type { Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import express from "express";
+import { Role, TaskState, type AgentCard, type Message, type Task } from "@a2a-js/sdk";
+import { TaskNotCancelableError } from "@a2a-js/sdk/errors";
+import {
+  AgentEvent,
+  DefaultRequestHandler,
+  InMemoryTaskStore,
+  type AgentExecutor,
+  type ExecutionEventBus,
+  type RequestContext,
+} from "@a2a-js/sdk/server";
+import { agentCardHandler, jsonRpcHandler, UserBuilder } from "@a2a-js/sdk/server/express";
+
+/**
+ * How the fake agent handles an incoming message:
+ * - `complete`: works for `workMs`, then completes with `reply`;
+ * - `fail` / `reject`: works for `workMs`, then fails (or rejects the task) with `reply`;
+ * - `already-complete`: answers the send with a task that has already completed;
+ * - `run-forever`: keeps working until the task is canceled.
+ */
+export type FakeAgentBehavior = "complete" | "fail" | "reject" | "already-complete" | "run-forever";
+
+export interface FakeA2aServerOptions {
+  /** Answer 400 to any request without an `A2A-Version` header, like a strict agent. Default true. */
+  requireVersionHeader?: boolean;
+  /** When set, requests must carry `Authorization: Bearer <token>`, else 401. */
+  token?: string;
+}
+
+/** One message the fake agent was sent. */
+export interface ReceivedMessage {
+  text: string;
+  contextId: string;
+}
+
+/**
+ * A real A2A 1.0 JSON-RPC agent, built with the SDK's server side and
+ * served on an ephemeral local port — what the delegation tests dispatch
+ * against instead of a hand-rolled HTTP stub. Behaviour is switched per test
+ * through the public fields below.
+ */
+export class FakeA2aServer {
+  /** How the next messages are handled. */
+  behavior: FakeAgentBehavior = "complete";
+  /** How long `complete` / `fail` / `reject` pretend to work. */
+  workMs = 0;
+  /** The final message text for `complete` / `fail` / `reject` (and `already-complete`). */
+  reply = "all done";
+  /** Never answers `SendMessage` (until stop()), like an agent that ignores returnImmediately and blocks. */
+  hangSend = false;
+  /** Refuse `CancelTask` with a "task not cancelable" error. */
+  cancelRefused = false;
+
+  readonly received: ReceivedMessage[] = [];
+  readonly canceledTaskIds: string[] = [];
+  /** Every JSON-RPC call, by method name, with the request headers it arrived with. */
+  readonly calls: { method: string; headers: Record<string, string | string[] | undefined> }[] = [];
+
+  private server: Server | undefined;
+  private readonly cancelSignals = new Map<string, () => void>();
+  private readonly releaseHangingSends: (() => void)[] = [];
+
+  constructor(private readonly options: FakeA2aServerOptions = {}) {}
+
+  /** URL of the agent card, which is what Hermano is configured with. */
+  get agentCardUrl(): string {
+    return `${this.baseUrl}/.well-known/agent-card.json`;
+  }
+
+  private baseUrl = "";
+
+  callsTo(method: string): number {
+    return this.calls.filter((c) => c.method === method).length;
+  }
+
+  async start(): Promise<this> {
+    const app = express();
+    app.use(express.json());
+    app.use(this.guard.bind(this));
+    await new Promise<void>((resolve) => {
+      this.server = app.listen(0, "127.0.0.1", () => resolve());
+    });
+
+    this.baseUrl = `http://127.0.0.1:${(this.server!.address() as AddressInfo).port}`;
+
+    // The card advertises the port, so the handlers can only be built once it's known.
+    const requestHandler = new DefaultRequestHandler(this.agentCard(), new InMemoryTaskStore(), this.executor());
+    app.use("/.well-known/agent-card.json", agentCardHandler({ agentCardProvider: requestHandler }));
+    app.use("/a2a", jsonRpcHandler({ requestHandler, userBuilder: UserBuilder.noAuthentication }));
+    return this;
+  }
+
+  async stop(): Promise<void> {
+    this.releaseHangingSends.forEach((release) => release());
+    this.server?.closeAllConnections();
+    await new Promise<void>((resolve) => this.server?.close(() => resolve()) ?? resolve());
+  }
+
+  private agentCard(): AgentCard {
+    return {
+      name: "fake-agent",
+      description: "A scripted A2A agent for tests",
+      supportedInterfaces: [{ url: `${this.baseUrl}/a2a`, protocolBinding: "JSONRPC", tenant: "", protocolVersion: "1.0" }],
+      provider: undefined,
+      version: "1.0.0",
+      capabilities: { streaming: false, pushNotifications: false, extensions: [] },
+      securitySchemes: {},
+      securityRequirements: [],
+      defaultInputModes: ["text/plain"],
+      defaultOutputModes: ["text/plain"],
+      skills: [],
+      signatures: [],
+    };
+  }
+
+  /** Records JSON-RPC calls and enforces the header / token / hang options. */
+  private async guard(req: express.Request, res: express.Response, next: express.NextFunction): Promise<void> {
+    if (this.options.requireVersionHeader !== false && !req.header("A2A-Version")) {
+      res.status(400).json({ error: "missing A2A-Version header" });
+      return;
+    }
+    if (this.options.token && req.header("Authorization") !== `Bearer ${this.options.token}`) {
+      res.status(401).json({ error: "unauthorized" });
+      return;
+    }
+    const method: unknown = req.body?.method;
+    if (typeof method === "string") {
+      this.calls.push({ method, headers: req.headers });
+      if (method === "SendMessage" && this.hangSend) {
+        await new Promise<void>((resolve) => this.releaseHangingSends.push(resolve));
+        return;
+      }
+    }
+    next();
+  }
+
+  private executor(): AgentExecutor {
+    return {
+      execute: (context, bus) => this.execute(context, bus),
+      cancelTask: async (taskId, bus) => {
+        this.canceledTaskIds.push(taskId);
+        if (this.cancelRefused) throw new TaskNotCancelableError();
+        this.cancelSignals.get(taskId)?.();
+        bus.publish(AgentEvent.statusUpdate({ taskId, contextId: "", status: status(TaskState.TASK_STATE_CANCELED), metadata: undefined }));
+        bus.finished();
+      },
+    };
+  }
+
+  private async execute(context: RequestContext, bus: ExecutionEventBus): Promise<void> {
+    const { taskId, contextId } = context;
+    this.received.push({ text: textOf(context.userMessage), contextId });
+
+    if (this.behavior === "already-complete") {
+      bus.publish(AgentEvent.task(task(taskId, contextId, status(TaskState.TASK_STATE_COMPLETED, agentMessage(taskId, contextId, this.reply)))));
+      bus.finished();
+      return;
+    }
+
+    bus.publish(AgentEvent.task(task(taskId, contextId, status(TaskState.TASK_STATE_SUBMITTED))));
+    bus.publish(AgentEvent.statusUpdate({ taskId, contextId, status: status(TaskState.TASK_STATE_WORKING), metadata: undefined }));
+
+    const canceled = new Promise<"canceled">((resolve) => this.cancelSignals.set(taskId, () => resolve("canceled")));
+    const worked = this.behavior === "run-forever" ? new Promise<never>(() => {}) : sleep(this.workMs);
+    if ((await Promise.race([worked, canceled])) === "canceled") return;
+
+    const final = { fail: TaskState.TASK_STATE_FAILED, reject: TaskState.TASK_STATE_REJECTED }[this.behavior as string] ?? TaskState.TASK_STATE_COMPLETED;
+    bus.publish(
+      AgentEvent.statusUpdate({ taskId, contextId, status: status(final, agentMessage(taskId, contextId, this.reply)), metadata: undefined }),
+    );
+    bus.finished();
+  }
+}
+
+function status(state: TaskState, message?: Message): Task["status"] {
+  return { state, message, timestamp: new Date().toISOString() };
+}
+
+function task(id: string, contextId: string, taskStatus: Task["status"]): Task {
+  return { id, contextId, status: taskStatus, artifacts: [], history: [], metadata: undefined };
+}
+
+function agentMessage(taskId: string, contextId: string, text: string): Message {
+  return {
+    messageId: randomUUID(),
+    contextId,
+    taskId,
+    role: Role.ROLE_AGENT,
+    parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "text/plain" }],
+    metadata: undefined,
+    extensions: [],
+    referenceTaskIds: [],
+  };
+}
+
+function textOf(message: Message): string {
+  return message.parts.map((part) => (part.content?.$case === "text" ? part.content.value : "")).join("");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}

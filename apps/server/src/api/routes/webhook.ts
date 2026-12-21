@@ -40,7 +40,7 @@ export function registerWebhookRoute(app: FastifyInstance, db: DbClient, config:
     const result = processWebhook(db, parsed.data);
 
     if (result.newlyPending.length > 0) {
-      // Fire-and-forget: dispatching to Hermes is an HTTP call that
+      // Fire-and-forget: dispatching to the agent is an HTTP call that
       // doesn't belong in the request/response cycle — Alertmanager just
       // needs a prompt 200 for its own delivery bookkeeping.
       dispatchWithEffectiveConfig(db, config, result.newlyPending);

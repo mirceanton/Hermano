@@ -12,9 +12,9 @@ services:
       # unset to accept any request, since Alertmanager can't do OIDC.
       # HERMANO_WEBHOOK_SHARED_SECRET: changeme
 
-      # Hermes' Runs API — leave HERMANO_AGENT_URL unset to disable
+      # A2A agent card URL — leave HERMANO_AGENT_URL unset to disable
       # dispatch entirely (alerts still get tracked, never forwarded).
-      # HERMANO_AGENT_URL: http://hermes-api.ai.svc.cluster.local:8642
+      # HERMANO_AGENT_URL: http://agent.ai.svc.cluster.local:8080/.well-known/agent-card.json
       # HERMANO_AGENT_TOKEN: changeme
 
       # Alertmanager's read API — leave unset to rely solely on webhook

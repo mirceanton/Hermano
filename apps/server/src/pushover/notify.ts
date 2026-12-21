@@ -1,7 +1,7 @@
 import type { Config, PushoverConfig } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AlertRow } from "../db/schema.js";
-import type { HermesRunOutcome } from "../delegate/queries.js";
+import type { DelegationOutcome } from "@hermano/shared";
 import { effectivePublicUrl, effectivePushoverConfig } from "../settings/effective.js";
 import { getSettingsRow } from "../settings/queries.js";
 import { PushoverClient } from "./client.js";
@@ -61,7 +61,7 @@ export async function notifyUnmanagedResolved(db: DbClient, config: Config, aler
 }
 
 /**
- * An alert fired again after previously being resolved by Hermes
+ * An alert fired again after previously being resolved by the agent
  * — either the same episode never actually stopped firing, or it resolved
  * and a brand-new episode started later. Either way, the fix didn't hold.
  */
@@ -71,22 +71,23 @@ export async function notifyRecurrence(db: DbClient, config: Config, alert: Aler
 
   await client.send({
     title: `⚠️ ${alert.alertName} fired again`,
-    message: "This alert was previously marked fixed by Hermes and has started firing again. See Hermano for the full history.",
+    message: "This alert was previously marked fixed by the agent and has started firing again. See Hermano for the full history.",
     priority: 1,
     url: alertUrl(publicUrl, alert),
     urlTitle: "View in Hermano",
   });
 }
 
-/** A delegation reached a terminal outcome. "resolved" is skipped unless notifyOnCompleted is on (default off). */
+/** A delegation reached a terminal outcome. "cancelled" is never notified, and "resolved" is skipped unless notifyOnCompleted is on (default off). */
 export async function notifyDelegationOutcome(
   db: DbClient,
   config: Config,
   alert: AlertRow,
-  outcome: HermesRunOutcome,
+  outcome: DelegationOutcome,
   summary: string,
 ): Promise<void> {
   const { pushover, client, publicUrl } = resolvePushover(db, config);
+  if (outcome === "cancelled") return;
   if (outcome === "resolved" && !pushover.notifyOnCompleted) return;
   if (!client.enabled()) return;
 
@@ -101,10 +102,13 @@ export async function notifyDelegationOutcome(
     return;
   }
 
-  const label = outcome === "timed_out" ? "timed out trying" : "failed";
+  const label = {
+    timed_out: "timed out trying to fix this alert",
+    unreported: "finished without reporting an outcome for this alert",
+  }[outcome as string] ?? "failed to fix this alert";
   await client.send({
     title: `🚨 ${alert.alertName} needs you`,
-    message: `Hermes ${label} to fix this alert.\n\n${truncate(summary, 800)}`,
+    message: `The agent ${label}.\n\n${truncate(summary, 800)}`,
     priority: 1,
     url: alertUrl(publicUrl, alert),
     urlTitle: "View in Hermano",

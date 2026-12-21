@@ -1,5 +1,5 @@
 import type { HermesProfile, SettingsResponse } from "@hermano/shared"
-import { Pencil, Plus, RotateCcw, Trash2 } from "lucide-react"
+import { Pencil, Plus, Trash2 } from "lucide-react"
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react"
 import { ProfileDialog } from "@/components/profile-dialog"
 import { Badge } from "@/components/ui/badge"
@@ -7,7 +7,6 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Textarea } from "@/components/ui/textarea"
 import { useDeleteProfile, useProfiles, useSettings, useUpdateSettings } from "@/lib/queries"
 
 function EnvCaption({ envVar }: { envVar: string }) {
@@ -146,24 +145,24 @@ function GeneralSection({ general }: { general: SettingsResponse["general"] }) {
   )
 }
 
-function HermesSection({ hermes }: { hermes: SettingsResponse["hermes"] }) {
+function AgentSection({ agent }: { agent: SettingsResponse["agent"] }) {
   const idPrefix = useId()
   const updateSettings = useUpdateSettings()
 
-  const [agentUrl, setAgentUrl] = useState(hermes.agentUrl.value)
-  const [dispatchTimeoutMs, setDispatchTimeoutMs] = useState(String(hermes.dispatchTimeoutMs.value))
-  const [pollIntervalMs, setPollIntervalMs] = useState(String(hermes.pollIntervalMs.value))
+  const [agentUrl, setAgentUrl] = useState(agent.agentUrl.value)
+  const [dispatchTimeoutMs, setDispatchTimeoutMs] = useState(String(agent.dispatchTimeoutMs.value))
+  const [pollIntervalMs, setPollIntervalMs] = useState(String(agent.pollIntervalMs.value))
   const [apiKeyInput, setApiKeyInput] = useState("")
   const [clearApiKey, setClearApiKey] = useState(false)
   const [saved, setSaved] = useState(false)
 
   useEffect(() => {
-    setAgentUrl(hermes.agentUrl.value)
-    setDispatchTimeoutMs(String(hermes.dispatchTimeoutMs.value))
-    setPollIntervalMs(String(hermes.pollIntervalMs.value))
+    setAgentUrl(agent.agentUrl.value)
+    setDispatchTimeoutMs(String(agent.dispatchTimeoutMs.value))
+    setPollIntervalMs(String(agent.pollIntervalMs.value))
     setApiKeyInput("")
     setClearApiKey(false)
-  }, [hermes.agentUrl.value, hermes.dispatchTimeoutMs.value, hermes.pollIntervalMs.value])
+  }, [agent.agentUrl.value, agent.dispatchTimeoutMs.value, agent.pollIntervalMs.value])
 
   function markDirty() {
     setSaved(false)
@@ -173,11 +172,11 @@ function HermesSection({ hermes }: { hermes: SettingsResponse["hermes"] }) {
     e.preventDefault()
     updateSettings.mutate(
       {
-        ...(!hermes.agentUrl.locked && { hermesAgentUrl: agentUrl }),
-        ...(!hermes.agentApiKeyLocked && clearApiKey && { hermesAgentApiKey: null }),
-        ...(!hermes.agentApiKeyLocked && !clearApiKey && apiKeyInput && { hermesAgentApiKey: apiKeyInput }),
-        ...(!hermes.dispatchTimeoutMs.locked && { hermesDispatchTimeoutMs: Number(dispatchTimeoutMs) }),
-        ...(!hermes.pollIntervalMs.locked && { hermesPollIntervalMs: Number(pollIntervalMs) }),
+        ...(!agent.agentUrl.locked && { hermesAgentUrl: agentUrl }),
+        ...(!agent.agentApiKeyLocked && clearApiKey && { hermesAgentApiKey: null }),
+        ...(!agent.agentApiKeyLocked && !clearApiKey && apiKeyInput && { hermesAgentApiKey: apiKeyInput }),
+        ...(!agent.dispatchTimeoutMs.locked && { hermesDispatchTimeoutMs: Number(dispatchTimeoutMs) }),
+        ...(!agent.pollIntervalMs.locked && { hermesPollIntervalMs: Number(pollIntervalMs) }),
       },
       { onSuccess: () => setSaved(true) },
     )
@@ -186,33 +185,33 @@ function HermesSection({ hermes }: { hermes: SettingsResponse["hermes"] }) {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Hermes Agent</CardTitle>
+        <CardTitle>Agent</CardTitle>
         <CardDescription>
-          Where and how alerts get dispatched to Hermes for investigation. This is the <strong>default</strong> endpoint — used by every
+          Where and how alerts get dispatched to an A2A agent for investigation. This is the <strong>default</strong> endpoint — used by every
           rule that doesn't route to one of the profiles below. The timeouts here apply to all profiles.
         </CardDescription>
       </CardHeader>
       <CardContent>
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          <Field label="Agent URL" htmlFor={`${idPrefix}-url`} caption={hermes.agentUrl.locked ? <EnvCaption envVar="HERMANO_AGENT_URL" /> : undefined}>
+          <Field label="Agent card URL" htmlFor={`${idPrefix}-url`} caption={agent.agentUrl.locked ? <EnvCaption envVar="HERMANO_AGENT_URL" /> : undefined}>
             <Input
               id={`${idPrefix}-url`}
               type="url"
-              disabled={hermes.agentUrl.locked}
+              disabled={agent.agentUrl.locked}
               value={agentUrl}
               onChange={(e) => {
                 setAgentUrl(e.target.value)
                 markDirty()
               }}
-              placeholder="http://hermes-api.ai.svc.cluster.local:8642"
+              placeholder="http://agent.example.svc.cluster.local:8080/.well-known/agent-card.json"
             />
           </Field>
 
           <SecretField
             id={`${idPrefix}-key`}
             label="API Key"
-            isSet={hermes.agentApiKeySet}
-            locked={hermes.agentApiKeyLocked}
+            isSet={agent.agentApiKeySet}
+            locked={agent.agentApiKeyLocked}
             envVar="HERMANO_AGENT_TOKEN"
             value={apiKeyInput}
             clearing={clearApiKey}
@@ -232,13 +231,13 @@ function HermesSection({ hermes }: { hermes: SettingsResponse["hermes"] }) {
             <Field
               label="Dispatch timeout (ms)"
               htmlFor={`${idPrefix}-timeout`}
-              caption={hermes.dispatchTimeoutMs.locked ? <EnvCaption envVar="HERMANO_DISPATCH_TIMEOUT_MS" /> : undefined}
+              caption={agent.dispatchTimeoutMs.locked ? <EnvCaption envVar="HERMANO_DISPATCH_TIMEOUT_MS" /> : undefined}
             >
               <Input
                 id={`${idPrefix}-timeout`}
                 type="number"
                 min={1}
-                disabled={hermes.dispatchTimeoutMs.locked}
+                disabled={agent.dispatchTimeoutMs.locked}
                 value={dispatchTimeoutMs}
                 onChange={(e) => {
                   setDispatchTimeoutMs(e.target.value)
@@ -249,13 +248,13 @@ function HermesSection({ hermes }: { hermes: SettingsResponse["hermes"] }) {
             <Field
               label="Poll interval (ms)"
               htmlFor={`${idPrefix}-poll`}
-              caption={hermes.pollIntervalMs.locked ? <EnvCaption envVar="HERMANO_POLL_INTERVAL_MS" /> : undefined}
+              caption={agent.pollIntervalMs.locked ? <EnvCaption envVar="HERMANO_POLL_INTERVAL_MS" /> : undefined}
             >
               <Input
                 id={`${idPrefix}-poll`}
                 type="number"
                 min={1}
-                disabled={hermes.pollIntervalMs.locked}
+                disabled={agent.pollIntervalMs.locked}
                 value={pollIntervalMs}
                 onChange={(e) => {
                   setPollIntervalMs(e.target.value)
@@ -287,10 +286,10 @@ function ProfilesSection() {
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Hermes Profiles</CardTitle>
+        <CardTitle>Agent Profiles</CardTitle>
         <CardDescription>
-          Additional Hermes endpoints — e.g. one bot per kind of task — that individual delegation rules can route to instead of the
-          default above. Profiles can use dedicated endpoints or share the default Hermes connection.
+          Additional A2A agents — e.g. one per kind of task — that individual delegation rules can route to instead of the default
+          above. Each is identified by the URL of its agent card.
         </CardDescription>
       </CardHeader>
       <CardContent className="flex flex-col gap-4">
@@ -306,8 +305,8 @@ function ProfilesSection() {
               <thead>
                 <tr className="border-b bg-muted/50 text-left text-xs text-muted-foreground uppercase">
                   <th className="px-3 py-2 font-medium">Name</th>
-                  <th className="px-3 py-2 font-medium">URL</th>
-                  <th className="px-3 py-2 font-medium">API key</th>
+                  <th className="px-3 py-2 font-medium">Agent card URL</th>
+                  <th className="px-3 py-2 font-medium">Token</th>
                   <th className="px-3 py-2 font-medium"></th>
                 </tr>
               </thead>
@@ -315,19 +314,9 @@ function ProfilesSection() {
                 {profiles.map((profile) => (
                   <tr key={profile.id} className="border-b last:border-b-0">
                     <td className="px-3 py-2 font-medium">{profile.name}</td>
-                    <td className="px-3 py-2 break-all text-muted-foreground">
-                      {profile.useSharedConnection ? (
-                        <span className="italic">Shared (default Hermes endpoint)</span>
-                      ) : (
-                        profile.url
-                      )}
-                    </td>
+                    <td className="px-3 py-2 break-all text-muted-foreground">{profile.url}</td>
                     <td className="px-3 py-2">
-                      {profile.useSharedConnection ? (
-                        <Badge variant="secondary">shared</Badge>
-                      ) : (
-                        <Badge variant={profile.apiKeySet ? "default" : "outline"}>{profile.apiKeySet ? "set" : "none"}</Badge>
-                      )}
+                      <Badge variant={profile.apiKeySet ? "default" : "outline"}>{profile.apiKeySet ? "set" : "none"}</Badge>
                     </td>
                     <td className="px-3 py-2">
                       <div className="flex justify-end gap-1">
@@ -372,69 +361,6 @@ function ProfilesSection() {
           profile={editing === "new" ? undefined : editing}
         />
       )}
-    </Card>
-  )
-}
-
-function PromptSection({ systemPrompt }: { systemPrompt: SettingsResponse["systemPrompt"] }) {
-  const idPrefix = useId()
-  const updateSettings = useUpdateSettings()
-  const [value, setValue] = useState(systemPrompt.value)
-  const [saved, setSaved] = useState(false)
-
-  useEffect(() => {
-    setValue(systemPrompt.value)
-  }, [systemPrompt.value])
-
-  function handleSubmit(e: FormEvent) {
-    e.preventDefault()
-    updateSettings.mutate(
-      { customSystemPrompt: value.trim() === "" ? null : value },
-      { onSuccess: () => setSaved(true) },
-    )
-  }
-
-  function handleReset() {
-    setValue("")
-    updateSettings.mutate({ customSystemPrompt: null }, { onSuccess: () => setSaved(true) })
-  }
-
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle>System Prompt</CardTitle>
-        <CardDescription>
-          The instructions sent to Hermes on every dispatch, including the <code className="rounded bg-muted px-1 py-0.5">STATUS:</code>{" "}
-          marker contract it must follow. Leave empty to use the built-in default shown as placeholder text below.
-        </CardDescription>
-      </CardHeader>
-      <CardContent>
-        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          <Textarea
-            id={`${idPrefix}-prompt`}
-            className="min-h-64 font-mono text-sm"
-            value={value}
-            onChange={(e) => {
-              setValue(e.target.value)
-              setSaved(false)
-            }}
-            placeholder={systemPrompt.default}
-          />
-
-          {updateSettings.isError && <p className="text-sm text-destructive">{updateSettings.error.message}</p>}
-
-          <div className="flex items-center gap-3">
-            <Button type="submit" disabled={updateSettings.isPending}>
-              Save
-            </Button>
-            <Button type="button" variant="outline" disabled={updateSettings.isPending || !systemPrompt.isCustom} onClick={handleReset}>
-              <RotateCcw className="size-3.5" />
-              Reset to default
-            </Button>
-            <SavedNote show={saved} />
-          </div>
-        </form>
-      </CardContent>
     </Card>
   )
 }
@@ -616,7 +542,7 @@ function PushoverSection({ pushover }: { pushover: SettingsResponse["pushover"] 
       <CardHeader>
         <CardTitle>Pushover</CardTitle>
         <CardDescription>
-          Notify you when an alert matches no delegation rule (nobody's watching it), when Hermes fails or times out trying to fix
+          Notify you when an alert matches no delegation rule (nobody's watching it), when the agent fails or times out trying to fix
           one, or when an alert fires again after previously being marked fixed. Leave both fields empty to disable Pushover entirely.
         </CardDescription>
       </CardHeader>
@@ -674,7 +600,7 @@ function PushoverSection({ pushover }: { pushover: SettingsResponse["pushover"] 
                 }}
                 className="size-4 rounded border-input"
               />
-              Notify me when Hermes successfully fixes an alert
+              Notify me when the agent successfully fixes an alert
             </label>
             {pushover.notifyOnCompleted.locked && <EnvCaption envVar="HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED" />}
           </div>
@@ -711,9 +637,8 @@ export function SettingsPage() {
       {settings && (
         <div className="flex flex-col gap-6">
           <GeneralSection general={settings.general} />
-          <HermesSection hermes={settings.hermes} />
+          <AgentSection agent={settings.agent} />
           <ProfilesSection />
-          <PromptSection systemPrompt={settings.systemPrompt} />
           <PushoverSection pushover={settings.pushover} />
           <OidcSection oidc={settings.oidc} />
         </div>

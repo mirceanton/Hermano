@@ -3,31 +3,25 @@ import { z } from "zod";
 import type { SettingsResponse } from "@hermano/shared";
 import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
-import { RUN_INSTRUCTIONS } from "../../hermes/prompt.js";
 import { effectiveHermesConfig, effectivePublicUrl, effectivePushoverConfig } from "../../settings/effective.js";
 import { getSettingsRow, updateSettingsRow, type SettingsPatch } from "../../settings/queries.js";
 
 function toSettingsResponse(config: Config, db: DbClient): SettingsResponse {
   const settings = getSettingsRow(db);
   const locks = config.envLocks;
-  const hermes = effectiveHermesConfig(config, settings);
+  const agent = effectiveHermesConfig(config, settings);
   const pushover = effectivePushoverConfig(config, settings);
 
   return {
     general: {
       publicUrl: { value: effectivePublicUrl(config, settings), locked: locks.publicUrl },
     },
-    hermes: {
-      agentUrl: { value: hermes.baseUrl, locked: locks.hermesAgentUrl },
-      agentApiKeySet: Boolean(hermes.apiKey),
+    agent: {
+      agentUrl: { value: agent.baseUrl, locked: locks.hermesAgentUrl },
+      agentApiKeySet: Boolean(agent.apiKey),
       agentApiKeyLocked: locks.hermesAgentApiKey,
-      dispatchTimeoutMs: { value: hermes.dispatchTimeoutMs, locked: locks.hermesDispatchTimeoutMs },
-      pollIntervalMs: { value: hermes.pollIntervalMs, locked: locks.hermesPollIntervalMs },
-    },
-    systemPrompt: {
-      value: settings.customSystemPrompt ?? "",
-      isCustom: Boolean(settings.customSystemPrompt?.trim()),
-      default: RUN_INSTRUCTIONS,
+      dispatchTimeoutMs: { value: agent.dispatchTimeoutMs, locked: locks.hermesDispatchTimeoutMs },
+      pollIntervalMs: { value: agent.pollIntervalMs, locked: locks.hermesPollIntervalMs },
     },
     oidc: {
       locked: locks.oidc,
@@ -64,7 +58,6 @@ const updateBodySchema = z.object({
   hermesAgentApiKey: nullableString,
   hermesDispatchTimeoutMs: nullablePositiveInt,
   hermesPollIntervalMs: nullablePositiveInt,
-  customSystemPrompt: nullableString,
   oidcIssuerUrl: nullableString,
   oidcClientId: nullableString,
   oidcClientSecret: nullableString,

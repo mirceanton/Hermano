@@ -7,7 +7,7 @@ import { SummaryMarkdown } from "@/components/summary-markdown"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Skeleton } from "@/components/ui/skeleton"
-import { formatDuration, formatExactTime, formatRelativeTime, formatTokenUsage } from "@/lib/format"
+import { formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
 import { useAlert, useCancelDelegation, useDelegateAlert } from "@/lib/queries"
 import { severityTextClass } from "@/lib/severity"
 
@@ -53,20 +53,10 @@ function DelegationDialog({ delegation, alertName, onClose }: { delegation: Dele
           )}
         </div>
 
-        {(delegation.totalTokens != null || delegation.runId) && (
-          <div className="grid grid-cols-2 gap-3 text-sm">
-            {delegation.totalTokens != null && (
-              <div>
-                <div className="text-xs text-muted-foreground">Total tokens</div>
-                <div>{formatTokenUsage(delegation.totalTokens)}</div>
-              </div>
-            )}
-            {delegation.runId && (
-              <div>
-                <div className="text-xs text-muted-foreground">Run ID</div>
-                <code className="text-xs">{delegation.runId}</code>
-              </div>
-            )}
+        {delegation.runId && (
+          <div className="text-sm">
+            <div className="text-xs text-muted-foreground">Task ID</div>
+            <code className="text-xs">{delegation.runId}</code>
           </div>
         )}
 
@@ -128,7 +118,7 @@ export function AlertDetailPage() {
             variant="destructive"
             disabled={cancelDelegation.isPending}
             onClick={() => {
-              if (window.confirm("Cancel this in-progress delegation? The running Hermes agent will be stopped.")) {
+              if (window.confirm("Cancel this in-progress delegation? The agent will be asked to cancel its task.")) {
                 cancelDelegation.mutate()
               }
             }}
@@ -244,7 +234,6 @@ export function AlertDetailPage() {
                 <th className="px-3 py-2 font-medium">Rule</th>
                 <th className="px-3 py-2 font-medium">Status</th>
                 <th className="px-3 py-2 font-medium">Duration</th>
-                <th className="px-3 py-2 font-medium">Tokens</th>
                 <th className="px-3 py-2 font-medium"></th>
               </tr>
             </thead>
@@ -264,7 +253,6 @@ export function AlertDetailPage() {
                     <td className="px-3 py-2 text-muted-foreground">
                       {formatDuration(d.delegatedAt, d.dispatchedAt, d.completedAt) || "—"}
                     </td>
-                    <td className="px-3 py-2 text-muted-foreground">{formatTokenUsage(d.totalTokens) || "—"}</td>
                     <td className="px-3 py-2 text-right">
                       <Button variant="ghost" size="sm" onClick={() => setOpenDelegation(d)}>
                         View

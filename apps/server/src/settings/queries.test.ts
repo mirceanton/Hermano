@@ -8,7 +8,6 @@ describe("getSettingsRow", () => {
     const row = getSettingsRow(db);
     expect(row.id).toBe(1);
     expect(row.hermesAgentUrl).toBeNull();
-    expect(row.customSystemPrompt).toBeNull();
   });
 
   it("returns the same row on subsequent reads", () => {
@@ -25,8 +24,8 @@ describe("updateSettingsRow", () => {
   it("updates only the given fields and bumps updatedAt", () => {
     const db = createTestDb();
     const before = getSettingsRow(db);
-    const updated = updateSettingsRow(db, { customSystemPrompt: "be nice" });
-    expect(updated.customSystemPrompt).toBe("be nice");
+    const updated = updateSettingsRow(db, { publicUrl: "https://hermano.test" });
+    expect(updated.publicUrl).toBe("https://hermano.test");
     expect(updated.hermesAgentUrl).toBeNull();
     expect(updated.updatedAt.getTime()).toBeGreaterThanOrEqual(before.updatedAt.getTime());
   });

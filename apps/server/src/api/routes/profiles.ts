@@ -19,7 +19,6 @@ function toApiProfile(row: HermesProfileRow): HermesProfile {
     name: row.name,
     url: row.url ?? "",
     apiKeySet: Boolean(row.apiKey),
-    useSharedConnection: row.useSharedConnection,
     createdAt: row.createdAt.getTime(),
     updatedAt: row.updatedAt.getTime(),
   };
@@ -31,25 +30,15 @@ const urlSchema = z
   .trim()
   .url("url must be a valid URL")
   .refine((v) => /^https?:\/\//i.test(v), "url must be an http(s) URL");
-// "" (or whitespace-only) clears the key, same convention as the Settings page's secret fields.
+// "" (or whitespace-only) clears the token, same convention as the Settings page's secret fields.
 const apiKeySchema = z
   .string()
   .transform((v) => v.trim())
   .transform((v) => (v === "" ? null : v))
   .nullable();
 
-const createBodySchema = z
-  .object({
-    name: nameSchema,
-    url: urlSchema.optional(),
-    apiKey: apiKeySchema.optional(),
-    useSharedConnection: z.boolean().optional(),
-  })
-  .refine(
-    (data) => data.useSharedConnection || data.url != null,
-    { message: "url is required unless useSharedConnection is true", path: ["url"] },
-  );
-const updateBodySchema = z.object({ name: nameSchema.optional(), url: urlSchema.optional(), apiKey: apiKeySchema.optional(), useSharedConnection: z.boolean().optional() });
+const createBodySchema = z.object({ name: nameSchema, url: urlSchema, apiKey: apiKeySchema.optional() });
+const updateBodySchema = z.object({ name: nameSchema.optional(), url: urlSchema.optional(), apiKey: apiKeySchema.optional() });
 
 export function registerProfileRoutes(app: FastifyInstance, db: DbClient): void {
   app.get("/api/profiles", async (): Promise<HermesProfile[]> => listProfiles(db).map(toApiProfile));
@@ -60,13 +49,13 @@ export function registerProfileRoutes(app: FastifyInstance, db: DbClient): void 
       reply.code(400).send({ error: parsed.error.issues[0]?.message ?? "invalid profile payload" });
       return;
     }
-    const { name, url, apiKey, useSharedConnection } = parsed.data;
+    const { name, url, apiKey } = parsed.data;
     if (profileNameExists(db, name)) {
       reply.code(409).send({ error: "a profile with this name already exists" });
       return;
     }
 
-    const profile = createProfile(db, { name, url: url ?? null, apiKey: apiKey ?? null, useSharedConnection });
+    const profile = createProfile(db, { name, url, apiKey: apiKey ?? null });
     reply.code(201);
     return toApiProfile(profile) satisfies HermesProfile;
   });

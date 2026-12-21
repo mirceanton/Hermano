@@ -17,7 +17,7 @@ function toApiRule(row: DelegationRuleRow): DelegationRule {
   };
 }
 
-/** profileId is optional; null (or omitted on create) means the default Hermes endpoint. A number must name an existing profile. */
+/** profileId is optional; null (or omitted on create) means the default agent endpoint. A number must name an existing profile. */
 function invalidProfileId(db: DbClient, profileId: number | null | undefined): boolean {
   if (profileId == null) return false;
   return !Number.isInteger(profileId) || getProfile(db, profileId) == null;

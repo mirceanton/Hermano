@@ -77,7 +77,7 @@ function hasInFlightDelegation(db: DbClient, alertId: number): boolean {
  * the previous one, so history survives. The caller is responsible for
  * actually dispatching the returned alert.
  *
- * It's not *caused* by a rule, but it is still *routed* by them: the Hermes
+ * It's not *caused* by a rule, but it is still *routed* by them: the agent
  * profile comes from whichever enabled rule currently matches the alert,
  * else the default endpoint. That keeps a retry of, say, an alert pinned to
  * a specialist profile from quietly landing on the default bot, and makes
@@ -110,29 +110,20 @@ export function markManualDelegation(db: DbClient, alertId: number): AlertRow {
   return alert;
 }
 
-export function markDispatched(db: DbClient, alertId: number, runId: string): void {
+export function markDispatched(db: DbClient, alertId: number, taskId: string | null): void {
   db.update(delegations)
-    .set({ state: "running", runId, dispatchedAt: new Date() })
+    .set({ state: "running", runId: taskId, dispatchedAt: new Date() })
     .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "pending")))
     .run();
 }
 
-/** Records that creating the Hermes run itself failed — a terminal outcome reached immediately, no dispatch ever happening. */
+/** Records that sending the message to the agent failed — a terminal outcome reached immediately, no dispatch ever happening. */
 export function markDispatchFailed(db: DbClient, alertId: number, reason: string): void {
   db.update(delegations)
     .set({ state: "finished", outcome: "dispatch_failed", summary: reason, completedAt: new Date() })
     .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "pending")))
     .run();
 }
-
-export interface DelegationUsage {
-  inputTokens: number;
-  outputTokens: number;
-  totalTokens: number;
-}
-
-/** The outcomes the Hermes path can record once a run it started ends. */
-export type HermesRunOutcome = Extract<DelegationOutcome, "resolved" | "failed" | "timed_out">;
 
 /**
  * Finishes a running delegation with an outcome once the dispatch worker's
@@ -143,21 +134,12 @@ export type HermesRunOutcome = Extract<DelegationOutcome, "resolved" | "failed" 
 export function recordDelegationOutcome(
   db: DbClient,
   alertId: number,
-  outcome: HermesRunOutcome,
+  outcome: DelegationOutcome,
   summary: string,
-  usage: DelegationUsage | null,
 ): boolean {
   const rows = db
     .update(delegations)
-    .set({
-      state: "finished",
-      outcome,
-      summary,
-      completedAt: new Date(),
-      ...(usage
-        ? { inputTokens: usage.inputTokens, outputTokens: usage.outputTokens, totalTokens: usage.totalTokens }
-        : {}),
-    })
+    .set({ state: "finished", outcome, summary, completedAt: new Date() })
     .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "running")))
     .returning()
     .all();
@@ -167,7 +149,7 @@ export function recordDelegationOutcome(
 /**
  * Atomically finishes the alert's running delegation with outcome "cancelled" —
  * mirrors recordDelegationOutcome's WHERE-guarded update so a race with the
- * dispatch worker's own poll-loop resolving the run first (e.g. it finishes
+ * dispatch worker's own poll-loop resolving the task first (e.g. it finishes
  * right as the operator clicks Cancel) is handled safely: zero rows matched
  * means there's nothing left to cancel, surfaced as NoCancellableDelegationError
  * rather than silently succeeding or crashing.
@@ -219,10 +201,10 @@ export function listDelegations(db: DbClient, page: number): { data: DelegationL
 /**
  * Marks delegations stuck "pending" for longer than pendingGraceMs as
  * dispatch_failed (the process likely crashed between deciding to delegate
- * and ever creating a run), and delegations stuck "running" for longer
+ * and ever sending the message), and delegations stuck "running" for longer
  * than dispatchTimeoutMs as timed_out — a restart-recovery net: in normal
  * operation the dispatch worker resolves its own row directly once its
- * run finishes.
+ * task finishes.
  */
 export function sweepStaleDelegations(
   db: DbClient,

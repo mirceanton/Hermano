@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
-import { formatDuration, formatExactTime, formatRelativeTime, formatTokenUsage } from "@/lib/format"
+import { formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
 import { useDelegations } from "@/lib/queries"
 
 type StatusFilter = "all" | DelegationState | DelegationOutcome
@@ -63,7 +63,7 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
               ))}
             </div>
           )}
-          {entry.rule.profile && <p className="mt-1.5 text-sm text-muted-foreground">Hermes profile: {entry.rule.profile}</p>}
+          {entry.rule.profile && <p className="mt-1.5 text-sm text-muted-foreground">Agent profile: {entry.rule.profile}</p>}
           {entry.rule.name !== "manual" && (
             <p className="mt-1 text-xs text-muted-foreground">
               Snapshotted at the time this delegation was created — the rule may have since been renamed, edited, or deleted.
@@ -82,15 +82,9 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
               <div>{duration}</div>
             </div>
           )}
-          {entry.totalTokens != null && (
-            <div>
-              <div className="text-xs text-muted-foreground">Tokens</div>
-              <div>{formatTokenUsage(entry.totalTokens)}</div>
-            </div>
-          )}
           {entry.runId && (
             <div>
-              <div className="text-xs text-muted-foreground">Run ID</div>
+              <div className="text-xs text-muted-foreground">Task ID</div>
               <code className="text-xs">{entry.runId}</code>
             </div>
           )}

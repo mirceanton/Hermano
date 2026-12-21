@@ -15,14 +15,14 @@ afterEach(() => {
   for (const dir of tmpDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
-/** A copy of the migrations folder whose journal stops just before the state/outcome split. */
+/** A copy of the migrations folder whose journal stops just before the state/outcome split (dropping later migrations too). */
 function migrationsBeforeStateOutcome(): string {
   const dir = mkdtempSync(join(tmpdir(), "hermano-migrations-"));
   tmpDirs.push(dir);
   cpSync(drizzleDir, dir, { recursive: true });
   const journalPath = join(dir, "meta", "_journal.json");
   const journal = JSON.parse(readFileSync(journalPath, "utf8")) as { entries: Array<{ tag: string }> };
-  journal.entries = journal.entries.filter((e) => e.tag !== STATE_OUTCOME_TAG);
+  journal.entries = journal.entries.slice(0, journal.entries.findIndex((e) => e.tag === STATE_OUTCOME_TAG));
   writeFileSync(journalPath, JSON.stringify(journal));
   return dir;
 }

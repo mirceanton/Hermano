@@ -19,7 +19,7 @@ export interface IngestResult {
   /**
    * Every alert that just matched a delegation rule for the first time (a
    * pending Delegation row was created). The caller is responsible for
-   * actually dispatching these to Hermes (an HTTP call, which does not
+   * actually dispatching these to the agent (an HTTP call, which does not
    * belong inside this function's DB transactions) and recording the
    * outcome.
    */
@@ -28,7 +28,7 @@ export interface IngestResult {
   newlyUnmanaged: AlertRow[];
   /** Resolved episodes that were never delegated at all (matches AlertManager's own resolved notification for anything not covered by a rule). */
   resolvedUnmanaged: AlertRow[];
-  /** Alerts that fired again after previously being marked "completed" by Hermes — the fix likely didn't hold. */
+  /** Alerts that fired again after previously being marked "completed" by the agent — the fix likely didn't hold. */
   recurrences: AlertRow[];
 }
 
@@ -41,7 +41,7 @@ type IngestTx = Parameters<Parameters<DbClient["transaction"]>[0]>[0];
  * deduplicated by fingerprint among currently-active episodes (each
  * notification also logs an alert_triggers row instead of just
  * incrementing a counter), and resolved alerts are marked resolved in
- * place. Dispatching newly-pending alerts to Hermes, and pushing any
+ * place. Dispatching newly-pending alerts to the agent, and pushing any
  * Pushover notifications, is deliberately not done here — see
  * IngestResult's newlyPending/newlyUnmanaged/resolvedUnmanaged/recurrences.
  */
@@ -196,7 +196,7 @@ function applyFiring(
 
   // Recurrence: this firing notification arrives even though the most
   // relevant prior delegation (this episode's own, if it's still active
-  // and already resolved by Hermes; otherwise the immediately-preceding
+  // and already resolved by the agent; otherwise the immediately-preceding
   // episode's, if this is a brand-new one) already reads "resolved" —
   // the fix apparently didn't hold.
   const relevantPriorDelegation = created

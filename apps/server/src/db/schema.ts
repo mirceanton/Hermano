@@ -53,26 +53,19 @@ export const alertTriggers = sqliteTable(
 );
 
 /**
- * A named Hermes endpoint that delegation rules can route to (one Hermes
- * profile's own api_server, or a profile under a multiplexed gateway's
- * /p/<profile> prefix — either way, just a base URL plus an optional
- * bearer key). The endpoint configured on the Settings page / via env var
- * is the implicit "default" profile and is deliberately not a row here, so
- * existing deployments and rules keep working untouched.
+ * A named A2A agent that delegation rules can route to: the URL of its agent
+ * card plus an optional bearer token. The endpoint configured on the
+ * Settings page / via env var is the implicit "default" profile and is
+ * deliberately not a row here, so existing deployments and rules keep
+ * working untouched.
  */
 export const hermesProfiles = sqliteTable("hermes_profiles", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   name: text("name").notNull().unique(),
   url: text("url"),
-  // Deliberately not falling back to the default endpoint's key when null:
+  // Deliberately not falling back to the default endpoint's token when null:
   // that would send one deployment's credential to a different URL.
   apiKey: text("api_key"),
-  /** When true, this profile inherits its URL and API key from the global
-   *  Hermes Agent setting (env var HERMANO_AGENT_URL or the Settings
-   *  page) rather than using its own url/apiKey columns. Defaults to false
-   *  for backward compatibility; profiles created before this field existed
-   *  have it set to 0 by the migration. */
-  useSharedConnection: integer("use_shared_connection", { mode: "boolean" }).notNull().default(false),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
@@ -83,7 +76,7 @@ export const hermesProfiles = sqliteTable("hermes_profiles", {
  * constraint — matchers is a JSON blob, so there's no natural column-level
  * uniqueness to express. `enabled` has no `.default()`: always pass it
  * explicitly from the route handler. A null profileId means "the default
- * Hermes endpoint"; a profile still referenced by a rule can't be deleted
+ * agent endpoint"; a profile still referenced by a rule can't be deleted
  * (restrict), so a rule can never silently fall back to a different bot.
  */
 export const delegationRules = sqliteTable("delegation_rules", {
@@ -112,10 +105,10 @@ export const delegations = sqliteTable(
     // A rule can be deleted after it triggered a delegation; ruleSnapshot
     // below freezes its name+matchers at match time so history survives that.
     ruleId: integer("rule_id").references(() => delegationRules.id, { onDelete: "set null" }),
-    // Which Hermes endpoint this attempt was sent to (null = the default
+    // Which agent endpoint this attempt was sent to (null = the default
     // one). Recorded on the attempt itself, not looked up through the rule:
     // the rule can be edited or deleted mid-run, and cancelling has to stop
-    // the run on the same endpoint that created it.
+    // the task on the same endpoint that created it.
     profileId: integer("profile_id").references(() => hermesProfiles.id, { onDelete: "set null" }),
     ruleSnapshot: text("rule_snapshot", { mode: "json" }).$type<RuleSnapshot>().notNull(),
     state: text("state", { enum: ["pending", "running", "awaiting_input", "finished"] })
@@ -136,13 +129,15 @@ export const delegations = sqliteTable(
         "unreported",
       ],
     }).$type<DelegationOutcome>(),
+    // The A2A task ID once the agent has accepted the message.
     runId: text("run_id"),
     delegatedAt: integer("delegated_at", { mode: "timestamp_ms" }).notNull(),
     dispatchedAt: integer("dispatched_at", { mode: "timestamp_ms" }),
     completedAt: integer("completed_at", { mode: "timestamp_ms" }),
     summary: text("summary"),
-    // Nullable, not 0-defaulted: null means Hermes never reported usage for
-    // this attempt, which is a different fact than "used zero tokens."
+    // Nullable, not 0-defaulted: null means the agent never reported usage for
+    // this attempt, which is a different fact than "used zero tokens." Token
+    // usage is no longer recorded; the columns are kept for a later tracing integration.
     inputTokens: integer("input_tokens"),
     outputTokens: integer("output_tokens"),
     totalTokens: integer("total_tokens"),
@@ -193,8 +188,6 @@ export const settings = sqliteTable("settings", {
   hermesAgentApiKey: text("hermes_agent_api_key"),
   hermesDispatchTimeoutMs: integer("hermes_dispatch_timeout_ms"),
   hermesPollIntervalMs: integer("hermes_poll_interval_ms"),
-  // Overrides hermes/prompt.ts's RUN_INSTRUCTIONS when set.
-  customSystemPrompt: text("custom_system_prompt"),
   oidcIssuerUrl: text("oidc_issuer_url"),
   oidcClientId: text("oidc_client_id"),
   oidcClientSecret: text("oidc_client_secret"),

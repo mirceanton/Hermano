@@ -62,14 +62,14 @@ describe("delegation state transitions", () => {
     const db = createTestDb();
     const alert = startManualDelegation(db);
     markDispatched(db, alert.id, "run-1");
-    expect(recordDelegationOutcome(db, alert.id, outcome, "done", null)).toBe(true);
+    expect(recordDelegationOutcome(db, alert.id, outcome, "done")).toBe(true);
     expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "finished", outcome, summary: "done" });
   });
 
   it("does not record an outcome for a delegation that isn't running", () => {
     const db = createTestDb();
     const alert = startManualDelegation(db);
-    expect(recordDelegationOutcome(db, alert.id, "resolved", "done", null)).toBe(false);
+    expect(recordDelegationOutcome(db, alert.id, "resolved", "done")).toBe(false);
     expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "pending", outcome: null });
   });
 

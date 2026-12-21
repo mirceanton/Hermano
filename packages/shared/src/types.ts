@@ -16,44 +16,37 @@ export interface RuleSnapshot {
   name: string;
   /** Absent for "manual" delegations (operator-triggered, not caused by any rule). */
   matchers?: LabelMap;
-  /** Name of the Hermes profile this delegation was routed to, frozen at match time. Absent when it went to the default Hermes endpoint (Settings → Hermes Agent). */
+  /** Name of the agent profile this delegation was routed to, frozen at match time. Absent when it went to the default agent endpoint (Settings → Agent). */
   profile?: string;
 }
 
 /**
- * A named Hermes endpoint a delegation rule can route to — e.g. one Hermes
- * profile's own api_server (its own port and API_SERVER_KEY), or a profile
- * under a multiplexed gateway's /p/<profile> URL prefix. Rules with no
- * profile use the default endpoint configured under Settings → Hermes Agent.
+ * A named A2A agent a delegation rule can route to, identified by the URL of
+ * its agent card. Rules with no profile use the default endpoint configured
+ * under Settings → Agent.
  */
 export interface HermesProfile {
   id: number;
   name: string;
   url: string;
-  /** Never the actual key — just whether one is configured for this profile. */
+  /** Never the actual token — just whether one is configured for this profile. */
   apiKeySet: boolean;
-  /** Whether this profile inherits its url/apiKey from the global Hermes Agent setting rather than storing its own. */
-  useSharedConnection: boolean;
   createdAt: number;
   updatedAt: number;
 }
 
 export interface HermesProfileCreateInput {
   name: string;
-  /** Required unless useSharedConnection is true, in which case the global Hermes Agent URL is used. */
-  url?: string;
+  /** The agent card URL. */
+  url: string;
   apiKey?: string | null;
-  /** When true, url and apiKey are inherited from the global Hermes Agent setting — no per-profile values are stored. Defaults to false. */
-  useSharedConnection?: boolean;
 }
 
 export interface HermesProfileUpdateInput {
   name?: string;
   url?: string;
-  /** A new key to store, or null to clear the stored one. Omit to keep it as is. */
+  /** A new token to store, or null to clear the stored one. Omit to keep it as is. */
   apiKey?: string | null;
-  /** Set to true to inherit the global Hermes Agent connection; set to false to switch back to per-profile url/apiKey. Omit to keep as is. */
-  useSharedConnection?: boolean;
 }
 
 export interface AlertTrigger {
@@ -68,19 +61,13 @@ export interface DelegationRule {
   name: string;
   matchers: LabelMap;
   enabled: boolean;
-  /** The Hermes profile matching alerts are routed to; null = the default Hermes endpoint. */
+  /** The agent profile matching alerts are routed to; null = the default agent endpoint. */
   profileId: number | null;
   createdAt: number;
   updatedAt: number;
 }
 
-export interface DelegationUsage {
-  inputTokens: number | null;
-  outputTokens: number | null;
-  totalTokens: number | null;
-}
-
-export interface Delegation extends DelegationUsage {
+export interface Delegation {
   id: number;
   alertId: number;
   triggerId: number | null;
@@ -103,7 +90,7 @@ export interface DelegationLogEntry extends Delegation {
   alertActive: boolean;
 }
 
-export interface LatestDelegationSummary extends DelegationUsage {
+export interface LatestDelegationSummary {
   id: number;
   state: DelegationState;
   outcome: DelegationOutcome | null;
@@ -167,7 +154,6 @@ export interface OverviewStats {
   failed: number;
   activeRules: number;
   totalRules: number;
-  totalTokens: number;
   undelegatedActive: number;
   failedActive: number;
 }
@@ -208,19 +194,13 @@ export interface SettingsResponse {
     /** Falls back to this server's own http://127.0.0.1:<port> origin when unset — see the caption shown alongside it. */
     publicUrl: LockableField<string>;
   };
-  hermes: {
+  agent: {
     agentUrl: LockableField<string>;
     /** Never the actual key — just whether one is currently configured (env or DB). */
     agentApiKeySet: boolean;
     agentApiKeyLocked: boolean;
     dispatchTimeoutMs: LockableField<number>;
     pollIntervalMs: LockableField<number>;
-  };
-  systemPrompt: {
-    /** The active custom override, or "" if none is set (in which case `default` is what's actually used). */
-    value: string;
-    isCustom: boolean;
-    default: string;
   };
   oidc: {
     /** Whole-integration lock: the three OIDC env vars are validated all-or-nothing, so there's no useful per-field lock. */
@@ -245,7 +225,6 @@ export interface SettingsUpdateInput {
   hermesAgentApiKey?: string | null;
   hermesDispatchTimeoutMs?: number | null;
   hermesPollIntervalMs?: number | null;
-  customSystemPrompt?: string | null;
   oidcIssuerUrl?: string | null;
   oidcClientId?: string | null;
   oidcClientSecret?: string | null;

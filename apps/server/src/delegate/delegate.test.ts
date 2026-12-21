@@ -1,16 +1,15 @@
 import { eq } from "drizzle-orm";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestDb } from "../db/test-helpers.js";
 import type { DelegationOutcome } from "@hermano/shared";
+import { A2aClient, type A2aClientLike } from "../a2a/client.js";
+import { FakeA2aServer, type FakeA2aServerOptions } from "../a2a/fake-server.js";
 import { loadConfig } from "../config.js";
 import { alerts, delegations, type AlertRow } from "../db/schema.js";
-import type { HermesClientLike, HermesRun } from "../hermes/client.js";
-import { HermesApiError } from "../hermes/client.js";
 import { createProfile, deleteProfile } from "../profiles/queries.js";
 import { updateSettingsRow } from "../settings/queries.js";
 import { cancelDelegation, cancelDelegationWithEffectiveConfig, dispatch, dispatchWithEffectiveConfig, startSweeper } from "./delegate.js";
 import { getLatestDelegation, markDispatched, NoCancellableDelegationError } from "./queries.js";
-
 const BASE_ENV = { HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" };
 
 type Db = ReturnType<typeof createTestDb>;
@@ -56,146 +55,250 @@ async function waitForOutcome(db: Db, alertId: number, want: DelegationOutcome, 
   return getLatestDelegation(db, alertId)!;
 }
 
-function fakeClient(overrides: Partial<HermesClientLike>): HermesClientLike {
-  return {
-    enabled: () => true,
-    createRun: vi.fn(async () => "run-1"),
-    getRun: vi.fn(async (): Promise<HermesRun> => ({ runId: "run-1", status: "started", output: "", usage: null })),
-    stopRun: vi.fn(async () => {}),
-    ...overrides,
-  };
+const servers: FakeA2aServer[] = [];
+
+async function startAgent(options?: FakeA2aServerOptions): Promise<FakeA2aServer> {
+  const server = await new FakeA2aServer(options).start();
+  servers.push(server);
+  return server;
 }
 
+afterEach(async () => {
+  await Promise.all(servers.splice(0).map((s) => s.stop()));
+});
+
+function clientFor(agent: FakeA2aServer): A2aClient {
+  return new A2aClient({ agentCardUrl: agent.agentCardUrl });
+}
+
+const FAST = { dispatchTimeoutMs: 5000, pollIntervalMs: 10 };
+
 describe("dispatch", () => {
-  it("resolves a successful run as completed and invokes onOutcome", async () => {
+  it("sends the alert to the agent and records a finished task with no report as unreported, with the agent's last message", async () => {
+    const agent = await startAgent();
+    agent.workMs = 40;
+    agent.reply = "restarted the pod";
     const db = createTestDb();
     const alert = createPendingAlert(db, "fp1");
-    const client = fakeClient({
-      getRun: vi.fn(async () => ({ runId: "run-1", status: "completed", output: "fixed it\nSTATUS: completed", usage: null })),
-    });
     const onOutcome = vi.fn();
 
-    dispatch(db, client, [alert], { dispatchTimeoutMs: 2000, pollIntervalMs: 10, onOutcome });
+    dispatch(db, clientFor(agent), [alert], { ...FAST, onOutcome });
 
-    const latest = await waitForOutcome(db, alert.id, "resolved");
-    expect(latest.runId).toBe("run-1");
-    expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "resolved", "fixed it");
+    const latest = await waitForOutcome(db, alert.id, "unreported");
+    expect(latest.summary).toBe("restarted the pod");
+    expect(latest.runId).toEqual(expect.any(String));
+    expect(agent.received).toHaveLength(1);
+    expect(agent.received[0]!.text).toContain("Alert: TestAlert");
+    expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "unreported", "restarted the pod");
   });
 
-  it("marks failed when creating the run itself fails, without invoking onOutcome", async () => {
+  it("marks the delegation running, with the task ID, while the task is in progress", async () => {
+    const agent = await startAgent();
+    agent.behavior = "run-forever";
     const db = createTestDb();
     const alert = createPendingAlert(db, "fp1");
-    const client = fakeClient({
-      createRun: vi.fn(async () => {
-        throw new HermesApiError(500, "boom");
-      }),
-    });
+
+    dispatch(db, clientFor(agent), [alert], FAST);
+
+    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("running"), { interval: 10 });
+    expect(getLatestDelegation(db, alert.id)?.runId).toEqual(expect.any(String));
+    expect(getLatestDelegation(db, alert.id)?.dispatchedAt).toBeInstanceOf(Date);
+  });
+
+  it("handles a task that is already finished in the send response without polling", async () => {
+    const agent = await startAgent();
+    agent.behavior = "already-complete";
+    agent.reply = "nothing to do";
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+
+    dispatch(db, clientFor(agent), [alert], FAST);
+
+    const latest = await waitForOutcome(db, alert.id, "unreported");
+    expect(latest.summary).toBe("nothing to do");
+    expect(agent.callsTo("GetTask")).toBe(0);
+  });
+
+  it.each([
+    ["fail", "failed"],
+    ["reject", "failed"],
+  ] as const)("records a %s task without a report as %s, with the agent's message", async (behavior, outcome) => {
+    const agent = await startAgent();
+    agent.behavior = behavior;
+    agent.reply = "could not do it";
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
     const onOutcome = vi.fn();
 
-    dispatch(db, client, [alert], { dispatchTimeoutMs: 2000, pollIntervalMs: 10, onOutcome });
+    dispatch(db, clientFor(agent), [alert], { ...FAST, onOutcome });
+
+    const latest = await waitForOutcome(db, alert.id, outcome);
+    expect(latest.summary).toBe("could not do it");
+    expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), outcome, "could not do it");
+  });
+
+  it("records a task canceled on the agent's side as cancelled", async () => {
+    const agent = await startAgent();
+    agent.behavior = "run-forever";
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+
+    dispatch(db, clientFor(agent), [alert], FAST);
+    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("running"), { interval: 10 });
+    await clientFor(agent).cancelTask(getLatestDelegation(db, alert.id)!.runId!);
+
+    await waitForOutcome(db, alert.id, "cancelled");
+  });
+
+  it("fails as dispatch_failed, without invoking onOutcome, when the agent isn't configured", async () => {
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+    const onOutcome = vi.fn();
+
+    dispatch(db, new A2aClient({ agentCardUrl: "" }), [alert], { ...FAST, onOutcome });
+
+    const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
+    expect(latest.summary).toContain("no agent configured");
+    expect(onOutcome).not.toHaveBeenCalled();
+  });
+
+  it("fails as dispatch_failed when the agent can't be reached", async () => {
+    const agent = await startAgent();
+    const client = clientFor(agent);
+    await agent.stop();
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+    const onOutcome = vi.fn();
+
+    dispatch(db, client, [alert], { ...FAST, onOutcome });
 
     const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
     expect(latest.summary).toBeTruthy();
-    // createRun failing never reaches a "running" row, so there's nothing
-    // for the dispatch worker to resolve — onOutcome is scoped to that.
     expect(onOutcome).not.toHaveBeenCalled();
   });
 
-  it("marks failed immediately when the client is not configured, without invoking onOutcome", async () => {
+  it("fails as dispatch_failed, saying non-blocking send isn't supported, when the send doesn't return a task in time", async () => {
+    const agent = await startAgent();
+    agent.hangSend = true;
     const db = createTestDb();
     const alert = createPendingAlert(db, "fp1");
-    const client = fakeClient({ enabled: () => false });
-    const onOutcome = vi.fn();
 
-    dispatch(db, client, [alert], { dispatchTimeoutMs: 2000, pollIntervalMs: 10, onOutcome });
+    dispatch(db, clientFor(agent), [alert], { ...FAST, acceptTimeoutMs: 100 });
 
-    await waitForOutcome(db, alert.id, "dispatch_failed");
-    expect(onOutcome).not.toHaveBeenCalled();
+    const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
+    expect(latest.summary).toContain("non-blocking send");
+    expect(latest.runId).toBeNull();
   });
 
-  it("marks timed_out, stops the run, and invokes onOutcome once the dispatch deadline passes", async () => {
+  it("marks timed_out, cancels the task and invokes onOutcome once the dispatch deadline passes", async () => {
+    const agent = await startAgent();
+    agent.behavior = "run-forever";
     const db = createTestDb();
     const alert = createPendingAlert(db, "fp1");
-    const stopRun = vi.fn(async () => {});
-    const client = fakeClient({
-      getRun: vi.fn(async () => ({ runId: "run-1", status: "started", output: "", usage: null })),
-      stopRun,
-    });
     const onOutcome = vi.fn();
 
-    dispatch(db, client, [alert], { dispatchTimeoutMs: 60, pollIntervalMs: 10, onOutcome });
+    dispatch(db, clientFor(agent), [alert], { dispatchTimeoutMs: 100, pollIntervalMs: 10, onOutcome });
 
-    await waitForOutcome(db, alert.id, "timed_out");
-    expect(stopRun).toHaveBeenCalledWith("run-1");
+    const latest = await waitForOutcome(db, alert.id, "timed_out");
+    expect(agent.canceledTaskIds).toEqual([latest.runId]);
     expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "timed_out", expect.any(String));
   });
 
-  it("marks failed and invokes onOutcome when polling itself hits a hard (non-timeout) error", async () => {
+  it("still records timed_out when the agent refuses to cancel the task", async () => {
+    const agent = await startAgent();
+    agent.behavior = "run-forever";
+    agent.cancelRefused = true;
     const db = createTestDb();
     const alert = createPendingAlert(db, "fp1");
-    const client = fakeClient({
-      getRun: vi.fn(async () => {
-        throw new HermesApiError(401, "unauthorized");
-      }),
-    });
-    const onOutcome = vi.fn();
 
-    dispatch(db, client, [alert], { dispatchTimeoutMs: 2000, pollIntervalMs: 10, onOutcome });
+    dispatch(db, clientFor(agent), [alert], { dispatchTimeoutMs: 100, pollIntervalMs: 10 });
 
-    await waitForOutcome(db, alert.id, "failed");
-    expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "failed", expect.any(String));
+    await waitForOutcome(db, alert.id, "timed_out");
+    expect(agent.callsTo("CancelTask")).toBe(1);
+  });
+
+  it("keeps polling through transient GetTask failures until the task ends", async () => {
+    const agent = await startAgent();
+    agent.workMs = 60;
+    const real = clientFor(agent);
+    let failures = 2;
+    const flaky: A2aClientLike = {
+      enabled: () => true,
+      sendMessage: (text, ms) => real.sendMessage(text, ms),
+      getTask: async (id) => {
+        if (failures-- > 0) throw new Error("connection reset");
+        return real.getTask(id);
+      },
+      cancelTask: (id) => real.cancelTask(id),
+    };
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+
+    dispatch(db, flaky, [alert], FAST);
+
+    await waitForOutcome(db, alert.id, "unreported");
   });
 });
 
 describe("cancelDelegation", () => {
-  async function createDispatchedAlert(db: Db, fingerprint: string, runId = "run-1"): Promise<AlertRow> {
+  /** An alert whose delegation is running a real task on agent, the way dispatch would have left it. */
+  async function createRunningAlert(db: Db, agent: FakeA2aServer, fingerprint: string): Promise<AlertRow> {
+    agent.behavior = "run-forever";
     const alert = createPendingAlert(db, fingerprint);
-    markDispatched(db, alert.id, runId);
+    const { taskId } = await clientFor(agent).sendMessage("hi", 2000);
+    markDispatched(db, alert.id, taskId);
     return alert;
   }
 
-  it("stops the run and marks the delegation cancelled", async () => {
+  it("cancels the task and marks the delegation cancelled", async () => {
+    const agent = await startAgent();
     const db = createTestDb();
-    const alert = await createDispatchedAlert(db, "fp1");
-    const stopRun = vi.fn(async () => {});
-    const client = fakeClient({ stopRun });
+    const alert = await createRunningAlert(db, agent, "fp1");
 
-    await cancelDelegation(db, client, alert.id);
+    await cancelDelegation(db, clientFor(agent), alert.id);
 
-    expect(stopRun).toHaveBeenCalledWith("run-1");
     const latest = getLatestDelegation(db, alert.id);
+    expect(agent.canceledTaskIds).toEqual([latest?.runId]);
     expect(latest?.outcome).toBe("cancelled");
     expect(latest?.summary).toBe("cancelled by user");
     expect(latest?.completedAt).toBeInstanceOf(Date);
   });
 
-  it("still marks the delegation cancelled when stopRun fails (best-effort)", async () => {
+  it("still marks the delegation cancelled when the agent says the task is not cancelable", async () => {
+    const agent = await startAgent();
     const db = createTestDb();
-    const alert = await createDispatchedAlert(db, "fp1");
-    const client = fakeClient({
-      stopRun: vi.fn(async () => {
-        throw new Error("hermes unreachable");
-      }),
-    });
+    const alert = await createRunningAlert(db, agent, "fp1");
+    agent.cancelRefused = true;
 
-    await cancelDelegation(db, client, alert.id);
+    await cancelDelegation(db, clientFor(agent), alert.id);
 
-    const latest = getLatestDelegation(db, alert.id);
-    expect(latest?.outcome).toBe("cancelled");
+    expect(agent.callsTo("CancelTask")).toBe(1);
+    expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
   });
 
-  it("throws NoCancellableDelegationError and never calls stopRun when there's no dispatched delegation", async () => {
+  it("still marks the delegation cancelled when the agent is unreachable", async () => {
+    const agent = await startAgent();
+    const db = createTestDb();
+    const alert = await createRunningAlert(db, agent, "fp1");
+    await agent.stop();
+
+    await cancelDelegation(db, clientFor(agent), alert.id);
+
+    expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
+  });
+
+  it("throws NoCancellableDelegationError and never calls the agent when there's no running delegation", async () => {
+    const agent = await startAgent();
     const db = createTestDb();
     const alert = createPendingAlert(db, "fp1"); // still "pending", never dispatched
-    const stopRun = vi.fn(async () => {});
-    const client = fakeClient({ stopRun });
 
-    await expect(cancelDelegation(db, client, alert.id)).rejects.toBeInstanceOf(NoCancellableDelegationError);
-    expect(stopRun).not.toHaveBeenCalled();
+    await expect(cancelDelegation(db, clientFor(agent), alert.id)).rejects.toBeInstanceOf(NoCancellableDelegationError);
+    expect(agent.callsTo("CancelTask")).toBe(0);
     expect(getLatestDelegation(db, alert.id)?.state).toBe("pending");
   });
 
   it("throws NoCancellableDelegationError for an alert that was never delegated at all", async () => {
+    const agent = await startAgent();
     const db = createTestDb();
     const now = new Date();
     const alert = db
@@ -214,31 +317,7 @@ describe("cancelDelegation", () => {
       .returning()
       .get();
 
-    await expect(cancelDelegation(db, fakeClient({}), alert.id)).rejects.toBeInstanceOf(NoCancellableDelegationError);
-  });
-});
-
-describe("cancelDelegationWithEffectiveConfig", () => {
-  it("cancels against the Settings-page-configured agent URL when no env var is set", async () => {
-    const db = createTestDb();
-    const alert = createPendingAlert(db, "fp1");
-    markDispatched(db, alert.id, "run-1");
-    updateSettingsRow(db, { hermesAgentUrl: "http://settings-configured.test" });
-
-    const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
-    vi.stubGlobal("fetch", fetchSpy);
-
-    try {
-      const config = loadConfig(BASE_ENV);
-      await cancelDelegationWithEffectiveConfig(db, config, alert.id);
-      expect(fetchSpy).toHaveBeenCalledWith(
-        "http://settings-configured.test/v1/runs/run-1/stop",
-        expect.anything(),
-      );
-      expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    await expect(cancelDelegation(db, clientFor(agent), alert.id)).rejects.toBeInstanceOf(NoCancellableDelegationError);
   });
 });
 
@@ -284,34 +363,16 @@ describe("startSweeper", () => {
 });
 
 describe("dispatchWithEffectiveConfig", () => {
-  it("dispatches against the Settings-page-configured agent URL when no env var is set", async () => {
+  it("dispatches against the Settings-page-configured agent card URL when no env var is set", async () => {
+    const agent = await startAgent();
     const db = createTestDb();
     const alert = createPendingAlert(db, "fp1");
-    updateSettingsRow(db, { hermesAgentUrl: "http://settings-configured.test", hermesPollIntervalMs: 10 });
+    updateSettingsRow(db, { hermesAgentUrl: agent.agentCardUrl, hermesPollIntervalMs: 10 });
 
-    const fetchSpy = vi.fn(async (url: string | URL) => {
-      const path = url.toString();
-      if (path.endsWith("/v1/runs")) {
-        return new Response(JSON.stringify({ run_id: "run-1" }), { status: 200 });
-      }
-      return new Response(
-        JSON.stringify({ run_id: "run-1", status: "completed", output: "done\nSTATUS: completed" }),
-        { status: 200 },
-      );
-    });
-    vi.stubGlobal("fetch", fetchSpy);
+    dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [alert]);
 
-    try {
-      const config = loadConfig(BASE_ENV);
-      dispatchWithEffectiveConfig(db, config, [alert]);
-      await waitForOutcome(db, alert.id, "resolved");
-      expect(fetchSpy).toHaveBeenCalledWith(
-        "http://settings-configured.test/v1/runs",
-        expect.anything(),
-      );
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    await waitForOutcome(db, alert.id, "unreported");
+    expect(agent.received).toHaveLength(1);
   });
 });
 
@@ -326,145 +387,80 @@ describe("profile-aware dispatch", () => {
     return alert;
   }
 
-  function stubHermes() {
-    const fetchSpy = vi.fn(async (url: string | URL, _init?: RequestInit) => {
-      if (url.toString().endsWith("/v1/runs")) {
-        return new Response(JSON.stringify({ run_id: "run-1" }), { status: 200 });
-      }
-      return new Response(JSON.stringify({ run_id: "run-1", status: "completed", output: "done\nSTATUS: completed" }), {
-        status: 200,
-      });
-    });
-    vi.stubGlobal("fetch", fetchSpy);
-    return fetchSpy;
+  function bearerOf(agent: FakeA2aServer): string | undefined {
+    const header = agent.calls[0]?.headers.authorization;
+    return typeof header === "string" ? header : undefined;
   }
 
-  function authHeaderFor(fetchSpy: ReturnType<typeof stubHermes>, urlPrefix: string): string | null {
-    const call = fetchSpy.mock.calls.find(([url]) => url.toString().startsWith(urlPrefix));
-    return call ? new Headers(call[1]?.headers).get("Authorization") : null;
-  }
-
-  it("sends each alert in one batch to its own profile's URL and key, and the default's to the default", async () => {
+  it("sends each alert in one batch to its own profile's agent and token, and the default's to the default", async () => {
+    const sre = await startAgent({ token: "sre-key" });
+    const dbBot = await startAgent();
+    const fallback = await startAgent({ token: "default-key" });
     const db = createTestDb();
-    const sre = createProfile(db, { name: "sre-bot", url: "http://sre.test", apiKey: "sre-key" });
-    const dbBot = createProfile(db, { name: "db-bot", url: "http://db.test/p/db", apiKey: null });
-    updateSettingsRow(db, { hermesAgentUrl: "http://default.test", hermesAgentApiKey: "default-key", hermesPollIntervalMs: 10 });
-    const a = createRoutedAlert(db, "fp-sre", sre);
-    const b = createRoutedAlert(db, "fp-db", dbBot);
+    const sreProfile = createProfile(db, { name: "sre-bot", url: sre.agentCardUrl, apiKey: "sre-key" });
+    const dbProfile = createProfile(db, { name: "db-bot", url: dbBot.agentCardUrl, apiKey: null });
+    updateSettingsRow(db, { hermesAgentUrl: fallback.agentCardUrl, hermesAgentApiKey: "default-key", hermesPollIntervalMs: 10 });
+    const a = createRoutedAlert(db, "fp-sre", sreProfile);
+    const b = createRoutedAlert(db, "fp-db", dbProfile);
     const c = createRoutedAlert(db, "fp-default", null);
 
-    const fetchSpy = stubHermes();
-    try {
-      dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [a, b, c]);
-      await waitForOutcome(db, a.id, "resolved");
-      await waitForOutcome(db, b.id, "resolved");
-      await waitForOutcome(db, c.id, "resolved");
+    dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [a, b, c]);
+    await waitForOutcome(db, a.id, "unreported");
+    await waitForOutcome(db, b.id, "unreported");
+    await waitForOutcome(db, c.id, "unreported");
 
-      const created = fetchSpy.mock.calls.map(([url]) => url.toString()).filter((u) => u.endsWith("/v1/runs"));
-      expect(created.sort()).toEqual(["http://db.test/p/db/v1/runs", "http://default.test/v1/runs", "http://sre.test/v1/runs"]);
-
-      // Each endpoint gets only its own credential — never another profile's, never the default's.
-      expect(authHeaderFor(fetchSpy, "http://sre.test")).toBe("Bearer sre-key");
-      expect(authHeaderFor(fetchSpy, "http://db.test")).toBeNull();
-      expect(authHeaderFor(fetchSpy, "http://default.test")).toBe("Bearer default-key");
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    expect([sre, dbBot, fallback].map((agent) => agent.received.length)).toEqual([1, 1, 1]);
+    // Each agent gets only its own credential — never another profile's, never the default's.
+    expect(bearerOf(sre)).toBe("Bearer sre-key");
+    expect(bearerOf(dbBot)).toBeUndefined();
+    expect(bearerOf(fallback)).toBe("Bearer default-key");
   });
 
   it("fails the delegation — rather than falling back to the default endpoint — when its profile was deleted", async () => {
+    const fallback = await startAgent();
     const db = createTestDb();
-    const profile = createProfile(db, { name: "sre-bot", url: "http://sre.test", apiKey: "sre-key" });
-    updateSettingsRow(db, { hermesAgentUrl: "http://default.test" });
+    const profile = createProfile(db, { name: "sre-bot", url: "http://sre.test/card.json", apiKey: "sre-key" });
+    updateSettingsRow(db, { hermesAgentUrl: fallback.agentCardUrl });
     const alert = createRoutedAlert(db, "fp1", profile);
     deleteProfile(db, profile.id);
 
-    const fetchSpy = stubHermes();
-    try {
-      dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [alert]);
-      const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
-      expect(latest.summary).toContain('"sre-bot" no longer exists');
-      expect(fetchSpy).not.toHaveBeenCalled();
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [alert]);
+
+    const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
+    expect(latest.summary).toContain('"sre-bot" no longer exists');
+    expect(fallback.calls).toHaveLength(0);
   });
 
-  it("cancels on the profile the run was dispatched to, not the default endpoint", async () => {
+  it("cancels on the profile the task was dispatched to, not the default endpoint", async () => {
+    const sre = await startAgent();
+    const fallback = await startAgent();
+    sre.behavior = "run-forever";
     const db = createTestDb();
-    const profile = createProfile(db, { name: "sre-bot", url: "http://sre.test", apiKey: "sre-key" });
-    updateSettingsRow(db, { hermesAgentUrl: "http://default.test" });
+    const profile = createProfile(db, { name: "sre-bot", url: sre.agentCardUrl, apiKey: null });
+    updateSettingsRow(db, { hermesAgentUrl: fallback.agentCardUrl });
     const alert = createRoutedAlert(db, "fp1", profile);
-    markDispatched(db, alert.id, "run-1");
+    const { taskId } = await clientFor(sre).sendMessage("hi", 2000);
+    markDispatched(db, alert.id, taskId);
 
-    const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
-    vi.stubGlobal("fetch", fetchSpy);
-    try {
-      await cancelDelegationWithEffectiveConfig(db, loadConfig(BASE_ENV), alert.id);
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
-      expect(fetchSpy).toHaveBeenCalledWith("http://sre.test/v1/runs/run-1/stop", expect.anything());
-      expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    await cancelDelegationWithEffectiveConfig(db, loadConfig(BASE_ENV), alert.id);
+
+    expect(sre.canceledTaskIds).toEqual([taskId]);
+    expect(fallback.callsTo("CancelTask")).toBe(0);
+    expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
   });
 
-  it("still marks a run cancelled when its profile was deleted, without calling any Hermes", async () => {
-      const db = createTestDb();
-      const profile = createProfile(db, { name: "sre-bot", url: "http://sre.test", apiKey: "sre-key" });
-      updateSettingsRow(db, { hermesAgentUrl: "http://default.test" });
-      const alert = createRoutedAlert(db, "fp1", profile);
-      markDispatched(db, alert.id, "run-1");
-      deleteProfile(db, profile.id);
+  it("still marks a task cancelled when its profile was deleted, without calling any agent", async () => {
+    const fallback = await startAgent();
+    const db = createTestDb();
+    const profile = createProfile(db, { name: "sre-bot", url: "http://sre.test/card.json", apiKey: null });
+    updateSettingsRow(db, { hermesAgentUrl: fallback.agentCardUrl });
+    const alert = createRoutedAlert(db, "fp1", profile);
+    markDispatched(db, alert.id, "task-1");
+    deleteProfile(db, profile.id);
 
-      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
-      vi.stubGlobal("fetch", fetchSpy);
-      try {
-        await cancelDelegationWithEffectiveConfig(db, loadConfig(BASE_ENV), alert.id);
-        expect(fetchSpy).not.toHaveBeenCalled();
-        expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
-      } finally {
-        vi.unstubAllGlobals();
-      }
-    });
+    await cancelDelegationWithEffectiveConfig(db, loadConfig(BASE_ENV), alert.id);
 
-    it("uses the global Hermes config for a profile with useSharedConnection: true, scoping to /p/<profile>", async () => {
-      const db = createTestDb();
-      // Create a profile that shares the global connection
-      const sharedProfile = createProfile(db, { name: "shared-bot", url: null, apiKey: null, useSharedConnection: true });
-      updateSettingsRow(db, { hermesAgentUrl: "http://default.test", hermesAgentApiKey: "default-key", hermesPollIntervalMs: 10 });
-      const alert = createRoutedAlert(db, "fp-shared", sharedProfile);
-
-      const fetchSpy = stubHermes();
-      try {
-        dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [alert]);
-        await waitForOutcome(db, alert.id, "resolved");
-
-        // Must have dispatched to the shared endpoint scoped with /p/<profile>
-        const created = fetchSpy.mock.calls.map(([url]) => url.toString()).filter((u) => u.endsWith("/v1/runs"));
-        expect(created).toEqual(["http://default.test/p/shared-bot/v1/runs"]);
-        expect(authHeaderFor(fetchSpy, "http://default.test/p/shared-bot")).toBe("Bearer default-key");
-      } finally {
-        vi.unstubAllGlobals();
-      }
-    });
-
-    it("still uses its own URL/key for a profile with useSharedConnection: false (backward compat)", async () => {
-      const db = createTestDb();
-      const ownProfile = createProfile(db, { name: "own-bot", url: "http://own.test", apiKey: "own-key" });
-      updateSettingsRow(db, { hermesAgentUrl: "http://default.test", hermesAgentApiKey: "default-key", hermesPollIntervalMs: 10 });
-      const alert = createRoutedAlert(db, "fp-own", ownProfile);
-
-      const fetchSpy = stubHermes();
-      try {
-        dispatchWithEffectiveConfig(db, loadConfig(BASE_ENV), [alert]);
-        await waitForOutcome(db, alert.id, "resolved");
-
-        const created = fetchSpy.mock.calls.map(([url]) => url.toString()).filter((u) => u.endsWith("/v1/runs"));
-        expect(created).toEqual(["http://own.test/v1/runs"]);
-        expect(authHeaderFor(fetchSpy, "http://own.test")).toBe("Bearer own-key");
-      } finally {
-        vi.unstubAllGlobals();
-      }
-    });
+    expect(fallback.calls).toHaveLength(0);
+    expect(getLatestDelegation(db, alert.id)?.outcome).toBe("cancelled");
   });
+});
