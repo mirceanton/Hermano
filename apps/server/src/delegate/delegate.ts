@@ -166,7 +166,8 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
     const delegation = getLatestDelegation(db, alert.id);
     const client = clientForDelegation(db, delegation);
     if (!client) {
-      markDispatchFailed(db, alert.id, noAgentReason(delegation));
+      const reason = noAgentReason(delegation);
+      if (markDispatchFailed(db, alert.id, reason, delegation?.id)) opts.onOutcome?.(alert, "dispatch_failed", reason);
       continue;
     }
     dispatch(db, client, [alert], opts);
@@ -261,28 +262,42 @@ function trackingFor(db: DbClient, client: A2aClientLike, delegation: Delegation
   // The question that last moved the delegation to awaiting_input: an agent that still
   // shows it right after the reply hasn't picked the answer up yet, which isn't a new question.
   let lastQuestionId: string | undefined;
+  // Whether an automatic approval is on its way to the agent: polls that arrive meanwhile must not send it again.
+  let approving = false;
 
   return {
     onSnapshot: (snapshot) => {
       if (!delegation) return;
       storeTaskHistory(db, delegation.id, snapshot.history);
       if (isInterrupted(snapshot.state)) {
-        if (snapshot.statusMessageId && snapshot.statusMessageId === lastQuestionId) return;
+        // An agent that doesn't give its status message an ID is told apart by what it says.
+        const questionKey = snapshot.statusMessageId ?? `text:${snapshot.lastMessage}`;
+        const yolo = () => yoloAuthor(current()) != null && getPendingToolApproval(db, delegation.id) != null;
+        if (approving) return;
+        // A question already seen is not new — except a tool approval that yolo, turned on since, still has to answer.
+        if (questionKey === lastQuestionId && !yolo()) return;
         const awaitInput = () => {
           if (markAwaitingInput(db, delegation.id)) opts.onAwaitingInput?.(alert, delegation.id, snapshot.lastMessage);
         };
-        lastQuestionId = snapshot.statusMessageId;
+        lastQuestionId = questionKey;
         // Yolo: a pure tool approval is answered right away, without the delegation showing as awaiting input.
-        // Only if that fails does a human get asked.
-        if (yoloAuthor(current()) && getPendingToolApproval(db, delegation.id)) {
-          void autoApprove(db, client, delegation.id).catch((err) => {
-            console.error(`delegate: auto-approving for delegation ${delegation.id} failed`, err);
-            awaitInput();
-          });
+        // Only if that fails does a human get asked, and the next poll tries the approval again.
+        if (yolo()) {
+          approving = true;
+          void autoApprove(db, client, delegation.id)
+            .catch((err) => {
+              console.error(`delegate: auto-approving for delegation ${delegation.id} failed`, err);
+              // Not when someone else (e.g. "Approve all remaining") answered the request meanwhile.
+              if (getPendingRequest(db, delegation.id)) awaitInput();
+            })
+            .finally(() => {
+              approving = false;
+            });
           return;
         }
         awaitInput();
       } else if (snapshot.state === "working" || snapshot.state === "submitted") {
+        lastQuestionId = undefined;
         markResumed(db, delegation.id);
       }
     },
@@ -305,7 +320,8 @@ async function dispatchOne(db: DbClient, client: A2aClientLike, alert: AlertRow,
     sent = await client.sendMessage(message, opts.acceptTimeoutMs ?? SEND_ACCEPT_TIMEOUT_MS);
   } catch (err) {
     console.error(`delegate: sending alert ${alert.fingerprint} to the agent failed`, err);
-    markDispatchFailed(db, alert.id, err instanceof Error ? err.message : String(err));
+    const reason = err instanceof Error ? err.message : String(err);
+    if (markDispatchFailed(db, alert.id, reason, delegation?.id)) opts.onOutcome?.(alert, "dispatch_failed", reason);
     return;
   }
 
@@ -314,7 +330,7 @@ async function dispatchOne(db: DbClient, client: A2aClientLike, alert: AlertRow,
   const tracking = trackingFor(db, client, delegation, alert, opts);
   tracking.onSnapshot(sent);
 
-  await trackTask(db, client, alert, sent, tracking, opts);
+  await trackTask(db, client, alert, delegation?.id, sent, tracking, opts);
 }
 
 /**
@@ -326,6 +342,7 @@ async function trackTask(
   db: DbClient,
   client: A2aClientLike,
   alert: AlertRow,
+  delegationId: number | undefined,
   sent: A2aTaskSnapshot,
   tracking: Tracking,
   opts: Pick<DispatchOptions, "pollIntervalMs" | "onOutcome">,
@@ -339,19 +356,19 @@ async function trackTask(
         console.warn(`delegate: giving up on task ${sent.taskId} for ${alert.fingerprint} after its deadline`);
         const summary = tracking.timeoutSummary();
         await cancelTaskBestEffort(client, sent.taskId);
-        recordOrWarn(db, alert, sent.taskId, "timed_out", summary, opts.onOutcome);
+        recordOrWarn(db, alert, delegationId, sent.taskId, "timed_out", summary, opts.onOutcome);
         return;
       }
       console.error(`delegate: polling task ${sent.taskId} failed for ${alert.fingerprint}`, err);
       const reason = err instanceof TaskNotFoundError ? "the agent no longer knows this task" : err instanceof Error ? err.message : String(err);
-      recordOrWarn(db, alert, sent.taskId, "failed", reason, opts.onOutcome);
+      recordOrWarn(db, alert, delegationId, sent.taskId, "failed", reason, opts.onOutcome);
       return;
     }
   }
 
   const { outcome, summary } = outcomeOfTask(final);
   console.info(`delegate: task ${sent.taskId} ended for ${alert.fingerprint} (state=${final.state}, outcome=${outcome})`);
-  recordOrWarn(db, alert, sent.taskId, outcome, summary, opts.onOutcome);
+  recordOrWarn(db, alert, delegationId, sent.taskId, outcome, summary, opts.onOutcome);
 }
 
 /**
@@ -377,12 +394,12 @@ export function resumeRunningDelegations(db: DbClient, config: Config): void {
     const taskId = delegation.runId!;
     const client = clientForDelegation(db, delegation);
     if (!client) {
-      recordOrWarn(db, alert, taskId, "failed", `${noAgentReason(delegation)}, so its task can't be tracked after the restart`, opts.onOutcome);
+      recordOrWarn(db, alert, delegation.id, taskId, "failed", `${noAgentReason(delegation)}, so its task can't be tracked after the restart`, opts.onOutcome);
       continue;
     }
     console.info(`delegate: resuming task ${taskId} for ${alert.fingerprint}`);
     const snapshot: A2aTaskSnapshot = { taskId, state: "unknown", lastMessage: "", history: [] };
-    void trackTask(db, client, alert, snapshot, trackingFor(db, client, delegation, alert, opts), opts).catch((err) => {
+    void trackTask(db, client, alert, delegation.id, snapshot, trackingFor(db, client, delegation, alert, opts), opts).catch((err) => {
       console.error(`delegate: unexpected error resuming task ${taskId} for ${alert.fingerprint}`, err);
     });
   }
@@ -458,14 +475,21 @@ async function autoApprove(db: DbClient, client: A2aClientLike | null, delegatio
  * yolo stays on then, and the tracker retries the approval automatically.
  */
 export async function approveAllRemaining(db: DbClient, client: A2aClientLike | null, delegationId: number, author: string): Promise<void> {
-  const delegation = getDelegation(db, delegationId);
-  if (!delegation) throw new DelegationNotFoundError();
+  if (!getDelegation(db, delegationId)) throw new DelegationNotFoundError();
   if (!enableYolo(db, delegationId, author)) throw new DelegationNotRunningError();
 
-  const request = delegation.state === "awaiting_input" ? getPendingToolApproval(db, delegationId) : null;
+  // Read only now, with yolo on: the delegation may have moved between running and awaiting input
+  // meanwhile, and a pending approval is answered whichever of the two it's in.
+  const request = getPendingToolApproval(db, delegationId);
   if (!request) return;
   const { payload, text } = buildHitlResponse(request, approveAll(request));
-  await respondToDelegation(db, client, delegationId, { text, author, kind: "decision", payload });
+  try {
+    await respondToDelegation(db, client, delegationId, { text, author, kind: "decision", payload }, ["running", "awaiting_input"]);
+  } catch (err) {
+    // The tracker, now that yolo is on, may have approved the same request first: then it is answered and nothing failed.
+    if (err instanceof ReplyDeliveryError && !getPendingToolApproval(db, delegationId)) return;
+    throw err;
+  }
 }
 
 async function respondToDelegation(
@@ -523,7 +547,7 @@ export async function cancelAwaitingForResolvedAlerts(db: DbClient, config: Conf
     if (delegation?.state !== "awaiting_input") continue;
 
     // Recorded before the agent is told, so the tracker seeing the task end can't record its own summary first.
-    const cancelled = cancelAwaitingDelegation(db, alert.id, "alert resolved before input was given");
+    const cancelled = cancelAwaitingDelegation(db, alert.id, "alert resolved before input was given", delegation.id);
     if (!cancelled) continue;
     console.info(`delegate: cancelled delegation ${cancelled.id} awaiting input, its alert ${alert.fingerprint} resolved`);
     if (cancelled.outcome === "cancelled") opts.onOutcome?.(alert, "cancelled", cancelled.summary ?? "");
@@ -533,19 +557,21 @@ export async function cancelAwaitingForResolvedAlerts(db: DbClient, config: Conf
   }
 }
 
+/** Records a tracker's outcome for its own delegation (never a newer one of the same alert). */
 function recordOrWarn(
   db: DbClient,
   alert: AlertRow,
+  delegationId: number | undefined,
   taskId: string,
   outcome: DelegationOutcome,
   summary: string,
   onOutcome: DispatchOptions["onOutcome"],
 ): void {
-  const matched = recordDelegationOutcome(db, alert.id, outcome, summary);
+  const matched = recordDelegationOutcome(db, alert.id, outcome, summary, delegationId);
   if (!matched) {
     // The agent reported its own outcome while the task ran: that stands, and
     // was already notified when it came in.
-    if (finishReportedDelegation(db, alert.id)) return;
+    if (finishReportedDelegation(db, alert.id, delegationId)) return;
     console.warn(`delegate: no running row found to resolve for ${alert.fingerprint} (task_id=${taskId}, likely already swept or cancelled)`);
     return;
   }
@@ -555,6 +581,29 @@ function recordOrWarn(
 export interface SweeperOptions {
   pendingGraceMs?: number;
   intervalMs?: number;
+  /** Overrides how a delegation's agent client is built (tests). */
+  clientFor?: (delegation: DelegationRow) => A2aClientLike | null;
+  /** Overrides what happens to each outcome the sweeper records (tests); defaults to the Pushover notification. */
+  onOutcome?: DispatchOptions["onOutcome"];
+}
+
+/**
+ * What a swept delegation still needs, since the SQL sweep only records the
+ * outcome: the one notification for it (the tracker finds the row already
+ * finished and stays quiet) and, for a task that is still live, a
+ * best-effort cancel on the agent. An outcome the agent reported itself was
+ * notified when it came in, so it isn't notified again.
+ */
+async function afterSweep(db: DbClient, config: Config, row: DelegationRow, opts: SweeperOptions): Promise<void> {
+  const alert = db.select().from(alerts).where(eq(alerts.id, row.alertId)).get();
+  if (alert && row.outcome && (row.outcome === "timed_out" || row.outcome === "dispatch_failed")) {
+    const onOutcome = opts.onOutcome ?? effectiveDispatchOptions(db, config).onOutcome;
+    onOutcome?.(alert, row.outcome, row.summary ?? "");
+  }
+  if (row.runId) {
+    const client = opts.clientFor ? opts.clientFor(row) : clientForDelegation(db, row);
+    if (client) await cancelTaskBestEffort(client, row.runId);
+  }
 }
 
 /**
@@ -573,7 +622,9 @@ export function startSweeper(db: DbClient, config: Config, opts: SweeperOptions 
 
   const timer = setInterval(() => {
     const { dispatchTimeoutMs, awaitingInputTimeoutMs } = effectiveDispatchConfig(config, getSettingsRow(db));
-    const { failed, timedOut } = sweepStaleDelegations(db, pendingGraceMs, { dispatchTimeoutMs, awaitingInputTimeoutMs });
+    const { failed, timedOut } = sweepStaleDelegations(db, pendingGraceMs, { dispatchTimeoutMs, awaitingInputTimeoutMs }, (row) => {
+      void afterSweep(db, config, row, opts).catch((err) => console.error(`delegate: handling swept delegation ${row.id} failed`, err));
+    });
     if (failed > 0 || timedOut > 0) {
       console.info(`delegate: swept stale delegations (failed=${failed}, timed_out=${timedOut})`);
     }

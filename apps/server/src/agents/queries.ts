@@ -1,4 +1,4 @@
-import { and, asc, eq, ne } from "drizzle-orm";
+import { and, asc, eq, isNull, ne } from "drizzle-orm";
 import type { AgentAuthType } from "@hermano/shared";
 import type { EnvAgentConfig } from "../config.js";
 import type { DbClient } from "../db/client.js";
@@ -144,4 +144,19 @@ export function syncEnvAgent(db: DbClient, env: EnvAgentConfig | null): void {
         .run();
     }
   });
+}
+
+/**
+ * A startup warning when delegation rules exist but there is no default agent
+ * to send their alerts to (e.g. rules carried over from before A2A agents
+ * replaced Hermes profiles, whose migration drops every rule's agent). Null
+ * when all is well. Rules pinned to a specific agent still work, so only a
+ * rule without an agent counts.
+ */
+export function rulesWithoutAgentWarning(db: DbClient): string | null {
+  if (getDefaultAgent(db)) return null;
+  const orphaned = db.select({ name: delegationRules.name }).from(delegationRules).where(isNull(delegationRules.agentId)).all();
+  if (orphaned.length === 0) return null;
+  const names = orphaned.map((rule) => `"${rule.name}"`).join(", ");
+  return `${orphaned.length} delegation rule(s) (${names}) have no agent and no default agent is configured, so matching alerts will fail to dispatch — add an agent on the Settings page or set HERMANO_AGENT_URL`;
 }

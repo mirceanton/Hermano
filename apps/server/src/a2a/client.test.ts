@@ -1,3 +1,5 @@
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { A2aClient, A2aSendTimeoutError } from "./client.js";
 import { FakeA2aServer, type FakeA2aServerOptions } from "./fake-server.js";
@@ -72,6 +74,58 @@ describe("A2aClient", () => {
     for (const call of agent.calls) expect(call.headers["x-api-key"]).toBe("k-123");
   });
 
+  it("doesn't send its fixed headers to an interface advertised on another origin", async () => {
+    const other = await startAgent();
+    const agent = await startAgent({ token: "s3cret", interfaceUrl: `${other.agentCardUrl.replace("/.well-known/agent-card.json", "")}/a2a` });
+    const client = new A2aClient({ agentCardUrl: agent.agentCardUrl, headers: { Authorization: "Bearer s3cret", "X-Api-Key": "k-123" } });
+
+    // The card (same origin) needed the token to be served at all; the interface elsewhere must not see it.
+    await expect(client.sendMessage("hi", 2000)).resolves.toMatchObject({ taskId: expect.any(String) });
+
+    expect(agent.calls).toEqual([]);
+    expect(other.calls.length).toBeGreaterThan(0);
+    for (const call of other.calls) {
+      expect(call.headers["authorization"]).toBeUndefined();
+      expect(call.headers["x-api-key"]).toBeUndefined();
+      expect(call.headers["a2a-version"]).toMatch(/^1\./);
+    }
+  });
+
+  describe("redirects", () => {
+    const raw: Server[] = [];
+    afterEach(async () => {
+      await Promise.all(raw.splice(0).map((s) => new Promise((resolve) => s.close(resolve))));
+    });
+    async function listen(handler: (req: IncomingMessage, res: import("node:http").ServerResponse) => void): Promise<string> {
+      const server = createServer(handler);
+      raw.push(server);
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    }
+
+    it("keeps its headers through a same-origin redirect but drops them when redirected to another origin", async () => {
+      const seenElsewhere: Array<string | undefined> = [];
+      const elsewhere = await listen((req, res) => {
+        seenElsewhere.push(req.headers["x-api-key"] as string | undefined);
+        res.statusCode = 404;
+        res.end();
+      });
+      const seenOnOrigin: Array<string | undefined> = [];
+      const origin = await listen((req, res) => {
+        seenOnOrigin.push(req.headers["x-api-key"] as string | undefined);
+        res.statusCode = 302;
+        res.setHeader("location", req.url === "/card.json" ? "/moved.json" : `${elsewhere}/card.json`);
+        res.end();
+      });
+
+      const client = new A2aClient({ agentCardUrl: `${origin}/card.json`, headers: { "X-Api-Key": "k-123" } });
+      await expect(client.sendMessage("hi", 2000)).rejects.toThrow();
+
+      expect(seenOnOrigin).toEqual(["k-123", "k-123"]);
+      expect(seenElsewhere).toEqual([undefined]);
+    });
+  });
+
   it("reports a task that has already finished in the send response", async () => {
     const agent = await startAgent();
     agent.behavior = "already-complete";
@@ -88,6 +142,20 @@ describe("A2aClient", () => {
     agent.hangSend = true;
 
     await expect(new A2aClient({ agentCardUrl: agent.agentCardUrl }).sendMessage("hi", 100)).rejects.toBeInstanceOf(A2aSendTimeoutError);
+  });
+
+  it("fails a reply that isn't acknowledged with a reply-specific A2aSendTimeoutError", async () => {
+    const agent = await startAgent();
+    agent.behavior = "run-forever";
+    const client = new A2aClient({ agentCardUrl: agent.agentCardUrl });
+    const { taskId } = await client.sendMessage("hi", 2000);
+    agent.hangSend = true;
+
+    const error = await client.replyToTask(taskId, "m-1", "yes", 100).catch((e: unknown) => e);
+
+    expect(error).toBeInstanceOf(A2aSendTimeoutError);
+    expect((error as Error).message).toContain("reply");
+    expect((error as Error).message).not.toContain("non-blocking");
   });
 
   it("polls a task through to completion with the agent's last message", async () => {

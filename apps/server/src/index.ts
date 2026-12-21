@@ -1,5 +1,5 @@
 import { buildApp } from "./api/app.js";
-import { syncEnvAgent } from "./agents/queries.js";
+import { rulesWithoutAgentWarning, syncEnvAgent } from "./agents/queries.js";
 import { initOidcClient } from "./auth/oidc.js";
 import { loadConfig, type Config } from "./config.js";
 import { createDbClient } from "./db/client.js";
@@ -47,6 +47,8 @@ async function main(): Promise<void> {
       ? `default (env) agent enabled (agent card: ${config.envAgent.cardUrl})`
       : "no agent defined via environment (HERMANO_AGENT_URL unset) — manage agents on the Settings page",
   );
+  const agentWarning = rulesWithoutAgentWarning(db);
+  if (agentWarning) app.log.warn(agentWarning);
   app.log.info(
     config.alertmanager.baseUrl !== ""
       ? `Alertmanager reconciliation enabled (${config.alertmanager.baseUrl}, every ${config.alertmanager.reconcileIntervalMs}ms)`

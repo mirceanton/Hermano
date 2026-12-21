@@ -162,11 +162,14 @@ export function markDispatched(db: DbClient, alertId: number, taskId: string | n
 }
 
 /** Records that sending the message to the agent failed — a terminal outcome reached immediately, no dispatch ever happening. */
-export function markDispatchFailed(db: DbClient, alertId: number, reason: string): void {
-  db.update(delegations)
+export function markDispatchFailed(db: DbClient, alertId: number, reason: string, delegationId?: number): boolean {
+  const rows = db
+    .update(delegations)
     .set({ state: "finished", outcome: "dispatch_failed", summary: reason, completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "pending")))
-    .run();
+    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "pending"), ...(delegationId != null ? [eq(delegations.id, delegationId)] : [])))
+    .returning()
+    .all();
+  return rows.length > 0;
 }
 
 /** The states in which a delegation's task is live: it can still end, be cancelled or time out. */
@@ -254,17 +257,27 @@ export function delegationDeadline(delegation: DelegationRow, globals: Delegatio
  * was still live without an outcome for this alert — most likely because the
  * stale-delegation sweeper already resolved it first (a benign race), or
  * because the agent already reported one (see finishReportedDelegation).
+ * A tracker passes its own `delegationId` so that, outliving its delegation
+ * (cancelled, then retried), it can never close the alert's newer one.
  */
 export function recordDelegationOutcome(
   db: DbClient,
   alertId: number,
   outcome: DelegationOutcome,
   summary: string,
+  delegationId?: number,
 ): boolean {
   const rows = db
     .update(delegations)
     .set({ state: "finished", outcome, summary, completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), inArray(delegations.state, LIVE_STATES), isNull(delegations.outcome)))
+    .where(
+      and(
+        eq(delegations.alertId, alertId),
+        inArray(delegations.state, LIVE_STATES),
+        isNull(delegations.outcome),
+        ...(delegationId != null ? [eq(delegations.id, delegationId)] : []),
+      ),
+    )
     .returning()
     .all();
   return rows.length > 0;
@@ -275,11 +288,18 @@ export function recordDelegationOutcome(
  * over MCP, once its task has ended. The reported outcome and summary stand:
  * Hermano only closes the delegation. Returns false if no such row was running.
  */
-export function finishReportedDelegation(db: DbClient, alertId: number): boolean {
+export function finishReportedDelegation(db: DbClient, alertId: number, delegationId?: number): boolean {
   const rows = db
     .update(delegations)
     .set({ state: "finished", completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), inArray(delegations.state, LIVE_STATES), isNotNull(delegations.outcome)))
+    .where(
+      and(
+        eq(delegations.alertId, alertId),
+        inArray(delegations.state, LIVE_STATES),
+        isNotNull(delegations.outcome),
+        ...(delegationId != null ? [eq(delegations.id, delegationId)] : []),
+      ),
+    )
     .returning()
     .all();
   return rows.length > 0;
@@ -360,12 +380,12 @@ export function cancelRunningDelegation(db: DbClient, alertId: number, summary: 
 }
 
 /** Cancels the alert's delegation if it's waiting for input — what happens when the alert resolves first. A running delegation is left alone. Returns the cancelled row, or null if none was waiting. */
-export function cancelAwaitingDelegation(db: DbClient, alertId: number, summary: string): DelegationRow | null {
+export function cancelAwaitingDelegation(db: DbClient, alertId: number, summary: string, delegationId?: number): DelegationRow | null {
   return (
     db
       .update(delegations)
       .set({ state: "finished", ...unlessReported("cancelled", summary), completedAt: new Date() })
-      .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "awaiting_input")))
+      .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "awaiting_input"), ...(delegationId != null ? [eq(delegations.id, delegationId)] : [])))
       .returning()
       .get() ?? null
   );
@@ -418,7 +438,13 @@ function snapshotTimeout(key: "dispatchTimeoutMs" | "awaitingInputTimeoutMs", gl
  * task finishes. A delegation's own timeouts (from its rule snapshot) win over
  * the global ones given here.
  */
-export function sweepStaleDelegations(db: DbClient, pendingGraceMs: number, timeouts: DelegationTimeouts): { failed: number; timedOut: number } {
+export function sweepStaleDelegations(
+  db: DbClient,
+  pendingGraceMs: number,
+  timeouts: DelegationTimeouts,
+  /** Called for every delegation the sweep finished, so the caller can notify and cancel the task. */
+  onSwept?: (row: DelegationRow) => void,
+): { failed: number; timedOut: number } {
   const now = new Date();
 
   const failedRows = db
@@ -436,7 +462,7 @@ export function sweepStaleDelegations(db: DbClient, pendingGraceMs: number, time
   // Time spent awaiting input doesn't count towards the dispatch timeout.
   const timedOutRows = db
     .update(delegations)
-    .set({ state: "finished", ...unlessReported("timed_out", null), completedAt: now })
+    .set({ state: "finished", ...unlessReported("timed_out", "gave up waiting for the agent's task to finish"), completedAt: now })
     .where(
       and(
         eq(delegations.state, "running"),
@@ -457,6 +483,8 @@ export function sweepStaleDelegations(db: DbClient, pendingGraceMs: number, time
     )
     .returning()
     .all();
+
+  for (const row of [...failedRows, ...timedOutRows, ...awaitingTimedOutRows]) onSwept?.(row);
 
   return { failed: failedRows.length, timedOut: timedOutRows.length + awaitingTimedOutRows.length };
 }

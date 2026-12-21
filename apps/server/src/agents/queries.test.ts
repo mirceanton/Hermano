@@ -12,6 +12,7 @@ import {
   listAgents,
   NO_AUTH,
   resolveAgent,
+  rulesWithoutAgentWarning,
   ruleNamesUsingAgent,
   setDefaultAgent,
   syncEnvAgent,
@@ -205,5 +206,24 @@ describe("syncEnvAgent", () => {
     const mine = newAgent(db, "mine");
     syncEnvAgent(db, null);
     expect(getDefaultAgent(db)?.id).toBe(mine.id);
+  });
+});
+
+describe("rulesWithoutAgentWarning", () => {
+  const rule = (db: ReturnType<typeof createTestDb>, name: string, agentId: number | null = null) =>
+    createRule(db, { name, matchers: {}, enabled: true, agentId });
+
+  it("warns, naming the rules, when rules exist but there is no default agent", () => {
+    const db = createTestDb();
+    rule(db, "restarts");
+    expect(rulesWithoutAgentWarning(db)).toContain('"restarts"');
+  });
+
+  it("stays quiet with no rules, or with a default agent", () => {
+    const db = createTestDb();
+    expect(rulesWithoutAgentWarning(db)).toBeNull();
+    rule(db, "restarts");
+    newAgent(db, "sre-bot");
+    expect(rulesWithoutAgentWarning(db)).toBeNull();
   });
 });

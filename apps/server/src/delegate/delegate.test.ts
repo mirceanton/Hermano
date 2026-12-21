@@ -28,7 +28,10 @@ import {
   DelegationNotRunningError,
   getDelegation,
   getLatestDelegation,
+  cancelRunningDelegation,
+  enableYolo,
   markDispatched,
+  markResumed,
   NoCancellableDelegationError,
   NoPendingRequestError,
   NotAwaitingInputError,
@@ -282,7 +285,8 @@ describe("dispatch", () => {
 
     const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
     expect(latest.summary).toBeTruthy();
-    expect(onOutcome).not.toHaveBeenCalled();
+    expect(onOutcome).toHaveBeenCalledOnce();
+    expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "dispatch_failed", latest.summary);
   });
 
   it("fails as dispatch_failed, saying non-blocking send isn't supported, when the send doesn't return a task in time", async () => {
@@ -296,6 +300,34 @@ describe("dispatch", () => {
     const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
     expect(latest.summary).toContain("non-blocking send");
     expect(latest.runId).toBeNull();
+  });
+
+  it("doesn't let a tracker that outlived its delegation close the alert's newer delegation", async () => {
+    const agent = await startAgent();
+    agent.workMs = 150;
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+    const onOutcome = vi.fn();
+
+    dispatch(db, clientFor(agent), [alert], { ...FAST, onOutcome });
+    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("running"), { timeout: 2000, interval: 5 });
+    const old = getLatestDelegation(db, alert.id)!;
+    // The operator cancels and retries: a newer delegation of the same alert is now running.
+    cancelRunningDelegation(db, alert.id, "cancelled by user");
+    const now = new Date(Date.now() + 1000);
+    const newer = db
+      .insert(delegations)
+      .values({ alertId: alert.id, ruleSnapshot: { name: "manual" }, state: "running", runId: "newer-task", delegatedAt: now, dispatchedAt: now, createdAt: now })
+      .returning()
+      .get();
+
+    // The old task ends and its tracker reports back.
+    await vi.waitFor(() => expect(agent.callsTo("GetTask")).toBeGreaterThan(0), { timeout: 2000 });
+    await new Promise((resolve) => setTimeout(resolve, 400));
+
+    expect(getDelegation(db, newer.id)).toMatchObject({ state: "running", outcome: null });
+    expect(getDelegation(db, old.id)).toMatchObject({ outcome: "cancelled" });
+    expect(onOutcome).not.toHaveBeenCalled();
   });
 
   it("marks timed_out, cancels the task and invokes onOutcome once the dispatch deadline passes", async () => {
@@ -467,6 +499,45 @@ describe("startSweeper", () => {
     } finally {
       stop();
     }
+  });
+});
+
+describe("startSweeper outcomes", () => {
+  it("notifies the timed_out outcome once and cancels the task on the agent", async () => {
+    const db = createTestDb();
+    const now = new Date();
+    const alert = db
+      .insert(alerts)
+      .values({ fingerprint: "fp1", alertName: "TestAlert", severity: "critical", labels: {}, annotations: {}, generatorUrl: "", startsAt: now, createdAt: now, updatedAt: now })
+      .returning()
+      .get();
+    db.insert(delegations)
+      .values({
+        alertId: alert.id,
+        ruleSnapshot: { name: "manual" },
+        state: "running",
+        runId: "run-1",
+        delegatedAt: new Date(now.getTime() - 3_600_000),
+        dispatchedAt: new Date(now.getTime() - 3_600_000),
+        createdAt: now,
+      })
+      .run();
+    const cancelTask = vi.fn(async () => {});
+    const onOutcome = vi.fn();
+    const client = { cancelTask } as unknown as A2aClientLike;
+
+    const config = loadConfig({ ...BASE_ENV, HERMANO_DISPATCH_TIMEOUT_MS: "60000" });
+    const stop = startSweeper(db, config, { pendingGraceMs: 60_000, intervalMs: 20, clientFor: () => client, onOutcome });
+    try {
+      await waitForOutcome(db, alert.id, "timed_out");
+      await vi.waitFor(() => expect(cancelTask).toHaveBeenCalledWith("run-1"), { timeout: 2000 });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      stop();
+    }
+    expect(onOutcome).toHaveBeenCalledOnce();
+    expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "timed_out", expect.any(String));
+    expect(cancelTask).toHaveBeenCalledOnce();
   });
 });
 
@@ -1114,17 +1185,28 @@ describe("yolo mode", () => {
     expect(agent.received).toHaveLength(1);
   });
 
-  it("falls back to a human when the automatic approval can't be delivered", async () => {
+  it("falls back to a human when the automatic approval can't be delivered, and retries it on a later poll", async () => {
     const { agent, db, alert, onAwaitingInput } = await dispatchWith("tool-approval", { yoloBy: "Ada" });
     agent.rejectNextDecision = "nope";
 
-    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
+    await vi.waitFor(() => expect(onAwaitingInput).toHaveBeenCalledOnce(), { timeout: 2000, interval: 5 });
+    // The failed attempt doesn't block the next one: the same question is approved once the agent accepts it.
+    const delegation = await waitForOutcome(db, alert.id, "unreported");
+    expect(approvals(db, delegation.id)).toMatchObject([{ author: "auto-approve (turned on by Ada)" }]);
     expect(onAwaitingInput).toHaveBeenCalledOnce();
+  });
+
+  it("approves a tool approval once, however often it is polled while the approval is on its way", async () => {
+    const { agent, db, alert } = await dispatchWith("tool-approval", { yoloBy: "Ada" }, { pollIntervalMs: 1 });
+
+    await waitForOutcome(db, alert.id, "unreported");
+    expect(agent.received.filter((m) => m.hitl)).toHaveLength(1);
   });
 
   describe("approveAllRemaining", () => {
     it("approves the pending request as the user and turns yolo on for the rest of the run", async () => {
-      const { agent, db, alert } = await dispatchWith("tool-approval");
+      // A slow poll keeps the tracker from approving it first.
+      const { agent, db, alert } = await dispatchWith("tool-approval", {}, { pollIntervalMs: 60_000 });
       await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
       const delegation = getLatestDelegation(db, alert.id)!;
 
@@ -1133,6 +1215,29 @@ describe("yolo mode", () => {
       expect(agent.received.at(-1)).toMatchObject({ hitl: { type: "tool_approval_response", approvals: [{ id: "approval-1", approved: true }] } });
       expect(approvals(db, delegation.id)).toMatchObject([{ author: "Ada" }]);
       expect(getDelegation(db, delegation.id)).toMatchObject({ yoloBy: "Ada" });
+    });
+
+    it("approves the pending request even when the delegation shows as running", async () => {
+      // A slow poll keeps the tracker out of the way: it's approveAllRemaining that has to approve.
+      const { agent, db, alert } = await dispatchWith("tool-approval", {}, { pollIntervalMs: 60_000 });
+      await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
+      const delegation = getLatestDelegation(db, alert.id)!;
+      markResumed(db, delegation.id);
+
+      await approveAllRemaining(db, clientFor(agent), delegation.id, "Ada");
+
+      expect(agent.received.at(-1)).toMatchObject({ hitl: { type: "tool_approval_response" } });
+      expect(approvals(db, delegation.id)).toMatchObject([{ author: "Ada" }]);
+    });
+
+    it("has the tracker approve a request it already saw once yolo is turned on", async () => {
+      const { db, alert } = await dispatchWith("tool-approval");
+      await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
+
+      enableYolo(db, getLatestDelegation(db, alert.id)!.id, "Ada");
+
+      const delegation = await waitForOutcome(db, alert.id, "unreported");
+      expect(approvals(db, delegation.id)).toMatchObject([{ author: "auto-approve (turned on by Ada)" }]);
     });
 
     it("turns yolo on without approving when the agent is waiting on a question", async () => {

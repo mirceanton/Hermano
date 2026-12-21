@@ -44,6 +44,8 @@ export interface FakeA2aServerOptions {
   token?: string;
   /** Advertise Kagent's human-in-the-loop extension on the agent card. Default true. */
   hitl?: boolean;
+  /** The URL the agent card advertises for the JSON-RPC interface, instead of this server's own `/a2a`: an agent whose interface lives on another origin. */
+  interfaceUrl?: string;
 }
 
 /** One message the fake agent says while working, as an agent runtime like Kagent would structure it. */
@@ -156,7 +158,7 @@ export class FakeA2aServer {
     return {
       name: "fake-agent",
       description: "A scripted A2A agent for tests",
-      supportedInterfaces: [{ url: `${this.baseUrl}/a2a`, protocolBinding: "JSONRPC", tenant: "", protocolVersion: "1.0" }],
+      supportedInterfaces: [{ url: this.options.interfaceUrl ?? `${this.baseUrl}/a2a`, protocolBinding: "JSONRPC", tenant: "", protocolVersion: "1.0" }],
       provider: undefined,
       version: "1.0.0",
       capabilities: {

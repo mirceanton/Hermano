@@ -8,6 +8,8 @@ import { HITL_EXTENSION_HEADER, HITL_EXTENSION_URI, readHitlRequest, type HitlRe
 const AGENT_CARD_TIMEOUT_MS = 10_000;
 /** Bounds each GetTask / CancelTask call. */
 const REQUEST_TIMEOUT_MS = 10_000;
+/** How many redirects one request follows before giving up. */
+const MAX_REDIRECTS = 5;
 
 /** The A2A task states Hermano distinguishes; anything the SDK reports that isn't one of these is "unknown". */
 export type A2aTaskState =
@@ -50,9 +52,15 @@ export interface A2aTaskSnapshot {
 
 /** Thrown when the agent didn't answer a send within the accept timeout. */
 export class A2aSendTimeoutError extends Error {
-  constructor(public readonly timeoutMs: number) {
+  constructor(
+    public readonly timeoutMs: number,
+    /** A reply continues an existing task, so the agent evidently handled a non-blocking send before: what's wrong with it is something else. */
+    public readonly isReply = false,
+  ) {
     super(
-      `agent did not return a task within ${Math.round(timeoutMs / 1000)}s; it probably does not support non-blocking send (returnImmediately)`,
+      isReply
+        ? `agent did not acknowledge the reply within ${Math.round(timeoutMs / 1000)}s`
+        : `agent did not return a task within ${Math.round(timeoutMs / 1000)}s; it probably does not support non-blocking send (returnImmediately)`,
     );
     this.name = "A2aSendTimeoutError";
   }
@@ -95,15 +103,41 @@ export class A2aClient implements A2aClientLike {
     this.headers = config.headers ?? {};
   }
 
-  /** The SDK's `fetch` with the agent's fixed headers added to every request. */
+  /**
+   * The SDK's `fetch` with the agent's fixed headers (credentials) added only to requests
+   * for the agent card's own origin: the card may advertise an interface on another origin,
+   * which must not receive them. Redirects are followed by hand so each hop is judged the same way.
+   */
   private authenticatedFetch(): typeof fetch {
     const fixedHeaders = this.headers;
+    const cardOrigin = new URL(this.agentCardUrl).origin;
     return async (input, init) => {
-      const headers = new Headers(init?.headers);
-      for (const [name, value] of Object.entries(fixedHeaders)) headers.set(name, value);
+      let url = input instanceof Request ? input.url : String(input);
+      let method = init?.method ?? (input instanceof Request ? input.method : "GET");
+      let body = init?.body ?? (input instanceof Request ? input.body : undefined);
+      const base = new Headers(input instanceof Request ? input.headers : undefined);
+      new Headers(init?.headers).forEach((value, name) => base.set(name, value));
       // The extension has to be active on the call that makes the agent ask: a request made without it is only prose, which can't be answered in kind.
-      if (this.hitlEnabled) headers.set(HITL_EXTENSION_HEADER, HITL_EXTENSION_URI);
-      return fetch(input, { ...init, headers });
+      if (this.hitlEnabled) base.set(HITL_EXTENSION_HEADER, HITL_EXTENSION_URI);
+
+      for (let hop = 0; ; hop++) {
+        const headers = new Headers(base);
+        if (new URL(url).origin === cardOrigin) {
+          for (const [name, value] of Object.entries(fixedHeaders)) headers.set(name, value);
+        }
+        const response = await fetch(url, { ...init, method, body, headers, redirect: "manual", ...(body ? { duplex: "half" } : {}) } as RequestInit);
+        const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
+        if (!location) return response;
+        if (hop >= MAX_REDIRECTS) throw new Error(`too many redirects fetching ${url}`);
+        await response.body?.cancel();
+        url = new URL(location, url).href;
+        // As fetch itself does: 303, and 301/302 after a POST, continue as a body-less GET.
+        if (response.status === 303 || ((response.status === 301 || response.status === 302) && method === "POST")) {
+          method = "GET";
+          body = undefined;
+          base.delete("content-type");
+        }
+      }
     };
   }
 
@@ -152,10 +186,10 @@ export class A2aClient implements A2aClientLike {
   async replyToTask(taskId: string, messageId: string, text: string, acceptTimeoutMs: number, hitl?: HitlResponse["payload"]): Promise<A2aTaskSnapshot> {
     const client = await this.client();
     const task = await client.getTask({ tenant: "", id: taskId }, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-    return this.send(userMessage(messageId, task.contextId, taskId, text, hitl), acceptTimeoutMs);
+    return this.send(userMessage(messageId, task.contextId, taskId, text, hitl), acceptTimeoutMs, true);
   }
 
-  private async send(sent: Message, acceptTimeoutMs: number): Promise<A2aTaskSnapshot> {
+  private async send(sent: Message, acceptTimeoutMs: number, isReply = false): Promise<A2aTaskSnapshot> {
     const client = await this.client();
     const signal = AbortSignal.timeout(acceptTimeoutMs);
     try {
@@ -172,7 +206,7 @@ export class A2aClient implements A2aClientLike {
       // The agent may not echo the message back yet; Hermano's own copy of it always leads the conversation.
       return { ...snapshot, history: [historyMessageOf(sent), ...snapshot.history.filter((m) => m.messageId !== sent.messageId)] };
     } catch (err) {
-      if (signal.aborted) throw new A2aSendTimeoutError(acceptTimeoutMs);
+      if (signal.aborted) throw new A2aSendTimeoutError(acceptTimeoutMs, isReply);
       throw err;
     }
   }
