@@ -68,7 +68,7 @@ export const hermesProfiles = sqliteTable("hermes_profiles", {
   // that would send one deployment's credential to a different URL.
   apiKey: text("api_key"),
   /** When true, this profile inherits its URL and API key from the global
-   *  Hermes Agent setting (env var HERMANO_HERMES_AGENT_URL or the Settings
+   *  Hermes Agent setting (env var HERMANO_AGENT_URL or the Settings
    *  page) rather than using its own url/apiKey columns. Defaults to false
    *  for backward compatibility; profiles created before this field existed
    *  have it set to 0 by the migration. */

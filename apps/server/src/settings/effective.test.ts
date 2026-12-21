@@ -25,7 +25,7 @@ describe("effectiveHermesConfig", () => {
   });
 
   it("prefers the env var over a DB value when both are set", () => {
-    const config = loadConfig({ ...BASE_ENV, HERMANO_HERMES_AGENT_URL: "http://env-configured:8642" });
+    const config = loadConfig({ ...BASE_ENV, HERMANO_AGENT_URL: "http://env-configured:8642" });
     const db = createTestDb();
     updateSettingsRow(db, { hermesAgentUrl: "http://db-configured:8642" });
 

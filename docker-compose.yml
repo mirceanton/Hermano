@@ -12,10 +12,10 @@ services:
       # unset to accept any request, since Alertmanager can't do OIDC.
       # HERMANO_WEBHOOK_SHARED_SECRET: changeme
 
-      # Hermes' Runs API — leave HERMANO_HERMES_AGENT_URL unset to disable
+      # Hermes' Runs API — leave HERMANO_AGENT_URL unset to disable
       # dispatch entirely (alerts still get tracked, never forwarded).
-      # HERMANO_HERMES_AGENT_URL: http://hermes-api.ai.svc.cluster.local:8642
-      # HERMANO_HERMES_AGENT_API_KEY: changeme
+      # HERMANO_AGENT_URL: http://hermes-api.ai.svc.cluster.local:8642
+      # HERMANO_AGENT_TOKEN: changeme
 
       # Alertmanager's read API — leave unset to rely solely on webhook
       # delivery for resolving alerts. When set, Hermano periodically

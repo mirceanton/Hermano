@@ -51,10 +51,10 @@ describe("loadConfig", () => {
       ...BASE_ENV,
       HERMANO_PORT: "5050",
       HERMANO_WEBHOOK_SHARED_SECRET: "shh",
-      HERMANO_HERMES_AGENT_URL: "http://hermes.internal:8642",
-      HERMANO_HERMES_AGENT_API_KEY: "key123",
-      HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "60000",
-      HERMANO_HERMES_POLL_INTERVAL_MS: "1000",
+      HERMANO_AGENT_URL: "http://hermes.internal:8642",
+      HERMANO_AGENT_TOKEN: "key123",
+      HERMANO_DISPATCH_TIMEOUT_MS: "60000",
+      HERMANO_POLL_INTERVAL_MS: "1000",
       HERMANO_PUSHOVER_API_TOKEN: "app-token",
       HERMANO_PUSHOVER_USER_KEY: "user-key",
       HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED: "true",
@@ -198,5 +198,29 @@ describe("loadConfig", () => {
         OIDC_CLIENT_SECRET: "secret",
       }),
     ).toThrow(/SESSION_SECRET is required/);
+  });
+
+  describe("removed HERMANO_HERMES_* variables", () => {
+    it("refuses to start and names each leftover with its replacement", () => {
+      expect(() =>
+        loadConfig({
+          ...BASE_ENV,
+          HERMANO_HERMES_AGENT_URL: "http://hermes:8642",
+          HERMANO_HERMES_AGENT_API_KEY: "key",
+          HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "60000",
+          HERMANO_HERMES_POLL_INTERVAL_MS: "1000",
+        }),
+      ).toThrow(
+        /HERMANO_HERMES_AGENT_API_KEY was renamed to HERMANO_AGENT_TOKEN[\s\S]*HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS was renamed to HERMANO_DISPATCH_TIMEOUT_MS[\s\S]*HERMANO_HERMES_AGENT_URL was renamed to HERMANO_AGENT_URL[\s\S]*HERMANO_HERMES_POLL_INTERVAL_MS was renamed to HERMANO_POLL_INTERVAL_MS/,
+      );
+    });
+
+    it("rejects any other HERMANO_HERMES_* variable too", () => {
+      expect(() => loadConfig({ ...BASE_ENV, HERMANO_HERMES_FOO: "x" })).toThrow(/HERMANO_HERMES_FOO is no longer supported/);
+    });
+
+    it("does not treat the old names as aliases", () => {
+      expect(() => loadConfig({ ...BASE_ENV, HERMANO_HERMES_AGENT_URL: "http://hermes:8642" })).toThrow();
+    });
   });
 });
