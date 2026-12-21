@@ -1,4 +1,4 @@
-import { and, count, desc, eq, isNotNull, isNull, ne } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
 import type {
   AlertDetail,
   AlertListItem,
@@ -9,7 +9,7 @@ import type {
   TimelineEvent,
 } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
-import { alerts, type AlertRow, type AlertTriggerRow, type DelegationRow } from "../db/schema.js";
+import { alerts, delegationEntries, type AlertRow, type AlertTriggerRow, type DelegationEntryRow, type DelegationRow } from "../db/schema.js";
 import { getAlertTriggers, getDelegationsForAlert, getLatestDelegation } from "../delegate/queries.js";
 
 export const HISTORY_PAGE_SIZE = 25;
@@ -21,15 +21,17 @@ export function toDelegation(d: DelegationRow): Delegation {
     triggerId: d.triggerId,
     ruleId: d.ruleId,
     rule: d.ruleSnapshot,
-    status: d.status,
+    yolo: d.ruleSnapshot.yolo === true || d.yoloBy != null,
+    state: d.state,
+    outcome: d.outcome,
     runId: d.runId,
     delegatedAt: d.delegatedAt.getTime(),
     dispatchedAt: d.dispatchedAt ? d.dispatchedAt.getTime() : null,
     completedAt: d.completedAt ? d.completedAt.getTime() : null,
     summary: d.summary,
-    inputTokens: d.inputTokens,
-    outputTokens: d.outputTokens,
-    totalTokens: d.totalTokens,
+    rootCause: d.rootCause,
+    actionsTaken: d.actionsTaken,
+    followUp: d.followUp,
     createdAt: d.createdAt.getTime(),
   };
 }
@@ -37,16 +39,14 @@ export function toDelegation(d: DelegationRow): Delegation {
 function toLatestDelegationSummary(d: DelegationRow): LatestDelegationSummary {
   return {
     id: d.id,
-    status: d.status,
+    state: d.state,
+    outcome: d.outcome,
     ruleName: d.ruleSnapshot.name,
     summary: d.summary,
     runId: d.runId,
     delegatedAt: d.delegatedAt.getTime(),
     dispatchedAt: d.dispatchedAt ? d.dispatchedAt.getTime() : null,
     completedAt: d.completedAt ? d.completedAt.getTime() : null,
-    inputTokens: d.inputTokens,
-    outputTokens: d.outputTokens,
-    totalTokens: d.totalTokens,
   };
 }
 
@@ -100,7 +100,8 @@ function getRelatedEpisodes(db: DbClient, alert: AlertRow): RelatedEpisode[] {
       startsAt: row.startsAt.getTime(),
       resolvedAt: row.resolvedAt ? row.resolvedAt.getTime() : null,
       timesFired: getAlertTriggers(db, row.id).length,
-      latestDelegationStatus: latest ? latest.status : null,
+      latestDelegationState: latest ? latest.state : null,
+      latestDelegationOutcome: latest ? latest.outcome : null,
     };
   });
 }
@@ -126,7 +127,7 @@ export function listResolvedAlerts(db: DbClient, page: number): { data: AlertLis
 }
 
 /** Merges an alert's firing history with its delegation lifecycle events into one chronological list. */
-function buildTimeline(triggers: AlertTriggerRow[], delegations: DelegationRow[]): TimelineEvent[] {
+function buildTimeline(triggers: AlertTriggerRow[], delegations: DelegationRow[], replies: DelegationEntryRow[]): TimelineEvent[] {
   const events: TimelineEvent[] = [];
 
   triggers.forEach((t, i) => {
@@ -135,34 +136,31 @@ function buildTimeline(triggers: AlertTriggerRow[], delegations: DelegationRow[]
 
   for (const d of delegations) {
     const rule = d.ruleSnapshot.name === "manual" ? "a manual delegation" : d.ruleSnapshot.name;
-    const profile = d.ruleSnapshot.profile ? ` → ${d.ruleSnapshot.profile}` : "";
-    if (d.delegatedAt) events.push({ at: d.delegatedAt.getTime(), label: `Delegated to ${rule}${profile}` });
-    if (d.dispatchedAt) events.push({ at: d.dispatchedAt.getTime(), label: "Dispatched to Hermes" });
-    if (d.completedAt) events.push({ at: d.completedAt.getTime(), label: `Agent ${delegationLabel(d.status)}` });
+    const agentName = d.ruleSnapshot.agent ?? d.ruleSnapshot.profile;
+    const agent = agentName ? ` → ${agentName}` : "";
+    if (d.delegatedAt) events.push({ at: d.delegatedAt.getTime(), label: `Delegated to ${rule}${agent}` });
+    if (d.dispatchedAt) events.push({ at: d.dispatchedAt.getTime(), label: "Dispatched to agent" });
+    if (d.completedAt) events.push({ at: d.completedAt.getTime(), label: `Agent ${delegationLabel(d.outcome)}` });
+  }
+
+  for (const reply of replies) {
+    events.push({ at: reply.at.getTime(), label: `Reply to the agent from ${reply.author ?? "unknown"}` });
   }
 
   return events.sort((a, b) => a.at - b.at);
 }
 
-function delegationLabel(status: DelegationRow["status"]): string {
-  switch (status) {
-    case "pending":
-      return "pending";
-    case "dispatched":
-      return "dispatched";
-    case "completed":
-      return "completed";
-    case "failed":
-      return "failed";
-    case "timed_out":
-      return "timed out";
-    case "cancelled":
-      return "cancelled";
-  }
+function delegationLabel(outcome: DelegationRow["outcome"]): string {
+  return outcome ? outcome.replaceAll("_", " ") : "finished";
 }
 
 export function getAlertById(db: DbClient, id: number): AlertRow | null {
   return db.select().from(alerts).where(eq(alerts.id, id)).get() ?? null;
+}
+
+/** The most recently updated alert, firing or resolved. */
+export function getLatestAlert(db: DbClient): AlertRow | null {
+  return db.select().from(alerts).orderBy(desc(alerts.updatedAt), desc(alerts.id)).limit(1).get() ?? null;
 }
 
 export function getAlertDetail(db: DbClient, id: number): AlertDetail | null {
@@ -171,12 +169,19 @@ export function getAlertDetail(db: DbClient, id: number): AlertDetail | null {
 
   const triggers = getAlertTriggers(db, alert.id);
   const delegationRows = getDelegationsForAlert(db, alert.id);
+  const replies = delegationRows.length
+    ? db
+        .select()
+        .from(delegationEntries)
+        .where(and(inArray(delegationEntries.delegationId, delegationRows.map((d) => d.id)), eq(delegationEntries.kind, "reply")))
+        .all()
+    : [];
 
   return {
     ...toAlertListItem(db, alert),
     triggers: triggers.map(toAlertTrigger),
     delegations: delegationRows.map(toDelegation),
-    timeline: buildTimeline(triggers, delegationRows),
+    timeline: buildTimeline(triggers, delegationRows, replies),
     relatedEpisodes: getRelatedEpisodes(db, alert),
   };
 }

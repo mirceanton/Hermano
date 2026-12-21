@@ -1,11 +1,11 @@
 import { and, count, desc, eq, isNull } from "drizzle-orm";
+import { resolveAgent } from "../agents/queries.js";
 import type { DbClient } from "../db/client.js";
 import {
   alertTriggers,
   alerts,
   delegationRules,
   delegations,
-  hermesProfiles,
   type AlertRow,
   type DelegationRow,
 } from "../db/schema.js";
@@ -19,7 +19,7 @@ export interface IngestResult {
   /**
    * Every alert that just matched a delegation rule for the first time (a
    * pending Delegation row was created). The caller is responsible for
-   * actually dispatching these to Hermes (an HTTP call, which does not
+   * actually dispatching these to the agent (an HTTP call, which does not
    * belong inside this function's DB transactions) and recording the
    * outcome.
    */
@@ -28,7 +28,9 @@ export interface IngestResult {
   newlyUnmanaged: AlertRow[];
   /** Resolved episodes that were never delegated at all (matches AlertManager's own resolved notification for anything not covered by a rule). */
   resolvedUnmanaged: AlertRow[];
-  /** Alerts that fired again after previously being marked "completed" by Hermes — the fix likely didn't hold. */
+  /** Active episodes this payload just resolved (not ones first seen already resolved) — anything waiting on a human for them is moot. */
+  resolvedAlerts: AlertRow[];
+  /** Alerts that fired again after the agent resolved or mitigated them — the fix likely didn't hold. */
   recurrences: AlertRow[];
 }
 
@@ -41,7 +43,7 @@ type IngestTx = Parameters<Parameters<DbClient["transaction"]>[0]>[0];
  * deduplicated by fingerprint among currently-active episodes (each
  * notification also logs an alert_triggers row instead of just
  * incrementing a counter), and resolved alerts are marked resolved in
- * place. Dispatching newly-pending alerts to Hermes, and pushing any
+ * place. Dispatching newly-pending alerts to the agent, and pushing any
  * Pushover notifications, is deliberately not done here — see
  * IngestResult's newlyPending/newlyUnmanaged/resolvedUnmanaged/recurrences.
  */
@@ -53,6 +55,7 @@ export function processWebhook(db: DbClient, payload: WebhookPayload): IngestRes
     newlyPending: [],
     newlyUnmanaged: [],
     resolvedUnmanaged: [],
+    resolvedAlerts: [],
     recurrences: [],
   };
 
@@ -74,8 +77,9 @@ export function processWebhook(db: DbClient, payload: WebhookPayload): IngestRes
         if (newlyUnmanaged) result.newlyUnmanaged.push(alert);
         if (recurrence) result.recurrences.push(alert);
       } else if (wa.status === "resolved") {
-        const { resolvedUnmanaged } = applyResolved(tx, wa);
+        const { resolvedUnmanaged, resolvedAlert } = applyResolved(tx, wa);
         result.resolved++;
+        if (resolvedAlert) result.resolvedAlerts.push(resolvedAlert);
         if (resolvedUnmanaged) result.resolvedUnmanaged.push(resolvedUnmanaged);
       } else {
         console.warn("ingest: unknown alert status", wa.status, wa.fingerprint);
@@ -171,19 +175,25 @@ function applyFiring(
     const rule = matchRule(labels, enabledRules);
     if (rule) {
       matchedRule = true;
-      // The rule's profile is frozen onto the delegation (by id for routing,
-      // by name for display) so a later edit to the rule or profile can't
-      // change where an already-created delegation goes.
-      const profile =
-        rule.profileId == null ? undefined : tx.select().from(hermesProfiles).where(eq(hermesProfiles.id, rule.profileId)).get();
+      // The agent is frozen onto the delegation (by id for routing, by name
+      // for display) so a later edit to the rule, or to which agent is the
+      // default, can't change where an already-created delegation goes.
+      const agent = resolveAgent(tx, rule.agentId);
       tx.insert(delegations)
         .values({
           alertId: alert.id,
           triggerId: trigger.id,
           ruleId: rule.id,
-          profileId: profile?.id ?? null,
-          ruleSnapshot: { name: rule.name, matchers: rule.matchers, ...(profile && { profile: profile.name }) },
-          status: "pending",
+          agentId: agent?.id ?? null,
+          ruleSnapshot: {
+            name: rule.name,
+            matchers: rule.matchers,
+            ...(agent && { agent: agent.name }),
+            ...(rule.yolo && { yolo: true }),
+            ...(rule.dispatchTimeoutMs != null && { dispatchTimeoutMs: rule.dispatchTimeoutMs }),
+            ...(rule.awaitingInputTimeoutMs != null && { awaitingInputTimeoutMs: rule.awaitingInputTimeoutMs }),
+          },
+          state: "pending",
           delegatedAt: now,
           createdAt: now,
         })
@@ -196,20 +206,20 @@ function applyFiring(
 
   // Recurrence: this firing notification arrives even though the most
   // relevant prior delegation (this episode's own, if it's still active
-  // and already resolved by Hermes; otherwise the immediately-preceding
-  // episode's, if this is a brand-new one) already reads "completed" —
+  // and already resolved or mitigated by the agent; otherwise the immediately-preceding
+  // episode's, if this is a brand-new one) already reads "resolved" or "mitigated" —
   // the fix apparently didn't hold.
   const relevantPriorDelegation = created
     ? priorEpisode
       ? getLatestDelegationTx(tx, priorEpisode.id)
       : undefined
     : getLatestDelegationTx(tx, alert.id);
-  const recurrence = relevantPriorDelegation?.status === "completed";
+  const recurrence = relevantPriorDelegation?.outcome === "resolved" || relevantPriorDelegation?.outcome === "mitigated";
 
   return { alert, created, newlyPending, newlyUnmanaged, recurrence };
 }
 
-function applyResolved(tx: IngestTx, wa: WebhookAlert): { resolvedUnmanaged: AlertRow | null } {
+function applyResolved(tx: IngestTx, wa: WebhookAlert): { resolvedUnmanaged: AlertRow | null; resolvedAlert: AlertRow | null } {
   const now = new Date();
   const labels = wa.labels;
   const annotations = wa.annotations;
@@ -237,7 +247,7 @@ function applyResolved(tx: IngestTx, wa: WebhookAlert): { resolvedUnmanaged: Ale
         updatedAt: now,
       })
       .run();
-    return { resolvedUnmanaged: null };
+    return { resolvedUnmanaged: null, resolvedAlert: null };
   }
 
   const { value: delegationCount } = tx
@@ -253,5 +263,5 @@ function applyResolved(tx: IngestTx, wa: WebhookAlert): { resolvedUnmanaged: Ale
     .where(eq(alerts.id, existing.id))
     .run();
 
-  return { resolvedUnmanaged: delegationCount === 0 ? existing : null };
+  return { resolvedUnmanaged: delegationCount === 0 ? existing : null, resolvedAlert: existing };
 }

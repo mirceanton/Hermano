@@ -11,7 +11,7 @@ import {
   markManualDelegation,
   recordDelegationOutcome,
 } from "../delegate/queries.js";
-import { createProfile } from "../profiles/queries.js";
+import { createAgent, NO_AUTH } from "../agents/queries.js";
 import { createRule } from "../rules/queries.js";
 import { processWebhook } from "./ingest.js";
 import type { WebhookPayload } from "./payload.js";
@@ -158,7 +158,7 @@ describe("processWebhook", () => {
     // The next re-notification of the already-firing alert becomes pending.
     const res = processWebhook(db, firingPayload("fp1", "TargetAlert"));
     const latest = getLatestDelegation(db, alert.id);
-    expect(latest?.status).toBe("pending");
+    expect(latest?.state).toBe("pending");
     expect(latest?.ruleSnapshot.name).toBe(rule.name);
     expect(latest?.ruleId).toBe(rule.id);
     expect(latest?.delegatedAt).toBeTruthy();
@@ -173,13 +173,13 @@ describe("processWebhook", () => {
     const res2 = processWebhook(db, firingPayload("fp2", "TargetAlert"));
     const alert2 = getActiveAlert(db, "fp2");
     const latest2 = getLatestDelegation(db, alert2.id);
-    expect(latest2?.status).toBe("pending");
+    expect(latest2?.state).toBe("pending");
     expect(res2.newlyPending.map((a) => a.fingerprint)).toEqual(["fp2"]);
 
     const delegationsForAlert2 = getDelegationsForAlert(db, alert2.id);
     expect(delegationsForAlert2).toHaveLength(1);
     expect(delegationsForAlert2[0]?.ruleSnapshot.name).toBe(rule.name);
-    expect(delegationsForAlert2[0]?.status).toBe("pending");
+    expect(delegationsForAlert2[0]?.state).toBe("pending");
   });
 
   it("requires a manual retry, never an automatic re-match, once an alert has any delegation history", () => {
@@ -247,7 +247,7 @@ describe("processWebhook", () => {
 
     // Simulate a completed dispatch, the way the delegate module would.
     markDispatched(db, alert.id, "fp1-123");
-    const matched = recordDelegationOutcome(db, alert.id, "completed", "fixed it", null);
+    const matched = recordDelegationOutcome(db, alert.id, "resolved", "fixed it");
     expect(matched).toBe(true);
 
     processWebhook(db, resolvedPayload("fp1", "TargetAlert"));
@@ -256,7 +256,7 @@ describe("processWebhook", () => {
     expect(reloaded?.resolvedAt).not.toBeNull();
 
     const latest = getLatestDelegation(db, alert.id);
-    expect(latest?.status).toBe("completed");
+    expect(latest?.outcome).toBe("resolved");
     expect(latest?.summary).toBe("fixed it");
   });
 
@@ -294,13 +294,34 @@ describe("processWebhook", () => {
     expect(res.resolvedUnmanaged).toHaveLength(0);
   });
 
+  it("reports the active episodes a payload resolved, but not one first seen already resolved", () => {
+    const db = createTestDb();
+    processWebhook(db, firingPayload("fp1", "TestAlert"));
+
+    expect(processWebhook(db, resolvedPayload("fp1", "TestAlert")).resolvedAlerts.map((a) => a.fingerprint)).toEqual(["fp1"]);
+    expect(processWebhook(db, resolvedPayload("fp-orphan", "TestAlert")).resolvedAlerts).toEqual([]);
+  });
+
   it("flags a recurrence when an already-completed episode fires again while still active", () => {
     const db = createTestDb();
     processWebhook(db, firingPayload("fp1", "TargetAlert"));
     const alert = getActiveAlert(db, "fp1");
     markManualDelegation(db, alert.id);
     markDispatched(db, alert.id, "run-1");
-    recordDelegationOutcome(db, alert.id, "completed", "fixed it", null);
+    recordDelegationOutcome(db, alert.id, "resolved", "fixed it");
+
+    const res = processWebhook(db, firingPayload("fp1", "TargetAlert"));
+    expect(res.recurrences.map((a) => a.fingerprint)).toEqual(["fp1"]);
+  });
+
+  it("flags a recurrence when a mitigated episode fires again", () => {
+    const db = createTestDb();
+    processWebhook(db, firingPayload("fp1", "TargetAlert"));
+    const alert = getActiveAlert(db, "fp1");
+    markManualDelegation(db, alert.id);
+    markDispatched(db, alert.id, "run-1");
+    recordDelegationOutcome(db, alert.id, "mitigated", "scaled up");
+    processWebhook(db, resolvedPayload("fp1", "TargetAlert"));
 
     const res = processWebhook(db, firingPayload("fp1", "TargetAlert"));
     expect(res.recurrences.map((a) => a.fingerprint)).toEqual(["fp1"]);
@@ -323,7 +344,7 @@ describe("processWebhook", () => {
     const alert = getActiveAlert(db, "fp1");
     markManualDelegation(db, alert.id);
     markDispatched(db, alert.id, "run-1");
-    recordDelegationOutcome(db, alert.id, "completed", "fixed it", null);
+    recordDelegationOutcome(db, alert.id, "resolved", "fixed it");
     processWebhook(db, resolvedPayload("fp1", "TargetAlert"));
 
     // Same fingerprint (AlertManager fingerprints are deterministic per label set), new episode.
@@ -339,40 +360,83 @@ describe("processWebhook", () => {
   });
 });
 
-describe("profile routing", () => {
-  it("routes a matching alert to its rule's profile and freezes the profile onto the delegation", () => {
+describe("agent routing", () => {
+  const newAgent = (db: ReturnType<typeof createTestDb>, name: string) =>
+    createAgent(db, { name, cardUrl: `http://${name}.test/card.json`, ...NO_AUTH });
+
+  it("routes a matching alert to its rule's agent and freezes the agent onto the delegation", () => {
     const db = createTestDb();
-    const profile = createProfile(db, { name: "sre-bot", url: "http://sre.test", apiKey: null });
-    createRule(db, { name: "crashloops", matchers: { alertname: "Crash" }, enabled: true, profileId: profile.id });
+    newAgent(db, "default-bot");
+    const agent = newAgent(db, "sre-bot");
+    createRule(db, { name: "crashloops", matchers: { alertname: "Crash" }, enabled: true, agentId: agent.id });
 
     processWebhook(db, firingPayload("fp1", "Crash"));
     const delegation = getLatestDelegation(db, getActiveAlert(db, "fp1").id)!;
 
-    expect(delegation.profileId).toBe(profile.id);
-    expect(delegation.ruleSnapshot).toEqual({ name: "crashloops", matchers: { alertname: "Crash" }, profile: "sre-bot" });
+    expect(delegation.agentId).toBe(agent.id);
+    expect(delegation.ruleSnapshot).toEqual({ name: "crashloops", matchers: { alertname: "Crash" }, agent: "sre-bot" });
   });
 
-  it("leaves the delegation on the default endpoint when the rule has no profile", () => {
+  it("freezes the rule's yolo setting onto the delegation, and leaves it off by default", () => {
     const db = createTestDb();
-    createRule(db, { name: "everything critical", matchers: { severity: "critical" }, enabled: true, profileId: null });
+    createRule(db, { name: "yolo", matchers: { alertname: "Crash" }, enabled: true, agentId: null, yolo: true });
+    createRule(db, { name: "careful", matchers: { alertname: "Other" }, enabled: true, agentId: null });
+
+    processWebhook(db, firingPayload("fp1", "Crash"));
+    processWebhook(db, firingPayload("fp2", "Other"));
+
+    expect(getLatestDelegation(db, getActiveAlert(db, "fp1").id)!.ruleSnapshot.yolo).toBe(true);
+    expect(getLatestDelegation(db, getActiveAlert(db, "fp2").id)!.ruleSnapshot.yolo).toBeUndefined();
+  });
+
+  it("freezes the rule's timeout overrides onto the delegation, and leaves them out when unset", () => {
+    const db = createTestDb();
+    createRule(db, { name: "slow", matchers: { alertname: "Crash" }, enabled: true, agentId: null, dispatchTimeoutMs: 7_200_000, awaitingInputTimeoutMs: 600_000 });
+    createRule(db, { name: "plain", matchers: { alertname: "Other" }, enabled: true, agentId: null });
+
+    processWebhook(db, firingPayload("fp1", "Crash"));
+    processWebhook(db, firingPayload("fp2", "Other"));
+
+    expect(getLatestDelegation(db, getActiveAlert(db, "fp1").id)!.ruleSnapshot).toMatchObject({ dispatchTimeoutMs: 7_200_000, awaitingInputTimeoutMs: 600_000 });
+    const plain = getLatestDelegation(db, getActiveAlert(db, "fp2").id)!.ruleSnapshot;
+    expect(plain).not.toHaveProperty("dispatchTimeoutMs");
+    expect(plain).not.toHaveProperty("awaitingInputTimeoutMs");
+  });
+
+  it("sends the delegation to the default agent when the rule has no agent", () => {
+    const db = createTestDb();
+    const fallback = newAgent(db, "default-bot");
+    createRule(db, { name: "everything critical", matchers: { severity: "critical" }, enabled: true, agentId: null });
 
     processWebhook(db, firingPayload("fp1", "Anything"));
     const delegation = getLatestDelegation(db, getActiveAlert(db, "fp1").id)!;
 
-    expect(delegation.profileId).toBeNull();
-    expect(delegation.ruleSnapshot.profile).toBeUndefined();
+    expect(delegation.agentId).toBe(fallback.id);
+    expect(delegation.ruleSnapshot.agent).toBe("default-bot");
   });
 
-  it("sends the specific alert to its own profile and everything else to the broader rule's, whichever rule is older", () => {
+  it("leaves the delegation without an agent when there is no default agent", () => {
     const db = createTestDb();
-    const specialist = createProfile(db, { name: "db-bot", url: "http://db.test", apiKey: null });
+    createRule(db, { name: "everything critical", matchers: { severity: "critical" }, enabled: true, agentId: null });
+
+    processWebhook(db, firingPayload("fp1", "Anything"));
+    const delegation = getLatestDelegation(db, getActiveAlert(db, "fp1").id)!;
+
+    expect(delegation.agentId).toBeNull();
+    expect(delegation.ruleSnapshot.agent).toBeUndefined();
+  });
+
+  it("sends the specific alert to its own agent and everything else to the broader rule's, whichever rule is older", () => {
+    const db = createTestDb();
+    const fallback = newAgent(db, "default-bot");
+    const specialist = newAgent(db, "db-bot");
     // The broad rule is created *first* — specificity, not creation order, must decide.
-    createRule(db, { name: "all critical", matchers: { severity: "critical" }, enabled: true, profileId: null });
+    createRule(db, { name: "all critical", matchers: { severity: "critical" }, enabled: true, agentId: null });
     createRule(db, {
       name: "postgres",
       matchers: { severity: "critical", alertname: "PostgresDown" },
       enabled: true,
-      profileId: specialist.id,
+      agentId: specialist.id,
     });
 
     processWebhook(db, firingPayload("fp-pg", "PostgresDown"));
@@ -380,39 +444,44 @@ describe("profile routing", () => {
 
     const pg = getLatestDelegation(db, getActiveAlert(db, "fp-pg").id)!;
     const other = getLatestDelegation(db, getActiveAlert(db, "fp-other").id)!;
-    expect(pg.profileId).toBe(specialist.id);
-    expect(other.profileId).toBeNull();
+    expect(pg.agentId).toBe(specialist.id);
+    expect(other.agentId).toBe(fallback.id);
     expect(other.ruleSnapshot.name).toBe("all critical");
   });
 
-  it("routes a manual delegation by the currently-matching rule's profile", () => {
+  it("routes a manual delegation by the currently-matching rule's agent", () => {
     const db = createTestDb();
-    const profile = createProfile(db, { name: "sre-bot", url: "http://sre.test", apiKey: null });
+    const fallback = newAgent(db, "default-bot");
+    const agent = newAgent(db, "sre-bot");
     processWebhook(db, firingPayload("fp1", "Crash"));
     const alert = getActiveAlert(db, "fp1");
 
     // No rule matched when it fired (nothing was delegated), so it starts out on the default...
     markManualDelegation(db, alert.id);
-    expect(getLatestDelegation(db, alert.id)).toMatchObject({ profileId: null, ruleSnapshot: { name: "manual" } });
+    expect(getLatestDelegation(db, alert.id)).toMatchObject({
+      agentId: fallback.id,
+      ruleSnapshot: { name: "manual", agent: "default-bot" },
+    });
     markDispatchFailed(db, alert.id, "boom");
 
-    // ...but a retry after a rule pointing at a profile now exists follows that rule.
-    createRule(db, { name: "crashloops", matchers: { alertname: "Crash" }, enabled: true, profileId: profile.id });
+    // ...but a retry after a rule pointing at an agent now exists follows that rule.
+    createRule(db, { name: "crashloops", matchers: { alertname: "Crash" }, enabled: true, agentId: agent.id });
     markManualDelegation(db, alert.id);
     expect(getLatestDelegation(db, alert.id)).toMatchObject({
-      profileId: profile.id,
-      ruleSnapshot: { name: "manual", profile: "sre-bot" },
+      agentId: agent.id,
+      ruleSnapshot: { name: "manual", agent: "sre-bot" },
     });
   });
 
-  it("ignores a disabled rule's profile for a manual delegation", () => {
+  it("ignores a disabled rule's agent for a manual delegation", () => {
     const db = createTestDb();
-    const profile = createProfile(db, { name: "sre-bot", url: "http://sre.test", apiKey: null });
-    createRule(db, { name: "crashloops", matchers: { alertname: "Crash" }, enabled: false, profileId: profile.id });
+    const fallback = newAgent(db, "default-bot");
+    const agent = newAgent(db, "sre-bot");
+    createRule(db, { name: "crashloops", matchers: { alertname: "Crash" }, enabled: false, agentId: agent.id });
     processWebhook(db, firingPayload("fp1", "Crash"));
     const alert = getActiveAlert(db, "fp1");
 
     markManualDelegation(db, alert.id);
-    expect(getLatestDelegation(db, alert.id)?.profileId).toBeNull();
+    expect(getLatestDelegation(db, alert.id)?.agentId).toBe(fallback.id);
   });
 });

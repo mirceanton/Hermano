@@ -6,10 +6,18 @@ const envSchema = z.object({
     .min(1, "HERMANO_DATABASE_PATH must be set to the path of the SQLite database file"),
   HERMANO_PORT: z.coerce.number().int().positive().default(8080),
   HERMANO_WEBHOOK_SHARED_SECRET: z.string().min(1).optional(),
-  HERMANO_HERMES_AGENT_URL: z.string().url().optional(),
-  HERMANO_HERMES_AGENT_API_KEY: z.string().min(1).optional(),
-  HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
-  HERMANO_HERMES_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(3_000),
+  // URL of an A2A agent card. When set, a read-only `default (env)` agent is
+  // created or updated at startup and is always the default agent.
+  HERMANO_AGENT_URL: z.string().url().optional(),
+  HERMANO_AGENT_TOKEN: z.string().min(1).optional(),
+  // Bearer token agents must present to Hermano's MCP server (/mcp). Can also
+  // be set on the Settings page; this env var wins. Unset everywhere, the
+  // MCP server rejects every request.
+  HERMANO_MCP_TOKEN: z.string().min(1).optional(),
+  HERMANO_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
+  // How long a delegation may wait for a human reply before its task is cancelled.
+  HERMANO_AWAITING_INPUT_TIMEOUT_MS: z.coerce.number().int().positive().default(24 * 60 * 60_000),
+  HERMANO_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(3_000),
   // Alertmanager's own read API (not the webhook). Leave unset to disable
   // the reconciliation backstop entirely and rely solely on webhook
   // delivery, same as before this existed.
@@ -54,10 +62,16 @@ export interface OidcConfig {
   groupsClaim: string;
 }
 
-export interface HermesConfig {
-  baseUrl: string;
-  apiKey: string | undefined;
+/** The agent defined by HERMANO_AGENT_URL / HERMANO_AGENT_TOKEN, which becomes the read-only `default (env)` agent at startup. */
+export interface EnvAgentConfig {
+  /** URL of the agent card. */
+  cardUrl: string;
+  token: string | undefined;
+}
+
+export interface DispatchConfig {
   dispatchTimeoutMs: number;
+  awaitingInputTimeoutMs: number;
   pollIntervalMs: number;
 }
 
@@ -68,7 +82,7 @@ export interface PushoverConfig {
 }
 
 export interface AlertmanagerConfig {
-  /** Alertmanager's API root, e.g. "http://alertmanager.monitoring.svc.cluster.local:9093" — no trailing slash or path. Empty string (the default) disables the reconciliation job entirely, same "unset" convention as HermesConfig.baseUrl. */
+  /** Alertmanager's API root, e.g. "http://alertmanager.monitoring.svc.cluster.local:9093" — no trailing slash or path. Empty string (the default) disables the reconciliation job entirely, the "unset" convention used by the other optional integrations. */
   baseUrl: string;
   /** How often the reconciliation job polls GET /api/v2/alerts — see reconcile/reconcile.ts. */
   reconcileIntervalMs: number;
@@ -83,22 +97,26 @@ export interface AlertmanagerConfig {
  * loadConfig already requires its three env vars all-or-nothing.
  */
 export interface EnvLocks {
-  hermesAgentUrl: boolean;
-  hermesAgentApiKey: boolean;
-  hermesDispatchTimeoutMs: boolean;
-  hermesPollIntervalMs: boolean;
+  dispatchTimeoutMs: boolean;
+  awaitingInputTimeoutMs: boolean;
+  pollIntervalMs: boolean;
   oidc: boolean;
   pushoverApiToken: boolean;
   pushoverUserKey: boolean;
   pushoverNotifyOnCompleted: boolean;
   publicUrl: boolean;
+  mcpToken: boolean;
 }
 
 export type Config = {
   databasePath: string;
   port: number;
   webhookSharedSecret: string | null;
-  hermes: HermesConfig;
+  /** null when HERMANO_AGENT_URL is unset: agents are then managed from the Settings page only. */
+  envAgent: EnvAgentConfig | null;
+  /** HERMANO_MCP_TOKEN: null when unset (the Settings-page value, if any, is then used instead). */
+  mcpToken: string | null;
+  dispatch: DispatchConfig;
   pushover: PushoverConfig;
   alertmanager: AlertmanagerConfig;
   logLevel: "fatal" | "error" | "warn" | "info" | "debug" | "trace";
@@ -112,7 +130,29 @@ export type Config = {
   envLocks: EnvLocks;
 };
 
+/** Pre-A2A variable names and what replaced them. Deliberately not honoured as aliases: loadConfig refuses to start while any is set. */
+const REMOVED_ENV_VARS: Record<string, string> = {
+  HERMANO_HERMES_AGENT_URL: "HERMANO_AGENT_URL",
+  HERMANO_HERMES_AGENT_API_KEY: "HERMANO_AGENT_TOKEN",
+  HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "HERMANO_DISPATCH_TIMEOUT_MS",
+  HERMANO_HERMES_POLL_INTERVAL_MS: "HERMANO_POLL_INTERVAL_MS",
+};
+
+function assertNoRemovedEnvVars(env: NodeJS.ProcessEnv): void {
+  const leftovers = Object.keys(env).filter((name) => name.startsWith("HERMANO_HERMES_"));
+  if (leftovers.length === 0) return;
+  const lines = leftovers
+    .sort()
+    .map((name) => {
+      const replacement = REMOVED_ENV_VARS[name];
+      return replacement ? `  - ${name} was renamed to ${replacement}` : `  - ${name} is no longer supported; remove it`;
+    })
+    .join("\n");
+  throw new Error(`Removed environment variables are still set:\n${lines}`);
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  assertNoRemovedEnvVars(env);
   const result = envSchema.safeParse(env);
   if (!result.success) {
     const issues = result.error.issues
@@ -157,11 +197,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     databasePath: parsed.HERMANO_DATABASE_PATH,
     port: parsed.HERMANO_PORT,
     webhookSharedSecret: parsed.HERMANO_WEBHOOK_SHARED_SECRET ?? null,
-    hermes: {
-      baseUrl: parsed.HERMANO_HERMES_AGENT_URL ?? "",
-      apiKey: parsed.HERMANO_HERMES_AGENT_API_KEY,
-      dispatchTimeoutMs: parsed.HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS,
-      pollIntervalMs: parsed.HERMANO_HERMES_POLL_INTERVAL_MS,
+    envAgent: parsed.HERMANO_AGENT_URL ? { cardUrl: parsed.HERMANO_AGENT_URL, token: parsed.HERMANO_AGENT_TOKEN } : null,
+    mcpToken: parsed.HERMANO_MCP_TOKEN ?? null,
+    dispatch: {
+      dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,
+      awaitingInputTimeoutMs: parsed.HERMANO_AWAITING_INPUT_TIMEOUT_MS,
+      pollIntervalMs: parsed.HERMANO_POLL_INTERVAL_MS,
     },
     pushover: {
       apiToken: parsed.HERMANO_PUSHOVER_API_TOKEN,
@@ -179,15 +220,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     oidc,
     sessionSecret: parsed.SESSION_SECRET ?? null,
     envLocks: {
-      hermesAgentUrl: env.HERMANO_HERMES_AGENT_URL != null,
-      hermesAgentApiKey: env.HERMANO_HERMES_AGENT_API_KEY != null,
-      hermesDispatchTimeoutMs: env.HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS != null,
-      hermesPollIntervalMs: env.HERMANO_HERMES_POLL_INTERVAL_MS != null,
+      dispatchTimeoutMs: env.HERMANO_DISPATCH_TIMEOUT_MS != null,
+      awaitingInputTimeoutMs: env.HERMANO_AWAITING_INPUT_TIMEOUT_MS != null,
+      pollIntervalMs: env.HERMANO_POLL_INTERVAL_MS != null,
       oidc: allOidcFieldsSet,
       pushoverApiToken: env.HERMANO_PUSHOVER_API_TOKEN != null,
       pushoverUserKey: env.HERMANO_PUSHOVER_USER_KEY != null,
       pushoverNotifyOnCompleted: env.HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED != null,
       publicUrl: env.HERMANO_PUBLIC_URL != null,
+      mcpToken: env.HERMANO_MCP_TOKEN != null,
     },
   };
 }

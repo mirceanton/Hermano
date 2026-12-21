@@ -1,22 +1,28 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import type { HermesProfileCreateInput, HermesProfileUpdateInput, LabelMap, SettingsUpdateInput } from "@hermano/shared"
+import type { AgentCreateInput, AgentUpdateInput, DelegationConversation, HitlDecision, LabelMap, SettingsUpdateInput } from "@hermano/shared"
 import {
   cancelDelegation,
-  createProfile,
+  createAgent,
   createRule,
+  approveAllRemaining,
   delegateAlert,
-  deleteProfile,
+  deleteAgent,
   deleteRule,
   fetchAlert,
   fetchAlerts,
   fetchAuthMe,
+  fetchDelegationConversation,
   fetchDelegations,
   fetchOverview,
-  fetchProfiles,
+  fetchAgents,
   fetchRules,
   fetchSettings,
+  fetchTemplateVariables,
   logout,
-  updateProfile,
+  previewMessageTemplate,
+  replyToDelegation,
+  submitDecision,
+  updateAgent,
   updateRule,
   updateSettings,
   type AlertFilters,
@@ -80,7 +86,7 @@ function useInvalidateAlert(id: number) {
 export function useDelegateAlert(id: number) {
   const invalidate = useInvalidateAlert(id)
   return useMutation({
-    mutationFn: () => delegateAlert(id),
+    mutationFn: (yolo?: boolean) => delegateAlert(id, yolo ?? false),
     onSuccess: invalidate,
   })
 }
@@ -101,6 +107,42 @@ export function useDelegations(filters: DelegationFilters = {}) {
   })
 }
 
+/** A delegation's chat view, refreshed while the delegation is still running and left alone once it has finished. */
+export function useDelegationConversation(id: number) {
+  return useQuery({
+    queryKey: ["delegations", "conversation", id],
+    queryFn: () => fetchDelegationConversation(id),
+    enabled: Number.isFinite(id),
+    refetchInterval: (query) => (query.state.data?.delegation.state === "finished" ? false : REFETCH_INTERVAL_MS),
+  })
+}
+
+/** Responding to an agent resumes its delegation: show the updated conversation and refresh everything that reflects the state. */
+function useConversationMutation<T>(id: number, mutationFn: (variables: T) => Promise<DelegationConversation>) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn,
+    onSuccess: (conversation) => {
+      queryClient.setQueryData(["delegations", "conversation", id], conversation)
+      void queryClient.invalidateQueries({ queryKey: ["delegations"] })
+      void queryClient.invalidateQueries({ queryKey: ["alerts"] })
+      void queryClient.invalidateQueries({ queryKey: ["overview"] })
+    },
+  })
+}
+
+export function useReplyToDelegation(id: number) {
+  return useConversationMutation(id, (text: string) => replyToDelegation(id, text))
+}
+
+export function useApproveAllRemaining(id: number) {
+  return useConversationMutation(id, () => approveAllRemaining(id))
+}
+
+export function useSubmitDecision(id: number) {
+  return useConversationMutation(id, (decision: HitlDecision) => submitDecision(id, decision))
+}
+
 export function useRules() {
   return useQuery({
     queryKey: ["rules"],
@@ -112,7 +154,7 @@ export function useRules() {
 export function useCreateRule() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (input: { name: string; matchers: LabelMap; enabled: boolean; profileId: number | null }) => createRule(input),
+    mutationFn: (input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null }) => createRule(input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
     },
@@ -127,7 +169,7 @@ export function useUpdateRule() {
       patch,
     }: {
       id: number
-      patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; profileId: number | null }>
+      patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null }>
     }) => updateRule(id, patch),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
@@ -145,39 +187,39 @@ export function useDeleteRule() {
   })
 }
 
-export function useProfiles() {
+export function useAgents() {
   return useQuery({
-    queryKey: ["profiles"],
-    queryFn: fetchProfiles,
+    queryKey: ["agents"],
+    queryFn: fetchAgents,
   })
 }
 
-export function useCreateProfile() {
+export function useCreateAgent() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (input: HermesProfileCreateInput) => createProfile(input),
+    mutationFn: (input: AgentCreateInput) => createAgent(input),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["profiles"] })
+      void queryClient.invalidateQueries({ queryKey: ["agents"] })
     },
   })
 }
 
-export function useUpdateProfile() {
+export function useUpdateAgent() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: ({ id, patch }: { id: number; patch: HermesProfileUpdateInput }) => updateProfile(id, patch),
+    mutationFn: ({ id, patch }: { id: number; patch: AgentUpdateInput }) => updateAgent(id, patch),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["profiles"] })
+      void queryClient.invalidateQueries({ queryKey: ["agents"] })
     },
   })
 }
 
-export function useDeleteProfile() {
+export function useDeleteAgent() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (id: number) => deleteProfile(id),
+    mutationFn: (id: number) => deleteAgent(id),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["profiles"] })
+      void queryClient.invalidateQueries({ queryKey: ["agents"] })
     },
   })
 }
@@ -196,5 +238,22 @@ export function useUpdateSettings() {
     onSuccess: (data) => {
       queryClient.setQueryData(["settings"], data)
     },
+  })
+}
+
+export function useTemplateVariables() {
+  return useQuery({
+    queryKey: ["message-template", "variables"],
+    queryFn: fetchTemplateVariables,
+    staleTime: Infinity,
+  })
+}
+
+/** Renders `template` against a real alert; the server falls back to the latest alert when alertId is unset. */
+export function useTemplatePreview(input: { template: string; alertId?: number; ruleName?: string }) {
+  return useQuery({
+    queryKey: ["message-template", "preview", input],
+    queryFn: () => previewMessageTemplate(input),
+    retry: false,
   })
 }

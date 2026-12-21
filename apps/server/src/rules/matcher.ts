@@ -9,7 +9,7 @@ function specificity(matchers: LabelMap): number {
  * Returns the enabled rule that best matches labels, or null if none do.
  * When several rules match, the most specific one (most matchers) wins and
  * ties go to the oldest rule — so a narrow rule (e.g. one pinning a single
- * alertname to its own Hermes profile) overrides a broad one (e.g.
+ * alertname to its own agent) overrides a broad one (e.g.
  * severity=warning) no matter which was created first. The result is
  * therefore independent of the order enabledRules arrives in.
  */

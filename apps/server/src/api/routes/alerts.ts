@@ -30,7 +30,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
     return detail satisfies AlertDetail;
   });
 
-  app.post<{ Params: { id: string } }>("/api/alerts/:id/delegate", async (request, reply) => {
+  app.post<{ Params: { id: string }; Body: { yolo?: boolean } | undefined }>("/api/alerts/:id/delegate", async (request, reply) => {
     const id = Number.parseInt(request.params.id, 10);
     const alert = getAlertById(db, id);
     if (!alert) {
@@ -43,7 +43,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
     }
 
     try {
-      const delegatedAlert = markManualDelegation(db, id);
+      const delegatedAlert = markManualDelegation(db, id, { yolo: request.body?.yolo === true });
       dispatchWithEffectiveConfig(db, config, [delegatedAlert]);
     } catch (err) {
       if (err instanceof AlertNotFoundError) {
@@ -69,7 +69,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
     }
 
     try {
-      await cancelDelegationWithEffectiveConfig(db, config, id);
+      await cancelDelegationWithEffectiveConfig(db, id);
     } catch (err) {
       if (err instanceof NoCancellableDelegationError) {
         reply.code(409).send({ error: "no dispatched delegation to cancel" });

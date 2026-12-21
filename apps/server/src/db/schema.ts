@@ -1,6 +1,16 @@
+import { randomBytes } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { sqliteTable, integer, text, uniqueIndex, index } from "drizzle-orm/sqlite-core";
-import type { LabelMap, RuleSnapshot, DelegationStatus } from "@hermano/shared";
+import type {
+  AgentAuthType,
+  ConversationEntryKind,
+  ConversationPart,
+  ConversationRole,
+  DelegationOutcome,
+  DelegationState,
+  LabelMap,
+  RuleSnapshot,
+} from "@hermano/shared";
 
 /**
  * One row per alert *episode* (a firing→resolved lifecycle). A given
@@ -53,45 +63,60 @@ export const alertTriggers = sqliteTable(
 );
 
 /**
- * A named Hermes endpoint that delegation rules can route to (one Hermes
- * profile's own api_server, or a profile under a multiplexed gateway's
- * /p/<profile> prefix — either way, just a base URL plus an optional
- * bearer key). The endpoint configured on the Settings page / via env var
- * is the implicit "default" profile and is deliberately not a row here, so
- * existing deployments and rules keep working untouched.
+ * An A2A agent that delegations are sent to: the URL of its agent card plus
+ * how to authenticate against it. Exactly one agent is the default (enforced
+ * by the partial unique index below) and is what rules without an agent, and
+ * manual delegations, use. The "default (env)" agent mirrors
+ * HERMANO_AGENT_URL / HERMANO_AGENT_TOKEN: it is rewritten at every startup
+ * (see agents/queries.ts), read-only in the UI and always the default.
  */
-export const hermesProfiles = sqliteTable("hermes_profiles", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  name: text("name").notNull().unique(),
-  url: text("url"),
-  // Deliberately not falling back to the default endpoint's key when null:
-  // that would send one deployment's credential to a different URL.
-  apiKey: text("api_key"),
-  /** When true, this profile inherits its URL and API key from the global
-   *  Hermes Agent setting (env var HERMANO_HERMES_AGENT_URL or the Settings
-   *  page) rather than using its own url/apiKey columns. Defaults to false
-   *  for backward compatibility; profiles created before this field existed
-   *  have it set to 0 by the migration. */
-  useSharedConnection: integer("use_shared_connection", { mode: "boolean" }).notNull().default(false),
-  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
-  updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
-});
+export const agents = sqliteTable(
+  "agents",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    name: text("name").notNull().unique(),
+    cardUrl: text("card_url").notNull(),
+    authType: text("auth_type", { enum: ["none", "bearer", "headers"] })
+      .$type<AgentAuthType>()
+      .notNull()
+      .default("none"),
+    // Only meaningful for authType "bearer" / "headers" respectively.
+    bearerToken: text("bearer_token"),
+    headers: text("headers", { mode: "json" }).$type<Record<string, string>>(),
+    isDefault: integer("is_default", { mode: "boolean" }).notNull().default(false),
+    isEnv: integer("is_env", { mode: "boolean" }).notNull().default(false),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+    updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => ({
+    defaultUnique: uniqueIndex("agents_default_unique")
+      .on(table.isDefault)
+      .where(sql`${table.isDefault} = 1`),
+  }),
+);
 
 /**
  * A label-matcher-based auto-delegation rule. Duplicate matcher sets are
  * rejected at the application layer (see rules/queries.ts), not via a DB
  * constraint — matchers is a JSON blob, so there's no natural column-level
  * uniqueness to express. `enabled` has no `.default()`: always pass it
- * explicitly from the route handler. A null profileId means "the default
- * Hermes endpoint"; a profile still referenced by a rule can't be deleted
- * (restrict), so a rule can never silently fall back to a different bot.
+ * explicitly from the route handler. A null agentId means "the default
+ * agent"; an agent still referenced by a rule can't be deleted (restrict),
+ * so a rule can never silently fall back to a different bot.
  */
 export const delegationRules = sqliteTable("delegation_rules", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   name: text("name").notNull(),
   matchers: text("matchers", { mode: "json" }).$type<LabelMap>().notNull(),
   enabled: integer("enabled", { mode: "boolean" }).notNull(),
-  profileId: integer("profile_id").references(() => hermesProfiles.id, { onDelete: "restrict" }),
+  agentId: integer("agent_id").references(() => agents.id, { onDelete: "restrict" }),
+  // Overrides the default message template (see a2a/template.ts); null = use the default.
+  messageTemplate: text("message_template"),
+  // Yolo mode: delegations from this rule auto-approve tool approvals.
+  yolo: integer("yolo", { mode: "boolean" }).notNull().default(false),
+  // Per-rule overrides of the global dispatch / awaiting-input timeouts (ms); null = use the global value.
+  dispatchTimeoutMs: integer("dispatch_timeout_ms"),
+  awaitingInputTimeoutMs: integer("awaiting_input_timeout_ms"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
@@ -112,24 +137,57 @@ export const delegations = sqliteTable(
     // A rule can be deleted after it triggered a delegation; ruleSnapshot
     // below freezes its name+matchers at match time so history survives that.
     ruleId: integer("rule_id").references(() => delegationRules.id, { onDelete: "set null" }),
-    // Which Hermes endpoint this attempt was sent to (null = the default
-    // one). Recorded on the attempt itself, not looked up through the rule:
-    // the rule can be edited or deleted mid-run, and cancelling has to stop
-    // the run on the same endpoint that created it.
-    profileId: integer("profile_id").references(() => hermesProfiles.id, { onDelete: "set null" }),
+    // The agent this attempt was sent to, resolved when the delegation is
+    // created (the rule's agent, else the default). Recorded on the attempt
+    // itself, not looked up through the rule: the rule can be edited or
+    // deleted mid-run, and cancelling has to stop the task on the same agent
+    // that created it. Null when no default agent existed at that point, or
+    // once the agent has been deleted (the name lives on in ruleSnapshot).
+    agentId: integer("agent_id").references(() => agents.id, { onDelete: "set null" }),
     ruleSnapshot: text("rule_snapshot", { mode: "json" }).$type<RuleSnapshot>().notNull(),
-    status: text("status", {
-      enum: ["pending", "dispatched", "completed", "failed", "timed_out", "cancelled"],
-    })
-      .$type<DelegationStatus>()
-      .notNull(),
+    // Who turned yolo mode on mid-run ("Approve all remaining"); null when nobody did.
+    // Yolo from the rule or manual delegation lives in ruleSnapshot.
+    yoloBy: text("yolo_by"),
+    state: text("state", { enum: ["pending", "running", "awaiting_input", "finished"] })
+      .$type<DelegationState>()
+      .notNull()
+      .default("pending"),
+    // Null until the delegation has an outcome: set when state becomes
+    // "finished", or earlier when the agent reports one over MCP while the
+    // task is still running (the first report wins, see delegate/queries.ts).
+    outcome: text("outcome", {
+      enum: [
+        "resolved",
+        "mitigated",
+        "no_action_needed",
+        "needs_human",
+        "failed",
+        "timed_out",
+        "cancelled",
+        "dispatch_failed",
+        "unreported",
+      ],
+    }).$type<DelegationOutcome>(),
+    // The A2A task ID once the agent has accepted the message.
     runId: text("run_id"),
     delegatedAt: integer("delegated_at", { mode: "timestamp_ms" }).notNull(),
     dispatchedAt: integer("dispatched_at", { mode: "timestamp_ms" }),
+    // When the delegation entered `awaiting_input`; null in every other state.
+    awaitingSince: integer("awaiting_since", { mode: "timestamp_ms" }),
+    // Total time spent awaiting input so far, which the dispatch timeout doesn't count: the deadline is dispatchedAt + dispatch timeout + this.
+    dispatchPausedMs: integer("dispatch_paused_ms").notNull().default(0),
     completedAt: integer("completed_at", { mode: "timestamp_ms" }),
     summary: text("summary"),
-    // Nullable, not 0-defaulted: null means Hermes never reported usage for
-    // this attempt, which is a different fact than "used zero tokens."
+    // Unguessable secret the agent quotes back when reporting an outcome over
+    // MCP, in place of the database ID. Null only on delegations that predate it.
+    delegationToken: text("delegation_token").$defaultFn(() => randomBytes(24).toString("base64url")),
+    // Optional structured sections of an agent's reported outcome.
+    rootCause: text("root_cause"),
+    actionsTaken: text("actions_taken", { mode: "json" }).$type<string[]>(),
+    followUp: text("follow_up"),
+    // Nullable, not 0-defaulted: null means the agent never reported usage for
+    // this attempt, which is a different fact than "used zero tokens." Token
+    // usage is no longer recorded; the columns are kept for a later tracing integration.
     inputTokens: integer("input_tokens"),
     outputTokens: integer("output_tokens"),
     totalTokens: integer("total_tokens"),
@@ -137,9 +195,40 @@ export const delegations = sqliteTable(
   },
   (table) => ({
     alertIdIdx: index("delegations_alert_id_idx").on(table.alertId),
-    statusIdx: index("delegations_status_idx").on(table.status),
+    stateIdx: index("delegations_state_idx").on(table.state),
     runIdIdx: index("delegations_run_id_idx").on(table.runId),
+    delegationTokenIdx: uniqueIndex("delegations_delegation_token_idx").on(table.delegationToken),
     delegatedAtIdx: index("delegations_delegated_at_idx").on(table.delegatedAt),
+  }),
+);
+
+/**
+ * A delegation's conversation, stored by Hermano so it outlives the agent's
+ * memory of the task and the alert it belongs to. Append-only and ordered by
+ * id. Entries are keyed per delegation (the A2A message ID for messages), so
+ * storing the same history again on every poll adds only what is new.
+ */
+export const delegationEntries = sqliteTable(
+  "delegation_entries",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    delegationId: integer("delegation_id")
+      .notNull()
+      .references(() => delegations.id, { onDelete: "cascade" }),
+    // Identifies the entry within its delegation, so it's stored once.
+    key: text("key").notNull(),
+    kind: text("kind", { enum: ["message", "note", "reply", "decision"] })
+      .$type<ConversationEntryKind>()
+      .notNull(),
+    role: text("role", { enum: ["user", "agent", "system"] })
+      .$type<ConversationRole>()
+      .notNull(),
+    author: text("author"),
+    parts: text("parts", { mode: "json" }).$type<ConversationPart[]>().notNull(),
+    at: integer("at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => ({
+    delegationKeyIdx: uniqueIndex("delegation_entries_delegation_key_idx").on(table.delegationId, table.key),
   }),
 );
 
@@ -176,12 +265,9 @@ export const settings = sqliteTable("settings", {
   // links back into the dashboard (Pushover's "View in Hermano", OIDC's
   // redirect default). Falls back to http://127.0.0.1:<port> when unset.
   publicUrl: text("public_url"),
-  hermesAgentUrl: text("hermes_agent_url"),
-  hermesAgentApiKey: text("hermes_agent_api_key"),
-  hermesDispatchTimeoutMs: integer("hermes_dispatch_timeout_ms"),
-  hermesPollIntervalMs: integer("hermes_poll_interval_ms"),
-  // Overrides hermes/prompt.ts's RUN_INSTRUCTIONS when set.
-  customSystemPrompt: text("custom_system_prompt"),
+  dispatchTimeoutMs: integer("dispatch_timeout_ms"),
+  awaitingInputTimeoutMs: integer("awaiting_input_timeout_ms"),
+  pollIntervalMs: integer("poll_interval_ms"),
   oidcIssuerUrl: text("oidc_issuer_url"),
   oidcClientId: text("oidc_client_id"),
   oidcClientSecret: text("oidc_client_secret"),
@@ -194,6 +280,10 @@ export const settings = sqliteTable("settings", {
   // Nullable, not defaulted: null means "unset" (fall through to the env-or-
   // default value), not false — see settings/effective.ts.
   pushoverNotifyOnCompleted: integer("pushover_notify_on_completed", { mode: "boolean" }),
+  // Bearer token agents must present to Hermano's MCP server (/mcp).
+  mcpToken: text("mcp_token"),
+  // The default message template; null = the built-in one (a2a/template.ts).
+  messageTemplate: text("message_template"),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
 
@@ -201,12 +291,14 @@ export type AlertRow = typeof alerts.$inferSelect;
 export type NewAlertRow = typeof alerts.$inferInsert;
 export type AlertTriggerRow = typeof alertTriggers.$inferSelect;
 export type NewAlertTriggerRow = typeof alertTriggers.$inferInsert;
-export type HermesProfileRow = typeof hermesProfiles.$inferSelect;
-export type NewHermesProfileRow = typeof hermesProfiles.$inferInsert;
+export type AgentRow = typeof agents.$inferSelect;
+export type NewAgentRow = typeof agents.$inferInsert;
 export type DelegationRuleRow = typeof delegationRules.$inferSelect;
 export type NewDelegationRuleRow = typeof delegationRules.$inferInsert;
 export type DelegationRow = typeof delegations.$inferSelect;
 export type NewDelegationRow = typeof delegations.$inferInsert;
+export type DelegationEntryRow = typeof delegationEntries.$inferSelect;
+export type NewDelegationEntryRow = typeof delegationEntries.$inferInsert;
 export type UserRow = typeof users.$inferSelect;
 export type SessionRow = typeof sessions.$inferSelect;
 export type SettingsRow = typeof settings.$inferSelect;

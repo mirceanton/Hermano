@@ -1,24 +1,24 @@
-import type { Config, HermesConfig, OidcConfig, PushoverConfig } from "../config.js";
+import type { Config, DispatchConfig, OidcConfig, PushoverConfig } from "../config.js";
 import type { SettingsRow } from "../db/schema.js";
-import { RUN_INSTRUCTIONS } from "../hermes/prompt.js";
 
 /**
  * Merges env-var config with DB-persisted settings-page overrides: an env
  * var, when set, always wins (see EnvLocks); otherwise the DB value is used
- * if set, falling back to config.hermes's own default (env value or the
+ * if set, falling back to config.dispatch's own default (env value or the
  * zod-schema default, whichever loadConfig already resolved).
  */
-export function effectiveHermesConfig(config: Config, settings: SettingsRow): HermesConfig {
+export function effectiveDispatchConfig(config: Config, settings: SettingsRow): DispatchConfig {
   const locks = config.envLocks;
   return {
-    baseUrl: locks.hermesAgentUrl ? config.hermes.baseUrl : (settings.hermesAgentUrl ?? config.hermes.baseUrl),
-    apiKey: locks.hermesAgentApiKey ? config.hermes.apiKey : (settings.hermesAgentApiKey ?? config.hermes.apiKey),
-    dispatchTimeoutMs: locks.hermesDispatchTimeoutMs
-      ? config.hermes.dispatchTimeoutMs
-      : (settings.hermesDispatchTimeoutMs ?? config.hermes.dispatchTimeoutMs),
-    pollIntervalMs: locks.hermesPollIntervalMs
-      ? config.hermes.pollIntervalMs
-      : (settings.hermesPollIntervalMs ?? config.hermes.pollIntervalMs),
+    dispatchTimeoutMs: locks.dispatchTimeoutMs
+      ? config.dispatch.dispatchTimeoutMs
+      : (settings.dispatchTimeoutMs ?? config.dispatch.dispatchTimeoutMs),
+    awaitingInputTimeoutMs: locks.awaitingInputTimeoutMs
+      ? config.dispatch.awaitingInputTimeoutMs
+      : (settings.awaitingInputTimeoutMs ?? config.dispatch.awaitingInputTimeoutMs),
+    pollIntervalMs: locks.pollIntervalMs
+      ? config.dispatch.pollIntervalMs
+      : (settings.pollIntervalMs ?? config.dispatch.pollIntervalMs),
   };
 }
 
@@ -33,9 +33,9 @@ export function effectivePushoverConfig(config: Config, settings: SettingsRow): 
   };
 }
 
-/** The custom prompt override if one is set (and non-blank), else the built-in RUN_INSTRUCTIONS. */
-export function effectiveSystemPrompt(settings: SettingsRow): string {
-  return settings.customSystemPrompt?.trim() || RUN_INSTRUCTIONS;
+/** The bearer token guarding the MCP server, or null when none is configured (the server then rejects everything). The env var wins over the Settings page. */
+export function effectiveMcpToken(config: Config, settings: SettingsRow): string | null {
+  return config.mcpToken ?? settings.mcpToken ?? null;
 }
 
 /**

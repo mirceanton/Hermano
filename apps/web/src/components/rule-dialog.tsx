@@ -4,13 +4,21 @@ import { MatcherBuilder } from "@/components/matcher-builder"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { useCreateRule, useProfiles, useUpdateRule } from "@/lib/queries"
+import { TemplateEditor } from "@/components/template-editor"
+import { useCreateRule, useAgents, useSettings, useUpdateRule } from "@/lib/queries"
+
+/** An empty field means "use the global timeout" (null); anything but a positive whole number is NaN. */
+function parseTimeout(value: string): number | null {
+  if (!value.trim()) return null
+  const ms = Number(value)
+  return Number.isInteger(ms) && ms > 0 ? ms : Number.NaN
+}
 
 interface RuleDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   /** Present when editing an existing rule; absent for create (optionally pre-filled via initial). */
-  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; profileId: number | null }
+  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null }
   initial?: { name?: string; matchers?: LabelMap }
 }
 
@@ -24,11 +32,19 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
   const [name, setName] = useState(rule?.name ?? initial?.name ?? "")
   const [matchers, setMatchers] = useState<LabelMap>(rule?.matchers ?? initial?.matchers ?? {})
   const [enabled, setEnabled] = useState(rule?.enabled ?? true)
-  // null = the default Hermes endpoint (Settings → Hermes Agent).
-  const [profileId, setProfileId] = useState<number | null>(rule?.profileId ?? null)
+  // null = the default agent endpoint (Settings → Agent).
+  const [agentId, setAgentId] = useState<number | null>(rule?.agentId ?? null)
+  // Empty = use the default template (Settings → Message template).
+  const [messageTemplate, setMessageTemplate] = useState(rule?.messageTemplate ?? "")
+  const [yolo, setYolo] = useState(rule?.yolo ?? false)
+  // Empty = use the global timeout (Settings → Dispatch).
+  const [dispatchTimeoutMs, setDispatchTimeoutMs] = useState(rule?.dispatchTimeoutMs?.toString() ?? "")
+  const [awaitingInputTimeoutMs, setAwaitingInputTimeoutMs] = useState(rule?.awaitingInputTimeoutMs?.toString() ?? "")
   const [error, setError] = useState<string | null>(null)
 
-  const { data: profiles } = useProfiles()
+  const { data: agents } = useAgents()
+  const { data: settings } = useSettings()
+  const defaultAgent = agents?.find((agent) => agent.isDefault)
   const createRule = useCreateRule()
   const updateRule = useUpdateRule()
   const pending = createRule.isPending || updateRule.isPending
@@ -47,9 +63,16 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
       return
     }
 
+    const timeouts = { dispatchTimeoutMs: parseTimeout(dispatchTimeoutMs), awaitingInputTimeoutMs: parseTimeout(awaitingInputTimeoutMs) }
+    if (Number.isNaN(timeouts.dispatchTimeoutMs) || Number.isNaN(timeouts.awaitingInputTimeoutMs)) {
+      setError("Timeouts must be positive whole numbers of milliseconds, or empty.")
+      return
+    }
+
     const promise = isEdit
-      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, profileId } })
-      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, profileId })
+      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts },
+        })
+      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts })
 
     promise
       .then(() => onOpenChange(false))
@@ -58,11 +81,11 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="sm:max-w-xl">
         <DialogHeader>
           <DialogTitle>{isEdit ? "Edit rule" : "Add rule"}</DialogTitle>
           <DialogDescription>
-            Alerts whose labels match every matcher below get forwarded to Hermes from now on — already-firing alerts
+            Alerts whose labels match every matcher below get forwarded to the agent from now on — already-firing alerts
             of that kind get delegated the next time Alertmanager re-notifies about them. If several rules match an alert,
             the one with the most matchers wins.
           </DialogDescription>
@@ -85,25 +108,35 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
             <MatcherBuilder value={matchers} onChange={setMatchers} />
           </div>
           <div className="flex flex-col gap-1.5">
-            <label htmlFor="rule-profile" className="text-sm font-medium">
-              Hermes profile
+            <label htmlFor="rule-agent" className="text-sm font-medium">
+              Agent
             </label>
             <select
-              id="rule-profile"
-              value={profileId ?? ""}
-              onChange={(e) => setProfileId(e.target.value === "" ? null : Number(e.target.value))}
+              id="rule-agent"
+              value={agentId ?? ""}
+              onChange={(e) => setAgentId(e.target.value === "" ? null : Number(e.target.value))}
               className="h-8 w-full rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
             >
-              <option value="">Default (Settings → Hermes Agent)</option>
-              {(profiles ?? []).map((profile) => (
-                <option key={profile.id} value={profile.id}>
-                  {profile.name}
+              <option value="">{defaultAgent ? `Default agent (${defaultAgent.name})` : "Default agent (none configured)"}</option>
+              {(agents ?? []).map((agent) => (
+                <option key={agent.id} value={agent.id}>
+                  {agent.name}
                 </option>
               ))}
             </select>
             <p className="text-xs text-muted-foreground">
-              Which Hermes handles alerts matching this rule. Profiles are managed under Settings.
+              Which agent handles alerts matching this rule; leave empty to use the default agent. Agents are managed under Settings.
             </p>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-sm font-medium">Message template</span>
+            <TemplateEditor
+              value={messageTemplate}
+              onChange={setMessageTemplate}
+              fallback={settings?.messageTemplate.value}
+              ruleName={name.trim() || undefined}
+              placeholder="Empty: use the default template from Settings"
+            />
           </div>
           <label className="flex items-center gap-2 text-sm">
             <input
@@ -114,6 +147,40 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
             />
             Enabled
           </label>
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" checked={yolo} onChange={(e) => setYolo(e.target.checked)} className="mt-0.5 size-4 rounded border-input" />
+            <span>
+              Yolo mode
+              <span className="block text-xs text-muted-foreground">
+                Automatically approve the agent's tool approvals. Questions and sign-in links still wait for you.
+              </span>
+            </span>
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="space-y-1.5 text-sm">
+              Dispatch timeout (ms)
+              <Input
+                type="number"
+                min={1}
+                inputMode="numeric"
+                value={dispatchTimeoutMs}
+                onChange={(e) => setDispatchTimeoutMs(e.target.value)}
+                placeholder={settings ? `Global: ${settings.agent.dispatchTimeoutMs.value}` : "Global"}
+              />
+            </label>
+            <label className="space-y-1.5 text-sm">
+              Awaiting-input timeout (ms)
+              <Input
+                type="number"
+                min={1}
+                inputMode="numeric"
+                value={awaitingInputTimeoutMs}
+                onChange={(e) => setAwaitingInputTimeoutMs(e.target.value)}
+                placeholder={settings ? `Global: ${settings.agent.awaitingInputTimeoutMs.value}` : "Global"}
+              />
+            </label>
+            <p className="col-span-2 -mt-1 text-xs text-muted-foreground">Leave empty to use the global timeouts from Settings.</p>
+          </div>
           {error && <p className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
             <DialogClose render={<Button type="button" variant="outline" />}>Cancel</DialogClose>

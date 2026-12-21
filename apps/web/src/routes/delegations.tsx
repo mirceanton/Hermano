@@ -1,24 +1,40 @@
-import type { DelegationLogEntry, DelegationStatus } from "@hermano/shared"
+import type { DelegationLogEntry, DelegationOutcome, DelegationState } from "@hermano/shared"
 import { useState } from "react"
-import { Link } from "react-router"
+import { Link, useSearchParams } from "react-router"
 import { StatusBadge } from "@/components/status-badge"
-import { SummaryMarkdown } from "@/components/summary-markdown"
+import { DelegationReport } from "@/components/delegation-report"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
-import { formatDuration, formatExactTime, formatRelativeTime, formatTokenUsage } from "@/lib/format"
+import { agentNameOf, formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
 import { useDelegations } from "@/lib/queries"
 
-const STATUS_FILTERS: Array<{ label: string; value: DelegationStatus | "all" }> = [
+type StatusFilter = "all" | DelegationState | DelegationOutcome
+
+const STATUS_FILTERS: Array<{ label: string; value: StatusFilter }> = [
   { label: "All", value: "all" },
   { label: "Pending", value: "pending" },
-  { label: "Dispatched", value: "dispatched" },
-  { label: "Completed", value: "completed" },
+  { label: "Running", value: "running" },
+  { label: "Awaiting input", value: "awaiting_input" },
+  { label: "Resolved", value: "resolved" },
+  { label: "Mitigated", value: "mitigated" },
+  { label: "No action needed", value: "no_action_needed" },
+  { label: "Needs human", value: "needs_human" },
   { label: "Failed", value: "failed" },
   { label: "Timed out", value: "timed_out" },
   { label: "Cancelled", value: "cancelled" },
+  { label: "Dispatch failed", value: "dispatch_failed" },
+  { label: "Unreported", value: "unreported" },
 ]
+
+function parseStatusFilter(value: string | null): StatusFilter {
+  return STATUS_FILTERS.find((f) => f.value === value)?.value ?? "all"
+}
+
+function matchesFilter(entry: DelegationLogEntry, filter: StatusFilter): boolean {
+  return filter === "all" || entry.state === filter || entry.outcome === filter
+}
 
 function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; onClose: () => void }) {
   const duration = formatDuration(entry.delegatedAt, entry.dispatchedAt, entry.completedAt)
@@ -31,7 +47,7 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
           <DialogTitle>{entry.alertName}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-wrap items-center gap-2">
-          <StatusBadge status={entry.status} />
+          <StatusBadge state={entry.state} outcome={entry.outcome} />
           <Link to={`/alerts/${entry.alertId}`} className="text-sm text-muted-foreground underline-offset-2 hover:underline">
             View alert {entry.alertActive ? "(active)" : "(resolved)"}
           </Link>
@@ -51,7 +67,7 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
               ))}
             </div>
           )}
-          {entry.rule.profile && <p className="mt-1.5 text-sm text-muted-foreground">Hermes profile: {entry.rule.profile}</p>}
+          {agentNameOf(entry.rule) && <p className="mt-1.5 text-sm text-muted-foreground">Agent: {agentNameOf(entry.rule)}</p>}
           {entry.rule.name !== "manual" && (
             <p className="mt-1 text-xs text-muted-foreground">
               Snapshotted at the time this delegation was created — the rule may have since been renamed, edited, or deleted.
@@ -70,24 +86,15 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
               <div>{duration}</div>
             </div>
           )}
-          {entry.totalTokens != null && (
-            <div>
-              <div className="text-xs text-muted-foreground">Tokens</div>
-              <div>{formatTokenUsage(entry.totalTokens)}</div>
-            </div>
-          )}
           {entry.runId && (
             <div>
-              <div className="text-xs text-muted-foreground">Run ID</div>
+              <div className="text-xs text-muted-foreground">Task ID</div>
               <code className="text-xs">{entry.runId}</code>
             </div>
           )}
         </div>
 
-        <div>
-          <div className="mb-1.5 text-xs font-medium text-muted-foreground uppercase">Report</div>
-          {entry.summary ? <SummaryMarkdown text={entry.summary} /> : <p className="text-sm text-muted-foreground">No report yet.</p>}
-        </div>
+        <DelegationReport delegation={entry} />
       </DialogContent>
     </Dialog>
   )
@@ -95,7 +102,10 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
 
 export function DelegationsPage() {
   const [page, setPage] = useState(1)
-  const [status, setStatus] = useState<DelegationStatus | "all">("all")
+  const [searchParams, setSearchParams] = useSearchParams()
+  const status = parseStatusFilter(searchParams.get("status"))
+  const setStatus = (value: StatusFilter) =>
+    setSearchParams(value === "all" ? {} : { status: value }, { replace: true })
   const [search, setSearch] = useState("")
   const [openEntry, setOpenEntry] = useState<DelegationLogEntry | null>(null)
 
@@ -103,7 +113,7 @@ export function DelegationsPage() {
   const rows = data?.data ?? []
 
   const filtered = rows.filter((entry) => {
-    if (status !== "all" && entry.status !== status) return false
+    if (!matchesFilter(entry, status)) return false
     const q = search.trim().toLowerCase()
     if (!q) return true
     return `${entry.alertName} ${entry.rule.name}`.toLowerCase().includes(q)
@@ -170,17 +180,20 @@ export function DelegationsPage() {
                   </td>
                   <td className="px-3 py-2 text-muted-foreground">
                     {entry.rule.name === "manual" ? "Manual" : entry.rule.name}
-                    {entry.rule.profile && <div className="text-xs">→ {entry.rule.profile}</div>}
+                    {agentNameOf(entry.rule) && <div className="text-xs">→ {agentNameOf(entry.rule)}</div>}
                   </td>
                   <td className="px-3 py-2">
-                    <StatusBadge status={entry.status} />
+                    <StatusBadge state={entry.state} outcome={entry.outcome} />
                   </td>
                   <td className="px-3 py-2 whitespace-nowrap text-muted-foreground" title={formatExactTime(entry.delegatedAt)}>
                     {formatRelativeTime(entry.delegatedAt)}
                   </td>
-                  <td className="px-3 py-2 text-right">
+                  <td className="px-3 py-2 text-right whitespace-nowrap">
                     <Button variant="ghost" size="sm" onClick={() => setOpenEntry(entry)}>
                       View
+                    </Button>
+                    <Button variant="ghost" size="sm" nativeButton={false} render={<Link to={`/delegations/${entry.id}`} />}>
+                      Chat
                     </Button>
                   </td>
                 </tr>

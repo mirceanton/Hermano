@@ -1,49 +1,82 @@
 import type { LabelMap } from "./label-map.js";
 
-export type DelegationStatus = "pending" | "dispatched" | "completed" | "failed" | "timed_out" | "cancelled";
+/** Where a delegation is in its lifecycle. `finished` is the only terminal state. */
+export type DelegationState = "pending" | "running" | "awaiting_input" | "finished";
+
+/** Outcomes the agent reports itself. */
+export type AgentDelegationOutcome = "resolved" | "mitigated" | "no_action_needed" | "needs_human" | "failed";
+
+/** Outcomes Hermano sets when the agent didn't (or couldn't) report one. */
+export type HermanoDelegationOutcome = "timed_out" | "cancelled" | "dispatch_failed" | "unreported";
+
+/** How a finished delegation ended. Null until the delegation's state is `finished`. */
+export type DelegationOutcome = AgentDelegationOutcome | HermanoDelegationOutcome;
 
 export interface RuleSnapshot {
   name: string;
   /** Absent for "manual" delegations (operator-triggered, not caused by any rule). */
   matchers?: LabelMap;
-  /** Name of the Hermes profile this delegation was routed to, frozen at match time. Absent when it went to the default Hermes endpoint (Settings → Hermes Agent). */
+  /** Name of the agent this delegation was routed to, frozen at match time. Absent when no default agent existed then, and on delegations from before agents replaced profiles. */
+  agent?: string;
+  /** Name of the legacy profile this delegation was routed to before agents replaced profiles. Only ever present on old history; kept so it still displays. */
   profile?: string;
+  /** Whether the rule (or the manual delegation) had yolo mode on: tool approvals are approved automatically. */
+  yolo?: boolean;
+  /** The rule's dispatch-timeout override (ms), frozen at match time. Absent: the global timeout applies. */
+  dispatchTimeoutMs?: number;
+  /** The rule's awaiting-input-timeout override (ms), frozen at match time. Absent: the global timeout applies. */
+  awaitingInputTimeoutMs?: number;
 }
 
+/** How Hermano authenticates against an agent: not at all, a bearer token, or fixed custom headers. */
+export type AgentAuthType = "none" | "bearer" | "headers";
+
+/** An agent's auth as shown by the API. Secrets are never returned, only whether (or which of) them are set. */
+export type AgentAuth =
+  | { type: "none" }
+  | { type: "bearer"; tokenSet: boolean }
+  | { type: "headers"; headerNames: string[] };
+
 /**
- * A named Hermes endpoint a delegation rule can route to — e.g. one Hermes
- * profile's own api_server (its own port and API_SERVER_KEY), or a profile
- * under a multiplexed gateway's /p/<profile> URL prefix. Rules with no
- * profile use the default endpoint configured under Settings → Hermes Agent.
+ * An A2A agent delegations are sent to, identified by the URL of its agent
+ * card. Exactly one agent is the default: the one rules without an agent,
+ * and manual delegations, use. The env-defined agent (`default (env)`) is
+ * read-only and always the default.
  */
-export interface HermesProfile {
+export interface Agent {
   id: number;
   name: string;
-  url: string;
-  /** Never the actual key — just whether one is configured for this profile. */
-  apiKeySet: boolean;
-  /** Whether this profile inherits its url/apiKey from the global Hermes Agent setting rather than storing its own. */
-  useSharedConnection: boolean;
+  /** The agent card URL. */
+  cardUrl: string;
+  auth: AgentAuth;
+  isDefault: boolean;
+  /** Defined by HERMANO_AGENT_URL / HERMANO_AGENT_TOKEN: read-only, always the default. */
+  isEnv: boolean;
   createdAt: number;
   updatedAt: number;
 }
 
-export interface HermesProfileCreateInput {
+/** Auth as submitted when creating or editing an agent. */
+export type AgentAuthInput =
+  | { type: "none" }
+  /** `token` may be omitted when editing an agent that already has a bearer token, to keep it. */
+  | { type: "bearer"; token?: string }
+  /** Each header's `value` may be omitted when editing, to keep the stored value of the header of the same name. */
+  | { type: "headers"; headers: { name: string; value?: string }[] };
+
+export interface AgentCreateInput {
   name: string;
-  /** Required unless useSharedConnection is true, in which case the global Hermes Agent URL is used. */
-  url?: string;
-  apiKey?: string | null;
-  /** When true, url and apiKey are inherited from the global Hermes Agent setting — no per-profile values are stored. Defaults to false. */
-  useSharedConnection?: boolean;
+  cardUrl: string;
+  auth?: AgentAuthInput;
 }
 
-export interface HermesProfileUpdateInput {
+export interface AgentUpdateInput {
   name?: string;
-  url?: string;
-  /** A new key to store, or null to clear the stored one. Omit to keep it as is. */
-  apiKey?: string | null;
-  /** Set to true to inherit the global Hermes Agent connection; set to false to switch back to per-profile url/apiKey. Omit to keep as is. */
-  useSharedConnection?: boolean;
+  cardUrl?: string;
+  /** Omit to keep the current auth as is. */
+  auth?: AgentAuthInput;
+  /** Only `true` is accepted: the default is changed by making another agent the default. */
+  isDefault?: true;
 }
 
 export interface AlertTrigger {
@@ -58,31 +91,120 @@ export interface DelegationRule {
   name: string;
   matchers: LabelMap;
   enabled: boolean;
-  /** The Hermes profile matching alerts are routed to; null = the default Hermes endpoint. */
-  profileId: number | null;
+  /** The agent matching alerts are routed to; null = the default agent. */
+  agentId: number | null;
+  /** Overrides the default message template; null = use the default. */
+  messageTemplate: string | null;
+  /** Yolo mode: delegations from this rule have their tool approvals approved automatically. */
+  yolo: boolean;
+  /** Overrides the global dispatch timeout (ms) for delegations from this rule; null = use the global value. */
+  dispatchTimeoutMs: number | null;
+  /** Overrides the global awaiting-input timeout (ms) for delegations from this rule; null = use the global value. */
+  awaitingInputTimeoutMs: number | null;
   createdAt: number;
   updatedAt: number;
 }
 
-export interface DelegationUsage {
-  inputTokens: number | null;
-  outputTokens: number | null;
-  totalTokens: number | null;
-}
-
-export interface Delegation extends DelegationUsage {
+export interface Delegation {
   id: number;
   alertId: number;
   triggerId: number | null;
   ruleId: number | null;
   rule: RuleSnapshot;
-  status: DelegationStatus;
+  /** Whether tool approvals are being approved automatically: the rule or manual delegation had yolo on, or a user turned it on mid-run. */
+  yolo: boolean;
+  state: DelegationState;
+  outcome: DelegationOutcome | null;
   runId: string | null;
   delegatedAt: number;
   dispatchedAt: number | null;
   completedAt: number | null;
   summary: string | null;
+  /** Optional sections of the outcome the agent reported. */
+  rootCause: string | null;
+  actionsTaken: string[] | null;
+  followUp: string | null;
   createdAt: number;
+}
+
+/** One piece of a conversation entry. Reasoning is the agent's thinking, shown apart from what it says. */
+export type ConversationPart =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  | { type: "tool_call"; id: string; name: string; args: unknown }
+  | { type: "tool_result"; id: string; name: string; result: unknown }
+  | HitlRequestPart;
+
+/** A link an MCP server asks the person to open out of band, e.g. to sign in. */
+export interface HitlSignIn {
+  /** The MCP server that asked. */
+  server: string;
+  message?: string;
+  url: string;
+}
+
+/** One tool call awaiting a human decision (Kagent's human-in-the-loop extension). */
+export interface HitlTool {
+  /** The approval's own ID, which a decision answers. */
+  id: string;
+  name: string;
+  args: unknown;
+  /** Set when the call waits on a sign-in: approving it means the person finished at the link. */
+  signIn?: HitlSignIn;
+}
+
+/** One question an agent asks the person. Without choices it's answered in free text. */
+export interface HitlQuestion {
+  question: string;
+  choices: string[];
+  /** Whether more than one choice may be picked. */
+  multiple: boolean;
+}
+
+/** What an agent that advertises Kagent's human-in-the-loop extension is waiting for. */
+export type HitlRequestPart =
+  | { type: "approval_request"; tools: HitlTool[]; hint?: string; askedBy?: string }
+  | { type: "question_request"; id: string; questions: HitlQuestion[]; askedBy?: string }
+  | ({ type: "sign_in_request"; id: string } & HitlSignIn);
+
+/** One decision on a requested tool call; a rejection may say why. */
+export interface HitlToolDecision {
+  id: string;
+  approved: boolean;
+  reason?: string;
+}
+
+/** A person's complete answer to a human-in-the-loop request. */
+export type HitlDecision =
+  | { type: "tool_approval"; decisions: HitlToolDecision[] }
+  /** One answer (a list of picks) per question, in the order asked. */
+  | { type: "ask_user"; answers: string[][] }
+  | { type: "sign_in"; action: "continue" | "decline" };
+
+/** What an entry in a delegation's conversation is: an A2A message, a note from Hermano, a human's reply to the agent, or a decision on a human-in-the-loop request. */
+export type ConversationEntryKind = "message" | "note" | "reply" | "decision";
+
+/** Who an entry is from: Hermano (`user`, the message it sent), the agent, or Hermano itself as a system note. */
+export type ConversationRole = "user" | "agent" | "system";
+
+/** One entry of a delegation's stored conversation, oldest first. */
+export interface ConversationEntry {
+  id: number;
+  kind: ConversationEntryKind;
+  role: ConversationRole;
+  /** Who is responsible for the entry when a person is (e.g. a human reply); null otherwise. */
+  author: string | null;
+  parts: ConversationPart[];
+  /** When Hermano stored the entry: the A2A messages carry no timestamp of their own. */
+  at: number;
+}
+
+/** The chat view of one delegation: the alert it's about, its progress and what was said. */
+export interface DelegationConversation {
+  delegation: Delegation;
+  alertName: string;
+  fingerprint: string;
+  entries: ConversationEntry[];
 }
 
 /** The Delegations-log-page projection: a Delegation joined against its parent alert. */
@@ -92,9 +214,10 @@ export interface DelegationLogEntry extends Delegation {
   alertActive: boolean;
 }
 
-export interface LatestDelegationSummary extends DelegationUsage {
+export interface LatestDelegationSummary {
   id: number;
-  status: DelegationStatus;
+  state: DelegationState;
+  outcome: DelegationOutcome | null;
   ruleName: string;
   summary: string | null;
   runId: string | null;
@@ -135,7 +258,8 @@ export interface RelatedEpisode {
   startsAt: number;
   resolvedAt: number | null;
   timesFired: number;
-  latestDelegationStatus: DelegationStatus | null;
+  latestDelegationState: DelegationState | null;
+  latestDelegationOutcome: DelegationOutcome | null;
 }
 
 export interface AlertDetail extends AlertListItem {
@@ -146,15 +270,20 @@ export interface AlertDetail extends AlertListItem {
   relatedEpisodes: RelatedEpisode[];
 }
 
-export interface OverviewStats {
+/** Aggregates over delegations. Outcomes are counted for finished delegations only. */
+export interface DelegationOutcomeStats {
+  outcomeCounts: Record<DelegationOutcome, number>;
+  /** `resolved` + `mitigated` + `no_action_needed` as a share (0..1) of all finished delegations; null while none has finished. */
+  successRate: number | null;
+  /** Delegations whose agent is waiting on a human. */
+  awaitingInput: number;
+}
+
+export interface OverviewStats extends DelegationOutcomeStats {
   openAlerts: number;
   totalResolved: number;
-  dispatched: number;
-  completed: number;
-  failed: number;
   activeRules: number;
   totalRules: number;
-  totalTokens: number;
   undelegatedActive: number;
   failedActive: number;
 }
@@ -195,19 +324,22 @@ export interface SettingsResponse {
     /** Falls back to this server's own http://127.0.0.1:<port> origin when unset — see the caption shown alongside it. */
     publicUrl: LockableField<string>;
   };
-  hermes: {
-    agentUrl: LockableField<string>;
-    /** Never the actual key — just whether one is currently configured (env or DB). */
-    agentApiKeySet: boolean;
-    agentApiKeyLocked: boolean;
+  agent: {
     dispatchTimeoutMs: LockableField<number>;
+    /** How long a delegation may wait for a human reply before its task is cancelled. */
+    awaitingInputTimeoutMs: LockableField<number>;
     pollIntervalMs: LockableField<number>;
   };
-  systemPrompt: {
-    /** The active custom override, or "" if none is set (in which case `default` is what's actually used). */
+  messageTemplate: {
+    /** The default template in effect: the saved one, else the built-in. */
     value: string;
-    isCustom: boolean;
-    default: string;
+    /** The built-in template, which "reset" restores. */
+    builtIn: string;
+  };
+  mcp: {
+    tokenSet: boolean;
+    /** Set via HERMANO_MCP_TOKEN, so it can't be edited here. */
+    tokenLocked: boolean;
   };
   oidc: {
     /** Whole-integration lock: the three OIDC env vars are validated all-or-nothing, so there's no useful per-field lock. */
@@ -226,13 +358,23 @@ export interface SettingsResponse {
   };
 }
 
+export interface MessageTemplatePreview {
+  alertId: number;
+  alertName: string;
+  /** The rendered message body; the fixed outcome-reporting footer is appended on top of this when dispatching. */
+  message: string;
+}
+
+export interface TemplateVariable {
+  name: string;
+  description: string;
+}
+
 export interface SettingsUpdateInput {
   publicUrl?: string | null;
-  hermesAgentUrl?: string | null;
-  hermesAgentApiKey?: string | null;
-  hermesDispatchTimeoutMs?: number | null;
-  hermesPollIntervalMs?: number | null;
-  customSystemPrompt?: string | null;
+  dispatchTimeoutMs?: number | null;
+  awaitingInputTimeoutMs?: number | null;
+  pollIntervalMs?: number | null;
   oidcIssuerUrl?: string | null;
   oidcClientId?: string | null;
   oidcClientSecret?: string | null;
@@ -240,4 +382,7 @@ export interface SettingsUpdateInput {
   pushoverApiToken?: string | null;
   pushoverUserKey?: string | null;
   pushoverNotifyOnCompleted?: boolean | null;
+  mcpToken?: string | null;
+  /** null (or blank) resets to the built-in template. */
+  messageTemplate?: string | null;
 }

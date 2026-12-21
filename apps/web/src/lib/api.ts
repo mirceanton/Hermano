@@ -1,17 +1,21 @@
 import type {
+  Agent,
+  AgentCreateInput,
+  AgentUpdateInput,
   AlertDetail,
   AlertListItem,
   AuthMe,
+  DelegationConversation,
+  HitlDecision,
   DelegationLogEntry,
   DelegationRule,
-  HermesProfile,
-  HermesProfileCreateInput,
-  HermesProfileUpdateInput,
   LabelMap,
+  MessageTemplatePreview,
   OverviewStats,
   Paginated,
   SettingsResponse,
   SettingsUpdateInput,
+  TemplateVariable,
 } from "@hermano/shared"
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -45,8 +49,13 @@ export function fetchAlert(id: number): Promise<AlertDetail> {
   return request<AlertDetail>(`/api/alerts/${id}`)
 }
 
-export function delegateAlert(id: number): Promise<AlertDetail> {
-  return request<AlertDetail>(`/api/alerts/${id}/delegate`, { method: "POST" })
+/** Delegates an alert by hand; with `yolo`, the agent's tool approvals are approved automatically. */
+export function delegateAlert(id: number, yolo: boolean): Promise<AlertDetail> {
+  return request<AlertDetail>(`/api/alerts/${id}/delegate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ yolo }),
+  })
 }
 
 export function cancelDelegation(id: number): Promise<AlertDetail> {
@@ -64,6 +73,33 @@ export function fetchDelegations(filters: DelegationFilters = {}): Promise<Pagin
   return request<Paginated<DelegationLogEntry>>(`/api/delegations${query ? `?${query}` : ""}`)
 }
 
+export function fetchDelegationConversation(id: number): Promise<DelegationConversation> {
+  return request<DelegationConversation>(`/api/delegations/${id}/conversation`)
+}
+
+/** Sends a reply to the agent of a delegation that is awaiting input; returns the updated conversation. */
+export function replyToDelegation(id: number, text: string): Promise<DelegationConversation> {
+  return request<DelegationConversation>(`/api/delegations/${id}/reply`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+  })
+}
+
+/** Approves the tool approval the agent is waiting on, if any, and every later one in the run; returns the updated conversation. */
+export function approveAllRemaining(id: number): Promise<DelegationConversation> {
+  return request<DelegationConversation>(`/api/delegations/${id}/approve-all`, { method: "POST" })
+}
+
+/** Answers the structured request (tool approval, question, sign-in) an agent is waiting on; returns the updated conversation. */
+export function submitDecision(id: number, decision: HitlDecision): Promise<DelegationConversation> {
+  return request<DelegationConversation>(`/api/delegations/${id}/decision`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(decision),
+  })
+}
+
 export function fetchRules(): Promise<DelegationRule[]> {
   return request<DelegationRule[]>("/api/rules")
 }
@@ -72,7 +108,11 @@ export function createRule(input: {
   name: string
   matchers: LabelMap
   enabled: boolean
-  profileId: number | null
+  agentId: number | null
+  messageTemplate: string | null
+  yolo: boolean
+  dispatchTimeoutMs: number | null
+  awaitingInputTimeoutMs: number | null
 }): Promise<DelegationRule> {
   return request<DelegationRule>("/api/rules", {
     method: "POST",
@@ -83,7 +123,7 @@ export function createRule(input: {
 
 export function updateRule(
   id: number,
-  patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; profileId: number | null }>,
+  patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null }>,
 ): Promise<DelegationRule> {
   return request<DelegationRule>(`/api/rules/${id}`, {
     method: "PATCH",
@@ -96,28 +136,28 @@ export function deleteRule(id: number): Promise<void> {
   return request<void>(`/api/rules/${id}`, { method: "DELETE" })
 }
 
-export function fetchProfiles(): Promise<HermesProfile[]> {
-  return request<HermesProfile[]>("/api/profiles")
+export function fetchAgents(): Promise<Agent[]> {
+  return request<Agent[]>("/api/agents")
 }
 
-export function createProfile(input: HermesProfileCreateInput): Promise<HermesProfile> {
-  return request<HermesProfile>("/api/profiles", {
+export function createAgent(input: AgentCreateInput): Promise<Agent> {
+  return request<Agent>("/api/agents", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   })
 }
 
-export function updateProfile(id: number, patch: HermesProfileUpdateInput): Promise<HermesProfile> {
-  return request<HermesProfile>(`/api/profiles/${id}`, {
+export function updateAgent(id: number, patch: AgentUpdateInput): Promise<Agent> {
+  return request<Agent>(`/api/agents/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
   })
 }
 
-export function deleteProfile(id: number): Promise<void> {
-  return request<void>(`/api/profiles/${id}`, { method: "DELETE" })
+export function deleteAgent(id: number): Promise<void> {
+  return request<void>(`/api/agents/${id}`, { method: "DELETE" })
 }
 
 export function fetchAuthMe(): Promise<AuthMe> {
@@ -137,5 +177,17 @@ export function updateSettings(patch: SettingsUpdateInput): Promise<SettingsResp
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(patch),
+  })
+}
+
+export function fetchTemplateVariables(): Promise<TemplateVariable[]> {
+  return request<TemplateVariable[]>("/api/message-template/variables")
+}
+
+export function previewMessageTemplate(input: { template: string; alertId?: number; ruleName?: string }): Promise<MessageTemplatePreview> {
+  return request<MessageTemplatePreview>("/api/message-template/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
   })
 }

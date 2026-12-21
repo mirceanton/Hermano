@@ -3,31 +3,32 @@ import { z } from "zod";
 import type { SettingsResponse } from "@hermano/shared";
 import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
-import { RUN_INSTRUCTIONS } from "../../hermes/prompt.js";
-import { effectiveHermesConfig, effectivePublicUrl, effectivePushoverConfig } from "../../settings/effective.js";
+import { DEFAULT_MESSAGE_TEMPLATE, effectiveMessageTemplate } from "../../a2a/template.js";
+import { effectiveDispatchConfig, effectiveMcpToken, effectivePublicUrl, effectivePushoverConfig } from "../../settings/effective.js";
 import { getSettingsRow, updateSettingsRow, type SettingsPatch } from "../../settings/queries.js";
 
 function toSettingsResponse(config: Config, db: DbClient): SettingsResponse {
   const settings = getSettingsRow(db);
   const locks = config.envLocks;
-  const hermes = effectiveHermesConfig(config, settings);
+  const dispatch = effectiveDispatchConfig(config, settings);
   const pushover = effectivePushoverConfig(config, settings);
 
   return {
     general: {
       publicUrl: { value: effectivePublicUrl(config, settings), locked: locks.publicUrl },
     },
-    hermes: {
-      agentUrl: { value: hermes.baseUrl, locked: locks.hermesAgentUrl },
-      agentApiKeySet: Boolean(hermes.apiKey),
-      agentApiKeyLocked: locks.hermesAgentApiKey,
-      dispatchTimeoutMs: { value: hermes.dispatchTimeoutMs, locked: locks.hermesDispatchTimeoutMs },
-      pollIntervalMs: { value: hermes.pollIntervalMs, locked: locks.hermesPollIntervalMs },
+    agent: {
+      dispatchTimeoutMs: { value: dispatch.dispatchTimeoutMs, locked: locks.dispatchTimeoutMs },
+      awaitingInputTimeoutMs: { value: dispatch.awaitingInputTimeoutMs, locked: locks.awaitingInputTimeoutMs },
+      pollIntervalMs: { value: dispatch.pollIntervalMs, locked: locks.pollIntervalMs },
     },
-    systemPrompt: {
-      value: settings.customSystemPrompt ?? "",
-      isCustom: Boolean(settings.customSystemPrompt?.trim()),
-      default: RUN_INSTRUCTIONS,
+    messageTemplate: {
+      value: effectiveMessageTemplate(null, settings.messageTemplate),
+      builtIn: DEFAULT_MESSAGE_TEMPLATE,
+    },
+    mcp: {
+      tokenSet: Boolean(effectiveMcpToken(config, settings)),
+      tokenLocked: locks.mcpToken,
     },
     oidc: {
       locked: locks.oidc,
@@ -60,11 +61,9 @@ const nullableBoolean = z.boolean().nullable().optional();
 
 const updateBodySchema = z.object({
   publicUrl: nullableString,
-  hermesAgentUrl: nullableString,
-  hermesAgentApiKey: nullableString,
-  hermesDispatchTimeoutMs: nullablePositiveInt,
-  hermesPollIntervalMs: nullablePositiveInt,
-  customSystemPrompt: nullableString,
+  dispatchTimeoutMs: nullablePositiveInt,
+  awaitingInputTimeoutMs: nullablePositiveInt,
+  pollIntervalMs: nullablePositiveInt,
   oidcIssuerUrl: nullableString,
   oidcClientId: nullableString,
   oidcClientSecret: nullableString,
@@ -72,15 +71,16 @@ const updateBodySchema = z.object({
   pushoverApiToken: nullableString,
   pushoverUserKey: nullableString,
   pushoverNotifyOnCompleted: nullableBoolean,
+  mcpToken: nullableString,
+  messageTemplate: nullableString,
 });
 
 // Maps each editable body field to the EnvLocks key (if any) that locks it.
 const FIELD_LOCKS = {
   publicUrl: "publicUrl",
-  hermesAgentUrl: "hermesAgentUrl",
-  hermesAgentApiKey: "hermesAgentApiKey",
-  hermesDispatchTimeoutMs: "hermesDispatchTimeoutMs",
-  hermesPollIntervalMs: "hermesPollIntervalMs",
+  dispatchTimeoutMs: "dispatchTimeoutMs",
+  awaitingInputTimeoutMs: "awaitingInputTimeoutMs",
+  pollIntervalMs: "pollIntervalMs",
   oidcIssuerUrl: "oidc",
   oidcClientId: "oidc",
   oidcClientSecret: "oidc",
@@ -88,6 +88,7 @@ const FIELD_LOCKS = {
   pushoverApiToken: "pushoverApiToken",
   pushoverUserKey: "pushoverUserKey",
   pushoverNotifyOnCompleted: "pushoverNotifyOnCompleted",
+  mcpToken: "mcpToken",
 } as const;
 
 export function registerSettingsRoutes(app: FastifyInstance, db: DbClient, config: Config): void {

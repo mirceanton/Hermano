@@ -3,7 +3,7 @@ import { loadConfig } from "../config.js";
 import { createTestDb } from "../db/test-helpers.js";
 import { alerts, type AlertRow } from "../db/schema.js";
 import { updateSettingsRow } from "../settings/queries.js";
-import { notifyDelegationOutcome, notifyRecurrence, notifyUnmanagedFiring, notifyUnmanagedResolved } from "./notify.js";
+import { notifyAwaitingInput, notifyDelegationOutcome, notifyRecurrence, notifyUnmanagedFiring, notifyUnmanagedResolved } from "./notify.js";
 
 const BASE_ENV = { HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" };
 
@@ -110,7 +110,7 @@ describe("pushover/notify", () => {
   });
 
   describe("notifyDelegationOutcome", () => {
-    it("skips a completed outcome by default (notifyOnCompleted off)", async () => {
+    it("skips a resolved outcome by default (notifyOnCompleted off)", async () => {
       const db = createTestDb();
       const config = loadConfig(BASE_ENV);
       updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
@@ -118,12 +118,12 @@ describe("pushover/notify", () => {
       const fetchSpy = vi.fn();
       vi.stubGlobal("fetch", fetchSpy);
 
-      await notifyDelegationOutcome(db, config, alert, "completed", "fixed it");
+      await notifyDelegationOutcome(db, config, alert, "resolved", "fixed it");
 
       expect(fetchSpy).not.toHaveBeenCalled();
     });
 
-    it("sends a completed outcome (low priority) once notifyOnCompleted is on", async () => {
+    it("sends a resolved outcome (low priority) once notifyOnCompleted is on", async () => {
       const db = createTestDb();
       const config = loadConfig(BASE_ENV);
       updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key", pushoverNotifyOnCompleted: true });
@@ -131,14 +131,14 @@ describe("pushover/notify", () => {
       const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
       vi.stubGlobal("fetch", fetchSpy);
 
-      await notifyDelegationOutcome(db, config, alert, "completed", "fixed it");
+      await notifyDelegationOutcome(db, config, alert, "resolved", "fixed it");
 
       const body = fetchCalls(fetchSpy)[0]!;
       expect(body.get("priority")).toBe("-1");
       expect(body.get("message")).toContain("fixed it");
     });
 
-    it.each(["failed", "timed_out"] as const)("always sends a %s outcome at high priority", async (status) => {
+    it.each(["failed", "timed_out", "unreported", "dispatch_failed"] as const)("always sends a %s outcome at high priority", async (outcome) => {
       const db = createTestDb();
       const config = loadConfig(BASE_ENV);
       updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
@@ -146,11 +146,132 @@ describe("pushover/notify", () => {
       const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
       vi.stubGlobal("fetch", fetchSpy);
 
-      await notifyDelegationOutcome(db, config, alert, status, "could not fix it");
+      await notifyDelegationOutcome(db, config, alert, outcome, "could not fix it");
 
       const body = fetchCalls(fetchSpy)[0]!;
       expect(body.get("priority")).toBe("1");
       expect(body.get("message")).toContain("could not fix it");
     });
+
+    it("sends a mitigated outcome at normal priority, with the reported sections", async () => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, "mitigated", "scaled up", {
+        rootCause: "traffic spike",
+        actionsTaken: ["added two replicas"],
+        followUp: "review the autoscaler",
+      });
+
+      const body = fetchCalls(fetchSpy)[0]!;
+      expect(body.get("priority")).toBe("0");
+      expect(body.get("message")).toContain("scaled up");
+      expect(body.get("message")).toContain("Root cause: traffic spike");
+      expect(body.get("message")).toContain("- added two replicas");
+      expect(body.get("message")).toContain("Follow-up: review the autoscaler");
+    });
+
+    it("sends needs_human at high priority", async () => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, "needs_human", "cannot get past the firewall");
+
+      const body = fetchCalls(fetchSpy)[0]!;
+      expect(body.get("priority")).toBe("1");
+      expect(body.get("message")).toContain("needs a human");
+    });
+
+    it("skips no_action_needed unless notifyOnCompleted is on", async () => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, "no_action_needed", "false alarm");
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      updateSettingsRow(db, { pushoverNotifyOnCompleted: true });
+      await notifyDelegationOutcome(db, config, alert, "no_action_needed", "false alarm");
+      expect(fetchCalls(fetchSpy)[0]?.get("priority")).toBe("-1");
+    });
+
+    it.each([
+      ["needs_human", "1"],
+      ["failed", "1"],
+      ["unreported", "1"],
+      ["timed_out", "1"],
+      ["dispatch_failed", "1"],
+      ["mitigated", "0"],
+    ] as const)("notifies %s at priority %s even with notifyOnCompleted off", async (outcome, priority) => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key", pushoverNotifyOnCompleted: false });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, outcome, "the summary");
+
+      const body = fetchCalls(fetchSpy)[0]!;
+      expect(body.get("priority")).toBe(priority);
+      expect(body.get("message")).toContain("the summary");
+      expect(`${body.get("title")} ${body.get("message")}`).not.toMatch(/hermes/i);
+    });
+
+    it.each(["resolved", "no_action_needed"] as const)("sends %s at low priority only when notifyOnCompleted is on", async (outcome) => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, outcome, "done");
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      updateSettingsRow(db, { pushoverNotifyOnCompleted: true });
+      await notifyDelegationOutcome(db, config, alert, outcome, "done");
+      expect(fetchCalls(fetchSpy)[0]?.get("priority")).toBe("-1");
+    });
+
+    it("never notifies for a cancelled delegation", async () => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn();
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, "cancelled", "cancelled by user");
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+  });
+
+  it("sends an awaiting-input push at high priority, linking to the reply view", async () => {
+    const db = createTestDb();
+    const config = loadConfig(BASE_ENV);
+    updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+    const alert = insertAlert(db);
+    const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchSpy);
+
+    await notifyAwaitingInput(db, config, alert, 7, "Should I restart the database?");
+
+    const body = fetchCalls(fetchSpy)[0]!;
+    expect(body.get("priority")).toBe("1");
+    expect(body.get("message")).toContain("Should I restart the database?");
+    expect(body.get("url")).toBe(`${config.webBaseUrl}/delegations/7`);
   });
 });

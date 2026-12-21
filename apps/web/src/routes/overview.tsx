@@ -1,11 +1,11 @@
-import type { AlertListItem } from "@hermano/shared"
+import type { AlertListItem, DelegationOutcome } from "@hermano/shared"
 import { useState } from "react"
-import { useNavigate } from "react-router"
+import { Link, useNavigate } from "react-router"
 import { RuleDialog } from "@/components/rule-dialog"
-import { StatusBadge } from "@/components/status-badge"
+import { isRetryableOutcome, StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
-import { formatRelativeTime, formatTokenCount, truncate } from "@/lib/format"
+import { formatRelativeTime, truncate } from "@/lib/format"
 import { useAlerts, useDelegateAlert, useOverview } from "@/lib/queries"
 import { severityTextClass } from "@/lib/severity"
 
@@ -15,6 +15,35 @@ function StatTile({ label, value }: { label: string; value: React.ReactNode }) {
       <div className="font-heading text-2xl font-extrabold">{value}</div>
       <div className="mt-0.5 text-[10.5px] tracking-wide text-muted-foreground uppercase">{label}</div>
     </div>
+  )
+}
+
+const OUTCOME_TILES: Array<{ outcome: DelegationOutcome; label: string }> = [
+  { outcome: "resolved", label: "Resolved" },
+  { outcome: "mitigated", label: "Mitigated" },
+  { outcome: "no_action_needed", label: "No Action Needed" },
+  { outcome: "needs_human", label: "Needs Human" },
+  { outcome: "failed", label: "Failed" },
+  { outcome: "timed_out", label: "Timed Out" },
+  { outcome: "cancelled", label: "Cancelled" },
+  { outcome: "dispatch_failed", label: "Dispatch Failed" },
+  { outcome: "unreported", label: "Unreported" },
+]
+
+function AwaitingInputPanel({ count }: { count: number }) {
+  if (count === 0) return null
+
+  return (
+    <Link
+      to="/delegations?status=awaiting_input"
+      className="mb-6 flex flex-col items-center gap-1.5 rounded-xl border border-amber-500/50 bg-amber-500/10 p-4 text-center transition-colors hover:border-amber-500"
+    >
+      <div className="text-[11px] font-bold tracking-wide text-amber-700 uppercase dark:text-amber-400">
+        Awaiting your input
+      </div>
+      <div className="font-heading text-3xl font-extrabold">{count}</div>
+      <div className="text-sm text-muted-foreground">delegation(s) waiting for a reply — view them →</div>
+    </Link>
   )
 }
 
@@ -54,7 +83,7 @@ function NeedsAttentionPanel({ undelegated, failed }: { undelegated: number; fai
 function AlertCard({ alert, onForwardKind }: { alert: AlertListItem; onForwardKind: (alert: AlertListItem) => void }) {
   const navigate = useNavigate()
   const delegateNow = useDelegateAlert(alert.id)
-  const status = alert.latestDelegation?.status
+  const latest = alert.latestDelegation
 
   return (
     <div
@@ -65,7 +94,7 @@ function AlertCard({ alert, onForwardKind }: { alert: AlertListItem; onForwardKi
         <div className={`truncate font-heading text-base font-extrabold ${severityTextClass(alert.severity)}`}>
           {alert.alertName}
         </div>
-        {status && <StatusBadge status={status} />}
+        {latest && <StatusBadge state={latest.state} outcome={latest.outcome} />}
       </div>
 
       <div className="flex gap-3 text-[11px] text-muted-foreground">
@@ -83,12 +112,12 @@ function AlertCard({ alert, onForwardKind }: { alert: AlertListItem; onForwardKi
         <Button type="button" variant="ghost" size="sm" onClick={() => onForwardKind(alert)}>
           Forward this kind →
         </Button>
-        {!status && (
+        {!latest && (
           <Button type="button" size="sm" disabled={delegateNow.isPending} onClick={() => delegateNow.mutate()}>
             Delegate now
           </Button>
         )}
-        {(status === "failed" || status === "timed_out" || status === "cancelled") && (
+        {isRetryableOutcome(latest?.outcome) && (
           <Button type="button" size="sm" disabled={delegateNow.isPending} onClick={() => delegateNow.mutate()}>
             Retry
           </Button>
@@ -107,15 +136,13 @@ export function OverviewPage() {
 
   return (
     <div>
+      {stats && <AwaitingInputPanel count={stats.awaitingInput} />}
       {stats && <NeedsAttentionPanel undelegated={stats.undelegatedActive} failed={stats.failedActive} />}
 
       {stats && (
         <div className="mb-6 flex flex-wrap rounded-xl border">
           <StatTile label="Open Alerts" value={stats.openAlerts} />
           <StatTile label="Resolved" value={stats.totalResolved} />
-          <StatTile label="Sessions Dispatched" value={stats.dispatched} />
-          <StatTile label="Completed by Agent" value={stats.completed} />
-          <StatTile label="Failed / Timed Out" value={stats.failed} />
           <StatTile
             label="Active Rules"
             value={
@@ -125,7 +152,18 @@ export function OverviewPage() {
               </>
             }
           />
-          <StatTile label="Tokens Used" value={formatTokenCount(stats.totalTokens)} />
+        </div>
+      )}
+
+      {stats && (
+        <div className="mb-6 flex flex-wrap rounded-xl border">
+          <StatTile
+            label="Success Rate"
+            value={stats.successRate === null ? "—" : `${Math.round(stats.successRate * 100)}%`}
+          />
+          {OUTCOME_TILES.map(({ outcome, label }) => (
+            <StatTile key={outcome} label={label} value={stats.outcomeCounts[outcome]} />
+          ))}
         </div>
       )}
 

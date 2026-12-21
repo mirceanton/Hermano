@@ -1,6 +1,7 @@
 import type { Config, PushoverConfig } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AlertRow } from "../db/schema.js";
+import type { DelegationOutcome } from "@hermano/shared";
 import { effectivePublicUrl, effectivePushoverConfig } from "../settings/effective.js";
 import { getSettingsRow } from "../settings/queries.js";
 import { PushoverClient } from "./client.js";
@@ -12,6 +13,10 @@ function truncate(s: string, max: number): string {
 
 function alertUrl(publicUrl: string, alert: AlertRow): string {
   return `${publicUrl}/alerts/${alert.id}`;
+}
+
+function delegationUrl(publicUrl: string, delegationId: number): string {
+  return `${publicUrl}/delegations/${delegationId}`;
 }
 
 function resolvePushover(db: DbClient, config: Config): { pushover: PushoverConfig; client: PushoverClient; publicUrl: string } {
@@ -60,7 +65,7 @@ export async function notifyUnmanagedResolved(db: DbClient, config: Config, aler
 }
 
 /**
- * An alert fired again after previously being marked "completed" by Hermes
+ * An alert fired again after the agent resolved or mitigated it
  * — either the same episode never actually stopped firing, or it resolved
  * and a brand-new episode started later. Either way, the fix didn't hold.
  */
@@ -70,29 +75,54 @@ export async function notifyRecurrence(db: DbClient, config: Config, alert: Aler
 
   await client.send({
     title: `⚠️ ${alert.alertName} fired again`,
-    message: "This alert was previously marked fixed by Hermes and has started firing again. See Hermano for the full history.",
+    message: "The agent resolved or mitigated this alert earlier, and it has started firing again. See Hermano for the full history.",
     priority: 1,
     url: alertUrl(publicUrl, alert),
     urlTitle: "View in Hermano",
   });
 }
 
-/** A delegation reached a terminal outcome. "completed" is skipped unless notifyOnCompleted is on (default off). */
+/** The optional sections of an outcome the agent reported, shown in the notification next to the summary. */
+export interface OutcomeDetails {
+  rootCause?: string | null | undefined;
+  actionsTaken?: string[] | null | undefined;
+  followUp?: string | null | undefined;
+}
+
+function outcomeMessage(summary: string, details: OutcomeDetails): string {
+  const sections = [
+    truncate(summary, 500),
+    details.rootCause ? `Root cause: ${truncate(details.rootCause, 200)}` : null,
+    details.actionsTaken?.length ? `Actions taken:\n${details.actionsTaken.map((a) => `- ${truncate(a, 100)}`).join("\n")}` : null,
+    details.followUp ? `Follow-up: ${truncate(details.followUp, 200)}` : null,
+  ];
+  return truncate(sections.filter((section): section is string => Boolean(section)).join("\n\n"), 1000);
+}
+
+/**
+ * A delegation reached an outcome — reported by the agent, or set by Hermano
+ * when the task ended. "cancelled" is never notified; "resolved" and
+ * "no_action_needed" are skipped unless notifyOnCompleted is on (default off).
+ */
 export async function notifyDelegationOutcome(
   db: DbClient,
   config: Config,
   alert: AlertRow,
-  status: "completed" | "failed" | "timed_out",
+  outcome: DelegationOutcome,
   summary: string,
+  details: OutcomeDetails = {},
 ): Promise<void> {
   const { pushover, client, publicUrl } = resolvePushover(db, config);
-  if (status === "completed" && !pushover.notifyOnCompleted) return;
+  if (outcome === "cancelled") return;
+  const quiet = outcome === "resolved" || outcome === "no_action_needed";
+  if (quiet && !pushover.notifyOnCompleted) return;
   if (!client.enabled()) return;
 
-  if (status === "completed") {
+  const message = outcomeMessage(summary, details);
+  if (quiet) {
     await client.send({
-      title: `🤖 ${alert.alertName} fixed`,
-      message: truncate(summary, 800),
+      title: outcome === "resolved" ? `🤖 ${alert.alertName} fixed` : `🤖 ${alert.alertName} needs no action`,
+      message,
       priority: -1,
       url: alertUrl(publicUrl, alert),
       urlTitle: "View in Hermano",
@@ -100,12 +130,45 @@ export async function notifyDelegationOutcome(
     return;
   }
 
-  const label = status === "timed_out" ? "timed out trying" : "failed";
+  if (outcome === "mitigated") {
+    await client.send({
+      title: `🩹 ${alert.alertName} mitigated`,
+      message,
+      priority: 0,
+      url: alertUrl(publicUrl, alert),
+      urlTitle: "View in Hermano",
+    });
+    return;
+  }
+
+  const label = {
+    needs_human: "needs a human to deal with this alert",
+    timed_out: "timed out trying to fix this alert",
+    unreported: "finished without reporting an outcome for this alert",
+  }[outcome as string] ?? "failed to fix this alert";
   await client.send({
     title: `🚨 ${alert.alertName} needs you`,
-    message: `Hermes ${label} to fix this alert.\n\n${truncate(summary, 800)}`,
+    message: `The agent ${label}.\n\n${message}`,
     priority: 1,
     url: alertUrl(publicUrl, alert),
     urlTitle: "View in Hermano",
+  });
+}
+
+/**
+ * The agent paused a delegation to ask a question. Always pushed at high priority,
+ * linking to the delegation's chat view, which has the reply box. Called when a delegation
+ * moves into the `awaiting_input` state.
+ */
+export async function notifyAwaitingInput(db: DbClient, config: Config, alert: AlertRow, delegationId: number, question: string): Promise<void> {
+  const { client, publicUrl } = resolvePushover(db, config);
+  if (!client.enabled()) return;
+
+  await client.send({
+    title: `❓ ${alert.alertName} needs your input`,
+    message: `The agent is waiting for your reply.\n\n${truncate(question, 500)}`,
+    priority: 1,
+    url: delegationUrl(publicUrl, delegationId),
+    urlTitle: "Reply in Hermano",
   });
 }

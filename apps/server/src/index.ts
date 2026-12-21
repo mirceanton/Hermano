@@ -1,9 +1,10 @@
 import { buildApp } from "./api/app.js";
+import { rulesWithoutAgentWarning, syncEnvAgent } from "./agents/queries.js";
 import { initOidcClient } from "./auth/oidc.js";
 import { loadConfig, type Config } from "./config.js";
 import { createDbClient } from "./db/client.js";
 import { runMigrations } from "./db/migrate.js";
-import { startSweeper } from "./delegate/delegate.js";
+import { resumeRunningDelegations, startSweeper } from "./delegate/delegate.js";
 import { startReconciler } from "./reconcile/reconcile.js";
 import { effectiveOidcConfig } from "./settings/effective.js";
 import { ensureSessionSecret, getSettingsRow } from "./settings/queries.js";
@@ -12,6 +13,7 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const db = createDbClient(config.databasePath);
   runMigrations(db);
+  syncEnvAgent(db, config.envAgent);
 
   // Merge the Settings page's DB-persisted OIDC config (if any) into the
   // env-only config loadConfig() returned — env still always wins (see
@@ -41,16 +43,19 @@ async function main(): Promise<void> {
         : `OIDC auth configured (issuer: ${runtimeConfig.oidc.issuerUrl}) but discovery did not complete — login is unavailable until the next restart`,
   );
   app.log.info(
-    config.hermes.baseUrl !== ""
-      ? `Hermes dispatch enabled (${config.hermes.baseUrl})`
-      : "Hermes dispatch is not configured via environment — check the Settings page",
+    config.envAgent
+      ? `default (env) agent enabled (agent card: ${config.envAgent.cardUrl})`
+      : "no agent defined via environment (HERMANO_AGENT_URL unset) — manage agents on the Settings page",
   );
+  const agentWarning = rulesWithoutAgentWarning(db);
+  if (agentWarning) app.log.warn(agentWarning);
   app.log.info(
     config.alertmanager.baseUrl !== ""
       ? `Alertmanager reconciliation enabled (${config.alertmanager.baseUrl}, every ${config.alertmanager.reconcileIntervalMs}ms)`
       : "Alertmanager reconciliation is not configured (HERMANO_ALERTMANAGER_URL unset) — resolved alerts rely solely on webhook delivery",
   );
 
+  resumeRunningDelegations(db, runtimeConfig);
   const stopSweeper = startSweeper(db, runtimeConfig);
   const stopReconciler = startReconciler(db, runtimeConfig);
   app.addHook("onClose", async () => {
@@ -62,7 +67,7 @@ async function main(): Promise<void> {
 
   // Graceful shutdown: stop accepting new connections and run onClose hooks
   // (including the sweeper above) before exiting. In-flight dispatchOne
-  // workers (see delegate.ts) are not awaited here — they poll a Hermes run
+  // workers (see delegate.ts) are not awaited here — they poll an A2A task
   // to completion with no cancellation hook, so waiting on them would need
   // its own bounded grace period; the sweeper's crash-recovery sweep on next
   // boot already resolves any delegation abandoned mid-flight. A repeated

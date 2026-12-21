@@ -43,6 +43,69 @@
       "when": 1791036000000,
       "tag": "0005_swift_black_widow",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1791122400000,
+      "tag": "0006_delegation_state_outcome",
+      "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "6",
+      "when": 1791208800000,
+      "tag": "0007_a2a_dispatch",
+      "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "6",
+      "when": 1791295200000,
+      "tag": "0008_a2a_agents",
+      "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1791381600000,
+      "tag": "0009_mcp_report_outcome",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1791468000000,
+      "tag": "0010_message_templates",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1791554400000,
+      "tag": "0011_delegation_entries",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1791640800000,
+      "tag": "0012_awaiting_input",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1791727200000,
+      "tag": "0013_yolo",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1791813600000,
+      "tag": "0014_rule_timeouts",
+      "breakpoints": true
     }
   ]
 }

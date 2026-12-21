@@ -25,7 +25,7 @@ interface GettableAlert {
  * (GET /api/v2/alerts) — used only by reconcile/reconcile.ts to double-check
  * that alerts Hermano still considers active are actually still active per
  * Alertmanager, independent of webhook delivery (see issue #20). Unrelated
- * to HermesClient/hermes/client.ts, which talks to a completely different
+ * to A2aClient/a2a/client.ts, which talks to a completely different
  * service.
  */
 export class AlertmanagerClient {

@@ -10,10 +10,10 @@ describe("loadConfig", () => {
     const config = loadConfig(BASE_ENV);
     expect(config.port).toBe(8080);
     expect(config.webhookSharedSecret).toBeNull();
-    expect(config.hermes).toEqual({
-      baseUrl: "",
-      apiKey: undefined,
+    expect(config.envAgent).toBeNull();
+    expect(config.dispatch).toEqual({
       dispatchTimeoutMs: 30 * 60_000,
+      awaitingInputTimeoutMs: 24 * 60 * 60_000,
       pollIntervalMs: 3_000,
     });
     expect(config.pushover).toEqual({
@@ -29,16 +29,17 @@ describe("loadConfig", () => {
     expect(config.staticWebDir).toBeNull();
     expect(config.publicUrl).toBe(config.webBaseUrl);
     expect(config.envLocks).toEqual({
-      hermesAgentUrl: false,
-      hermesAgentApiKey: false,
-      hermesDispatchTimeoutMs: false,
-      hermesPollIntervalMs: false,
+      dispatchTimeoutMs: false,
+      awaitingInputTimeoutMs: false,
+      pollIntervalMs: false,
       oidc: false,
       pushoverApiToken: false,
       pushoverUserKey: false,
       pushoverNotifyOnCompleted: false,
       publicUrl: false,
+      mcpToken: false,
     });
+    expect(config.mcpToken).toBeNull();
   });
 
   it("honors STATIC_WEB_DIR when set", () => {
@@ -51,10 +52,12 @@ describe("loadConfig", () => {
       ...BASE_ENV,
       HERMANO_PORT: "5050",
       HERMANO_WEBHOOK_SHARED_SECRET: "shh",
-      HERMANO_HERMES_AGENT_URL: "http://hermes.internal:8642",
-      HERMANO_HERMES_AGENT_API_KEY: "key123",
-      HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "60000",
-      HERMANO_HERMES_POLL_INTERVAL_MS: "1000",
+      HERMANO_AGENT_URL: "http://agent.internal:8080/card.json",
+      HERMANO_AGENT_TOKEN: "key123",
+      HERMANO_MCP_TOKEN: "mcp-secret",
+      HERMANO_DISPATCH_TIMEOUT_MS: "60000",
+      HERMANO_AWAITING_INPUT_TIMEOUT_MS: "90000",
+      HERMANO_POLL_INTERVAL_MS: "1000",
       HERMANO_PUSHOVER_API_TOKEN: "app-token",
       HERMANO_PUSHOVER_USER_KEY: "user-key",
       HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED: "true",
@@ -65,10 +68,10 @@ describe("loadConfig", () => {
     });
     expect(config.port).toBe(5050);
     expect(config.webhookSharedSecret).toBe("shh");
-    expect(config.hermes).toEqual({
-      baseUrl: "http://hermes.internal:8642",
-      apiKey: "key123",
+    expect(config.envAgent).toEqual({ cardUrl: "http://agent.internal:8080/card.json", token: "key123" });
+    expect(config.dispatch).toEqual({
       dispatchTimeoutMs: 60_000,
+      awaitingInputTimeoutMs: 90_000,
       pollIntervalMs: 1_000,
     });
     expect(config.pushover).toEqual({
@@ -83,16 +86,17 @@ describe("loadConfig", () => {
     expect(config.logLevel).toBe("debug");
     expect(config.publicUrl).toBe("https://hermano.example.com");
     expect(config.envLocks).toEqual({
-      hermesAgentUrl: true,
-      hermesAgentApiKey: true,
-      hermesDispatchTimeoutMs: true,
-      hermesPollIntervalMs: true,
+      dispatchTimeoutMs: true,
+      awaitingInputTimeoutMs: true,
+      pollIntervalMs: true,
       oidc: false,
       pushoverApiToken: true,
       pushoverUserKey: true,
       pushoverNotifyOnCompleted: true,
       publicUrl: true,
+      mcpToken: true,
     });
+    expect(config.mcpToken).toBe("mcp-secret");
   });
 
   it("derives webBaseUrl from the port", () => {
@@ -198,5 +202,29 @@ describe("loadConfig", () => {
         OIDC_CLIENT_SECRET: "secret",
       }),
     ).toThrow(/SESSION_SECRET is required/);
+  });
+
+  describe("removed HERMANO_HERMES_* variables", () => {
+    it("refuses to start and names each leftover with its replacement", () => {
+      expect(() =>
+        loadConfig({
+          ...BASE_ENV,
+          HERMANO_HERMES_AGENT_URL: "http://hermes:8642",
+          HERMANO_HERMES_AGENT_API_KEY: "key",
+          HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "60000",
+          HERMANO_HERMES_POLL_INTERVAL_MS: "1000",
+        }),
+      ).toThrow(
+        /HERMANO_HERMES_AGENT_API_KEY was renamed to HERMANO_AGENT_TOKEN[\s\S]*HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS was renamed to HERMANO_DISPATCH_TIMEOUT_MS[\s\S]*HERMANO_HERMES_AGENT_URL was renamed to HERMANO_AGENT_URL[\s\S]*HERMANO_HERMES_POLL_INTERVAL_MS was renamed to HERMANO_POLL_INTERVAL_MS/,
+      );
+    });
+
+    it("rejects any other HERMANO_HERMES_* variable too", () => {
+      expect(() => loadConfig({ ...BASE_ENV, HERMANO_HERMES_FOO: "x" })).toThrow(/HERMANO_HERMES_FOO is no longer supported/);
+    });
+
+    it("does not treat the old names as aliases", () => {
+      expect(() => loadConfig({ ...BASE_ENV, HERMANO_HERMES_AGENT_URL: "http://hermes:8642" })).toThrow();
+    });
   });
 });

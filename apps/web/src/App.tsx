@@ -3,6 +3,7 @@ import { AppShell } from "@/components/app-shell"
 import { AuthGate } from "@/components/auth-gate"
 import { AlertDetailPage } from "@/routes/alert-detail"
 import { AlertsHistoryPage } from "@/routes/alerts-history"
+import { DelegationChatPage } from "@/routes/delegation-chat"
 import { DelegationsPage } from "@/routes/delegations"
 import { OverviewPage } from "@/routes/overview"
 import { RulesPage } from "@/routes/rules"
@@ -22,6 +23,7 @@ export default function App() {
         <Route path="alerts" element={<AlertsHistoryPage />} />
         <Route path="alerts/:id" element={<AlertDetailPage />} />
         <Route path="delegations" element={<DelegationsPage />} />
+        <Route path="delegations/:id" element={<DelegationChatPage />} />
         <Route path="rules" element={<RulesPage />} />
         <Route path="settings" element={<SettingsPage />} />
       </Route>

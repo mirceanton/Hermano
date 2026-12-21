@@ -1,3 +1,5 @@
+import type { RuleSnapshot } from "@hermano/shared"
+
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
 const DAY = 24 * HOUR
@@ -39,19 +41,6 @@ export function formatExactTime(ms: number | null): string {
   })
 }
 
-/** Compact human-readable token count (e.g. "2.2M", "3.4K", "512"). */
-export function formatTokenCount(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`
-  return String(n)
-}
-
-/** A nullable per-delegation token count as "2.2M tokens", or "" when Hermes never reported usage. */
-export function formatTokenUsage(n: number | null): string {
-  if (n == null) return ""
-  return `${formatTokenCount(n)} tokens`
-}
-
 /** How long a delegation took from dispatch (or creation, if never dispatched) to completion. "" if not yet complete. */
 export function formatDuration(delegatedAt: number | null, dispatchedAt: number | null, completedAt: number | null): string {
   if (completedAt == null) return ""
@@ -76,4 +65,9 @@ export function truncate(s: string, max: number): string {
   const chars = Array.from(s.trim())
   if (chars.length <= max) return chars.join("")
   return chars.slice(0, max).join("") + "…"
+}
+
+/** The agent a delegation went to, falling back to the legacy profile name that old history carries instead. */
+export function agentNameOf(rule: RuleSnapshot): string | undefined {
+  return rule.agent ?? rule.profile
 }
