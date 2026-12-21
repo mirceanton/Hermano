@@ -389,6 +389,20 @@ describe("agent routing", () => {
     expect(getLatestDelegation(db, getActiveAlert(db, "fp2").id)!.ruleSnapshot.yolo).toBeUndefined();
   });
 
+  it("freezes the rule's timeout overrides onto the delegation, and leaves them out when unset", () => {
+    const db = createTestDb();
+    createRule(db, { name: "slow", matchers: { alertname: "Crash" }, enabled: true, agentId: null, dispatchTimeoutMs: 7_200_000, awaitingInputTimeoutMs: 600_000 });
+    createRule(db, { name: "plain", matchers: { alertname: "Other" }, enabled: true, agentId: null });
+
+    processWebhook(db, firingPayload("fp1", "Crash"));
+    processWebhook(db, firingPayload("fp2", "Other"));
+
+    expect(getLatestDelegation(db, getActiveAlert(db, "fp1").id)!.ruleSnapshot).toMatchObject({ dispatchTimeoutMs: 7_200_000, awaitingInputTimeoutMs: 600_000 });
+    const plain = getLatestDelegation(db, getActiveAlert(db, "fp2").id)!.ruleSnapshot;
+    expect(plain).not.toHaveProperty("dispatchTimeoutMs");
+    expect(plain).not.toHaveProperty("awaitingInputTimeoutMs");
+  });
+
   it("sends the delegation to the default agent when the rule has no agent", () => {
     const db = createTestDb();
     const fallback = newAgent(db, "default-bot");

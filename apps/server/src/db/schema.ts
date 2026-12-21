@@ -114,6 +114,9 @@ export const delegationRules = sqliteTable("delegation_rules", {
   messageTemplate: text("message_template"),
   // Yolo mode: delegations from this rule auto-approve tool approvals.
   yolo: integer("yolo", { mode: "boolean" }).notNull().default(false),
+  // Per-rule overrides of the global dispatch / awaiting-input timeouts (ms); null = use the global value.
+  dispatchTimeoutMs: integer("dispatch_timeout_ms"),
+  awaitingInputTimeoutMs: integer("awaiting_input_timeout_ms"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });

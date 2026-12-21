@@ -22,6 +22,10 @@ export interface RuleSnapshot {
   profile?: string;
   /** Whether the rule (or the manual delegation) had yolo mode on: tool approvals are approved automatically. */
   yolo?: boolean;
+  /** The rule's dispatch-timeout override (ms), frozen at match time. Absent: the global timeout applies. */
+  dispatchTimeoutMs?: number;
+  /** The rule's awaiting-input-timeout override (ms), frozen at match time. Absent: the global timeout applies. */
+  awaitingInputTimeoutMs?: number;
 }
 
 /** How Hermano authenticates against an agent: not at all, a bearer token, or fixed custom headers. */
@@ -93,6 +97,10 @@ export interface DelegationRule {
   messageTemplate: string | null;
   /** Yolo mode: delegations from this rule have their tool approvals approved automatically. */
   yolo: boolean;
+  /** Overrides the global dispatch timeout (ms) for delegations from this rule; null = use the global value. */
+  dispatchTimeoutMs: number | null;
+  /** Overrides the global awaiting-input timeout (ms) for delegations from this rule; null = use the global value. */
+  awaitingInputTimeoutMs: number | null;
   createdAt: number;
   updatedAt: number;
 }

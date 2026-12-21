@@ -236,6 +236,7 @@ Worth knowing:
 - Each delegation records which agent it was sent to, shown on the alert, Delegations page and timeline. Cancelling a task cancels it on that same agent, even if the default has changed since. If that agent has since been deleted, the cancel is recorded locally only.
 - A delegation that needs the default agent when none exists ends as `dispatch_failed` with the summary "no default agent configured".
 - The dispatch timeout and poll interval are shared by all agents (Settings → Dispatch).
+- A rule can override the dispatch timeout and the awaiting-input timeout (for example a longer budget for slow database investigations); leave them empty to use the global values from Settings → Dispatch. The poll interval can't be overridden. The values are frozen onto each delegation when the rule matches, so editing a rule doesn't affect delegations already running, while a global change still applies to delegations whose rule has no override.
 - **Upgrading from Hermes profiles:** profiles, and the Hermes URL and key that were saved on the Settings page, are discarded rather than migrated. Every rule moves to the default agent, so add your agent(s) again (or set `HERMANO_AGENT_URL`) after upgrading. Past delegations keep the profile name stored with them, so history still shows where they went.
 
 ## Notifying you via Pushover

@@ -39,6 +39,8 @@ function rule(overrides: Partial<DelegationRuleRow>): DelegationRuleRow {
     agentId: null,
     messageTemplate: null,
     yolo: false,
+    dispatchTimeoutMs: null,
+    awaitingInputTimeoutMs: null,
     createdAt: now,
     updatedAt: now,
     ...overrides,

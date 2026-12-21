@@ -132,6 +132,37 @@ describe("delegation state transitions", () => {
     expect(getLatestDelegation(db, alert.id)).toMatchObject({ outcome: "mitigated", actionsTaken: null });
   });
 
+  it("the sweeper honours a delegation's own timeouts over the global ones", () => {
+    const db = createTestDb();
+    const old = new Date(Date.now() - 3_600_000);
+    const base = { delegatedAt: old, createdAt: old };
+    const running = (fp: string, ruleSnapshot: { name: string; dispatchTimeoutMs?: number }) => {
+      const alert = createAlert(db, fp);
+      db.insert(delegations).values({ ...base, ruleSnapshot, alertId: alert.id, state: "running", runId: fp, dispatchedAt: old }).run();
+      return alert;
+    };
+    const waiting = (fp: string, ruleSnapshot: { name: string; awaitingInputTimeoutMs?: number }) => {
+      const alert = createAlert(db, fp);
+      db.insert(delegations).values({ ...base, ruleSnapshot, alertId: alert.id, state: "awaiting_input", runId: fp, dispatchedAt: old, awaitingSince: old }).run();
+      return alert;
+    };
+    const longRun = running("fp-long-run", { name: "slow", dispatchTimeoutMs: 7_200_000 });
+    const shortRun = running("fp-short-run", { name: "fast", dispatchTimeoutMs: 1_000 });
+    const globalRun = running("fp-global-run", { name: "plain" });
+    const longWait = waiting("fp-long-wait", { name: "slow", awaitingInputTimeoutMs: 7_200_000 });
+    const globalWait = waiting("fp-global-wait", { name: "plain" });
+
+    // The global timeouts (30m) have passed for everything but what a rule gave more time.
+    const result = sweepStaleDelegations(db, 60_000, { dispatchTimeoutMs: 1_800_000, awaitingInputTimeoutMs: 1_800_000 });
+
+    expect(result).toEqual({ failed: 0, timedOut: 3 });
+    expect(getLatestDelegation(db, longRun.id)!.state).toBe("running");
+    expect(getLatestDelegation(db, shortRun.id)).toMatchObject({ state: "finished", outcome: "timed_out" });
+    expect(getLatestDelegation(db, globalRun.id)).toMatchObject({ state: "finished", outcome: "timed_out" });
+    expect(getLatestDelegation(db, longWait.id)!.state).toBe("awaiting_input");
+    expect(getLatestDelegation(db, globalWait.id)).toMatchObject({ state: "finished", outcome: "timed_out" });
+  });
+
   it("the sweeper finishes stale pending rows as dispatch_failed and stale running rows as timed_out", () => {
     const db = createTestDb();
     const pendingAlert = createAlert(db, "fp-pending");

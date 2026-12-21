@@ -7,11 +7,18 @@ import { Input } from "@/components/ui/input"
 import { TemplateEditor } from "@/components/template-editor"
 import { useCreateRule, useAgents, useSettings, useUpdateRule } from "@/lib/queries"
 
+/** An empty field means "use the global timeout" (null); anything but a positive whole number is NaN. */
+function parseTimeout(value: string): number | null {
+  if (!value.trim()) return null
+  const ms = Number(value)
+  return Number.isInteger(ms) && ms > 0 ? ms : Number.NaN
+}
+
 interface RuleDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   /** Present when editing an existing rule; absent for create (optionally pre-filled via initial). */
-  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean }
+  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null }
   initial?: { name?: string; matchers?: LabelMap }
 }
 
@@ -30,6 +37,9 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
   // Empty = use the default template (Settings → Message template).
   const [messageTemplate, setMessageTemplate] = useState(rule?.messageTemplate ?? "")
   const [yolo, setYolo] = useState(rule?.yolo ?? false)
+  // Empty = use the global timeout (Settings → Dispatch).
+  const [dispatchTimeoutMs, setDispatchTimeoutMs] = useState(rule?.dispatchTimeoutMs?.toString() ?? "")
+  const [awaitingInputTimeoutMs, setAwaitingInputTimeoutMs] = useState(rule?.awaitingInputTimeoutMs?.toString() ?? "")
   const [error, setError] = useState<string | null>(null)
 
   const { data: agents } = useAgents()
@@ -53,10 +63,16 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
       return
     }
 
+    const timeouts = { dispatchTimeoutMs: parseTimeout(dispatchTimeoutMs), awaitingInputTimeoutMs: parseTimeout(awaitingInputTimeoutMs) }
+    if (Number.isNaN(timeouts.dispatchTimeoutMs) || Number.isNaN(timeouts.awaitingInputTimeoutMs)) {
+      setError("Timeouts must be positive whole numbers of milliseconds, or empty.")
+      return
+    }
+
     const promise = isEdit
-      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo },
+      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts },
         })
-      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo })
+      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts })
 
     promise
       .then(() => onOpenChange(false))
@@ -140,6 +156,31 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
               </span>
             </span>
           </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="space-y-1.5 text-sm">
+              Dispatch timeout (ms)
+              <Input
+                type="number"
+                min={1}
+                inputMode="numeric"
+                value={dispatchTimeoutMs}
+                onChange={(e) => setDispatchTimeoutMs(e.target.value)}
+                placeholder={settings ? `Global: ${settings.agent.dispatchTimeoutMs.value}` : "Global"}
+              />
+            </label>
+            <label className="space-y-1.5 text-sm">
+              Awaiting-input timeout (ms)
+              <Input
+                type="number"
+                min={1}
+                inputMode="numeric"
+                value={awaitingInputTimeoutMs}
+                onChange={(e) => setAwaitingInputTimeoutMs(e.target.value)}
+                placeholder={settings ? `Global: ${settings.agent.awaitingInputTimeoutMs.value}` : "Global"}
+              />
+            </label>
+            <p className="col-span-2 -mt-1 text-xs text-muted-foreground">Leave empty to use the global timeouts from Settings.</p>
+          </div>
           {error && <p className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
             <DialogClose render={<Button type="button" variant="outline" />}>Cancel</DialogClose>

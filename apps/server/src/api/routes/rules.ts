@@ -14,6 +14,8 @@ function toApiRule(row: DelegationRuleRow): DelegationRule {
     agentId: row.agentId,
     messageTemplate: row.messageTemplate,
     yolo: row.yolo,
+    dispatchTimeoutMs: row.dispatchTimeoutMs,
+    awaitingInputTimeoutMs: row.awaitingInputTimeoutMs,
     createdAt: row.createdAt.getTime(),
     updatedAt: row.updatedAt.getTime(),
   };
@@ -25,6 +27,11 @@ function invalidAgentId(db: DbClient, agentId: number | null | undefined): boole
   return !Number.isInteger(agentId) || getAgent(db, agentId) == null;
 }
 
+/** A timeout override must be a positive integer number of milliseconds; null (or omitted) means "use the global timeout". */
+function invalidTimeout(ms: number | null | undefined): boolean {
+  return ms != null && (!Number.isInteger(ms) || ms <= 0);
+}
+
 /** A blank template override means "use the default", stored as null. */
 function normalizeTemplate(template: string | null | undefined): string | null {
   return template?.trim() ? template : null;
@@ -33,10 +40,10 @@ function normalizeTemplate(template: string | null | undefined): string | null {
 export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
   app.get("/api/rules", async (): Promise<DelegationRule[]> => listRules(db).map(toApiRule));
 
-  app.post<{ Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; messageTemplate?: string | null; yolo?: boolean } }>(
+  app.post<{ Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; messageTemplate?: string | null; yolo?: boolean; dispatchTimeoutMs?: number | null; awaitingInputTimeoutMs?: number | null } }>(
     "/api/rules",
     async (request, reply) => {
-      const { name, matchers, enabled, agentId, messageTemplate, yolo } = request.body ?? {};
+      const { name, matchers, enabled, agentId, messageTemplate, yolo, dispatchTimeoutMs, awaitingInputTimeoutMs } = request.body ?? {};
       if (!name?.trim()) {
         reply.code(400).send({ error: "name is required" });
         return;
@@ -47,6 +54,10 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
       }
       if (invalidAgentId(db, agentId)) {
         reply.code(400).send({ error: "agent not found" });
+        return;
+      }
+      if (invalidTimeout(dispatchTimeoutMs) || invalidTimeout(awaitingInputTimeoutMs)) {
+        reply.code(400).send({ error: "timeouts must be positive whole numbers of milliseconds" });
         return;
       }
       if (ruleMatchersExist(db, matchers)) {
@@ -61,6 +72,8 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
         agentId: agentId ?? null,
         messageTemplate: normalizeTemplate(messageTemplate),
         yolo: yolo ?? false,
+        dispatchTimeoutMs: dispatchTimeoutMs ?? null,
+        awaitingInputTimeoutMs: awaitingInputTimeoutMs ?? null,
       });
       reply.code(201);
       return toApiRule(rule) satisfies DelegationRule;
@@ -69,10 +82,10 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
 
   app.patch<{
     Params: { id: string };
-    Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; messageTemplate?: string | null; yolo?: boolean };
+    Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; messageTemplate?: string | null; yolo?: boolean; dispatchTimeoutMs?: number | null; awaitingInputTimeoutMs?: number | null };
   }>("/api/rules/:id", async (request, reply) => {
     const id = Number.parseInt(request.params.id, 10);
-    const { name, matchers, enabled, agentId, messageTemplate, yolo } = request.body ?? {};
+    const { name, matchers, enabled, agentId, messageTemplate, yolo, dispatchTimeoutMs, awaitingInputTimeoutMs } = request.body ?? {};
 
     if (matchers && Object.keys(matchers).length > 0 && ruleMatchersExist(db, matchers, id)) {
       reply.code(409).send({ error: "a rule with these exact matchers already exists" });
@@ -80,6 +93,10 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
     }
     if (invalidAgentId(db, agentId)) {
       reply.code(400).send({ error: "agent not found" });
+      return;
+    }
+    if (invalidTimeout(dispatchTimeoutMs) || invalidTimeout(awaitingInputTimeoutMs)) {
+      reply.code(400).send({ error: "timeouts must be positive whole numbers of milliseconds" });
       return;
     }
 
@@ -90,6 +107,8 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
       enabled,
       agentId,
       yolo,
+      dispatchTimeoutMs,
+      awaitingInputTimeoutMs,
       messageTemplate: messageTemplate === undefined ? undefined : normalizeTemplate(messageTemplate),
     });
     if (!updated) {

@@ -637,6 +637,21 @@ describe("resumeRunningDelegations", () => {
     expect(agent.canceledTaskIds).toEqual([taskId]);
   });
 
+  it("uses the delegation's own dispatch timeout over the global one", async () => {
+    const agent = await startAgent();
+    agent.behavior = "run-forever";
+    const db = createTestDb();
+    const { alert, taskId } = await leaveRunning(db, agent, "fp1", 10_000);
+    const row = getLatestDelegation(db, alert.id)!;
+    db.update(delegations).set({ ruleSnapshot: { ...row.ruleSnapshot, dispatchTimeoutMs: 1_000 } }).where(eq(delegations.id, row.id)).run();
+
+    // The global timeout (an hour) hasn't passed, the rule's second has.
+    resumeRunningDelegations(db, loadConfig({ ...BASE_ENV, HERMANO_POLL_INTERVAL_MS: "10", HERMANO_DISPATCH_TIMEOUT_MS: "3600000" }));
+
+    await waitForOutcome(db, alert.id, "timed_out");
+    expect(agent.canceledTaskIds).toEqual([taskId]);
+  });
+
   it("fails the delegation when the agent no longer knows the task", async () => {
     const agent = await startAgent();
     const db = createTestDb();
@@ -863,6 +878,17 @@ describe("awaiting input", () => {
       const { agent, db, alert, delegation } = await leaveAwaiting(10_000);
 
       resumeRunningDelegations(db, config({ HERMANO_AWAITING_INPUT_TIMEOUT_MS: "1000" }));
+
+      await waitForOutcome(db, alert.id, "timed_out");
+      expect(agent.canceledTaskIds).toContain(delegation.runId);
+    });
+
+    it("uses the delegation's own awaiting-input timeout over the global one", async () => {
+      const { agent, db, alert, delegation } = await leaveAwaiting(10_000);
+      const row = getLatestDelegation(db, alert.id)!;
+      db.update(delegations).set({ ruleSnapshot: { ...row.ruleSnapshot, awaitingInputTimeoutMs: 1_000 } }).where(eq(delegations.id, row.id)).run();
+
+      resumeRunningDelegations(db, config({ HERMANO_AWAITING_INPUT_TIMEOUT_MS: "3600000" }));
 
       await waitForOutcome(db, alert.id, "timed_out");
       expect(agent.canceledTaskIds).toContain(delegation.runId);

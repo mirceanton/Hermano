@@ -99,6 +99,13 @@
       "when": 1791727200000,
       "tag": "0013_yolo",
       "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1791813600000,
+      "tag": "0014_rule_timeouts",
+      "breakpoints": true
     }
   ]
 }

@@ -226,11 +226,22 @@ export function getDelegation(db: DbClient, delegationId: number): DelegationRow
   return db.select().from(delegations).where(eq(delegations.id, delegationId)).get() ?? null;
 }
 
-/** When a live delegation's task must be given up on: while running, dispatch time + dispatch timeout + time already spent waiting; while awaiting input, when it started waiting + the awaiting-input timeout. */
-export function delegationDeadline(
-  delegation: DelegationRow,
-  timeouts: { dispatchTimeoutMs: number; awaitingInputTimeoutMs: number },
-): number {
+export interface DelegationTimeouts {
+  dispatchTimeoutMs: number;
+  awaitingInputTimeoutMs: number;
+}
+
+/** The timeouts a delegation runs under: its rule's overrides, frozen in the snapshot at match time, else the given global ones. */
+export function delegationTimeouts(delegation: DelegationRow, globals: DelegationTimeouts): DelegationTimeouts {
+  return {
+    dispatchTimeoutMs: delegation.ruleSnapshot.dispatchTimeoutMs ?? globals.dispatchTimeoutMs,
+    awaitingInputTimeoutMs: delegation.ruleSnapshot.awaitingInputTimeoutMs ?? globals.awaitingInputTimeoutMs,
+  };
+}
+
+/** When a live delegation's task must be given up on: while running, dispatch time + dispatch timeout + time already spent waiting; while awaiting input, when it started waiting + the awaiting-input timeout. A rule's overrides take precedence over the global timeouts. */
+export function delegationDeadline(delegation: DelegationRow, globals: DelegationTimeouts): number {
+  const timeouts = delegationTimeouts(delegation, globals);
   if (delegation.state === "awaiting_input" && delegation.awaitingSince) {
     return delegation.awaitingSince.getTime() + timeouts.awaitingInputTimeoutMs;
   }
@@ -392,6 +403,11 @@ export function listDelegations(db: DbClient, page: number): { data: DelegationL
   };
 }
 
+/** SQL for a delegation's timeout: its rule snapshot's override, else the global value. */
+function snapshotTimeout(key: "dispatchTimeoutMs" | "awaitingInputTimeoutMs", globalMs: number) {
+  return sql`coalesce(json_extract(${delegations.ruleSnapshot}, ${`$.${key}`}), ${globalMs})`;
+}
+
 /**
  * Marks delegations stuck "pending" for longer than pendingGraceMs as
  * dispatch_failed (the process likely crashed between deciding to delegate
@@ -399,13 +415,10 @@ export function listDelegations(db: DbClient, page: number): { data: DelegationL
  * than the dispatch timeout (not counting time awaiting input), or "awaiting_input"
  * for longer than the awaiting-input timeout, as timed_out — a restart-recovery net: in normal
  * operation the dispatch worker resolves its own row directly once its
- * task finishes.
+ * task finishes. A delegation's own timeouts (from its rule snapshot) win over
+ * the global ones given here.
  */
-export function sweepStaleDelegations(
-  db: DbClient,
-  pendingGraceMs: number,
-  timeouts: { dispatchTimeoutMs: number; awaitingInputTimeoutMs: number },
-): { failed: number; timedOut: number } {
+export function sweepStaleDelegations(db: DbClient, pendingGraceMs: number, timeouts: DelegationTimeouts): { failed: number; timedOut: number } {
   const now = new Date();
 
   const failedRows = db
@@ -427,7 +440,7 @@ export function sweepStaleDelegations(
     .where(
       and(
         eq(delegations.state, "running"),
-        sql`${delegations.dispatchedAt} + ${delegations.dispatchPausedMs} < ${now.getTime() - timeouts.dispatchTimeoutMs}`,
+        sql`${delegations.dispatchedAt} + ${delegations.dispatchPausedMs} + ${snapshotTimeout("dispatchTimeoutMs", timeouts.dispatchTimeoutMs)} < ${now.getTime()}`,
       ),
     )
     .returning()
@@ -439,7 +452,7 @@ export function sweepStaleDelegations(
     .where(
       and(
         eq(delegations.state, "awaiting_input"),
-        lt(delegations.awaitingSince, new Date(now.getTime() - timeouts.awaitingInputTimeoutMs)),
+        sql`${delegations.awaitingSince} + ${snapshotTimeout("awaitingInputTimeoutMs", timeouts.awaitingInputTimeoutMs)} < ${now.getTime()}`,
       ),
     )
     .returning()

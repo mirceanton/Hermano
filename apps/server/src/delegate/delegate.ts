@@ -251,6 +251,7 @@ function isInterrupted(state: A2aTaskSnapshot["state"]): boolean {
  * spent waiting), the awaiting-input timeout while waiting.
  */
 function trackingFor(db: DbClient, client: A2aClientLike, delegation: DelegationRow | null, alert: AlertRow, opts: DispatchOptions): Tracking {
+  // The global timeouts; delegationDeadline lets the delegation's own (its rule's overrides) win.
   const timeouts = {
     dispatchTimeoutMs: opts.dispatchTimeoutMs,
     awaitingInputTimeoutMs: opts.awaitingInputTimeoutMs ?? DEFAULT_AWAITING_INPUT_TIMEOUT_MS,
