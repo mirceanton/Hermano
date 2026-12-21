@@ -14,19 +14,21 @@ import {
 const BASE_ENV = { HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" };
 
 describe("effectiveHermesConfig", () => {
+  const savedAgentSettings = {
+    hermesAgentUrl: "http://db-configured:8642",
+    hermesDispatchTimeoutMs: 45_000,
+    hermesPollIntervalMs: 500,
+  };
+
   it("uses the saved agent URL and timing settings when the env vars are unset", () => {
     const config = loadConfig(BASE_ENV);
     const db = createTestDb();
-    updateSettingsRow(db, {
-      hermesAgentUrl: "http://db-configured:8642",
-      hermesDispatchTimeoutMs: 45_000,
-      hermesPollIntervalMs: 500,
-    });
+    updateSettingsRow(db, savedAgentSettings);
 
     const effective = effectiveHermesConfig(config, getSettingsRow(db));
-    expect(effective.baseUrl).toBe("http://db-configured:8642");
-    expect(effective.dispatchTimeoutMs).toBe(45_000);
-    expect(effective.pollIntervalMs).toBe(500);
+    expect(effective.baseUrl).toBe(savedAgentSettings.hermesAgentUrl);
+    expect(effective.dispatchTimeoutMs).toBe(savedAgentSettings.hermesDispatchTimeoutMs);
+    expect(effective.pollIntervalMs).toBe(savedAgentSettings.hermesPollIntervalMs);
   });
 
   it("prefers the new env vars over saved agent settings", () => {
@@ -37,11 +39,7 @@ describe("effectiveHermesConfig", () => {
       HERMANO_POLL_INTERVAL_MS: "1000",
     });
     const db = createTestDb();
-    updateSettingsRow(db, {
-      hermesAgentUrl: "http://db-configured:8642",
-      hermesDispatchTimeoutMs: 45_000,
-      hermesPollIntervalMs: 500,
-    });
+    updateSettingsRow(db, savedAgentSettings);
 
     const effective = effectiveHermesConfig(config, getSettingsRow(db));
     expect(effective.baseUrl).toBe("http://env-configured:8642");

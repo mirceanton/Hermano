@@ -1,3 +1,4 @@
+import { AGENT_ENV } from "@hermano/shared";
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AlertRow, DelegationRow, SettingsRow } from "../db/schema.js";
@@ -180,7 +181,7 @@ export function cancelDelegationWithEffectiveConfig(db: DbClient, config: Config
 
 async function dispatchOne(db: DbClient, client: HermesClientLike, alert: AlertRow, opts: DispatchOptions): Promise<void> {
   if (!client.enabled()) {
-    markDispatchFailed(db, alert.id, "Hermes dispatch is not configured (HERMANO_AGENT_URL unset)");
+    markDispatchFailed(db, alert.id, `Hermes dispatch is not configured (${AGENT_ENV.url} unset)`);
     return;
   }
 

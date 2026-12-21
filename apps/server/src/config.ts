@@ -1,3 +1,4 @@
+import { AGENT_ENV } from "@hermano/shared";
 import { z } from "zod";
 
 const envSchema = z.object({
@@ -6,10 +7,10 @@ const envSchema = z.object({
     .min(1, "HERMANO_DATABASE_PATH must be set to the path of the SQLite database file"),
   HERMANO_PORT: z.coerce.number().int().positive().default(8080),
   HERMANO_WEBHOOK_SHARED_SECRET: z.string().min(1).optional(),
-  HERMANO_AGENT_URL: z.string().url().optional(),
-  HERMANO_AGENT_TOKEN: z.string().min(1).optional(),
-  HERMANO_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
-  HERMANO_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(3_000),
+  [AGENT_ENV.url]: z.string().url().optional(),
+  [AGENT_ENV.token]: z.string().min(1).optional(),
+  [AGENT_ENV.dispatchTimeoutMs]: z.coerce.number().int().positive().default(30 * 60_000),
+  [AGENT_ENV.pollIntervalMs]: z.coerce.number().int().positive().default(3_000),
   // Alertmanager's own read API (not the webhook). Leave unset to disable
   // the reconciliation backstop entirely and rely solely on webhook
   // delivery, same as before this existed.
@@ -44,10 +45,10 @@ const envSchema = z.object({
 });
 
 const legacyHermesEnvReplacements: Partial<Record<string, keyof z.input<typeof envSchema>>> = {
-  HERMANO_HERMES_AGENT_URL: "HERMANO_AGENT_URL",
-  HERMANO_HERMES_AGENT_API_KEY: "HERMANO_AGENT_TOKEN",
-  HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "HERMANO_DISPATCH_TIMEOUT_MS",
-  HERMANO_HERMES_POLL_INTERVAL_MS: "HERMANO_POLL_INTERVAL_MS",
+  HERMANO_HERMES_AGENT_URL: AGENT_ENV.url,
+  HERMANO_HERMES_AGENT_API_KEY: AGENT_ENV.token,
+  HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: AGENT_ENV.dispatchTimeoutMs,
+  HERMANO_HERMES_POLL_INTERVAL_MS: AGENT_ENV.pollIntervalMs,
 };
 
 export interface OidcConfig {
@@ -119,6 +120,11 @@ export type Config = {
   envLocks: EnvLocks;
 };
 
+function invalidEnvironment(...issues: string[]): Error {
+  const bullets = issues.map((issue) => `  - ${issue}`).join("\n");
+  return new Error(`Invalid environment configuration:\n${bullets}`);
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const legacyVariables = Object.keys(env).filter(
     (name) => name.startsWith("HERMANO_HERMES_") && env[name] !== undefined,
@@ -126,17 +132,18 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (legacyVariables.length > 0) {
     const issues = legacyVariables.map((name) => {
       const replacement = legacyHermesEnvReplacements[name];
-      return `  - ${name}: ${replacement ? `rename to ${replacement}` : "unset this variable (no replacement)"}`;
+      const message = replacement ? `rename to ${replacement}` : "unset this variable (no replacement)";
+      return `${name}: ${message}`;
     });
-    throw new Error(`Invalid environment configuration:\n${issues.join("\n")}`);
+    throw invalidEnvironment(...issues);
   }
 
   const result = envSchema.safeParse(env);
   if (!result.success) {
-    const issues = result.error.issues
-      .map((issue) => `  - ${issue.path.join(".") || "(root)"}: ${issue.message}`)
-      .join("\n");
-    throw new Error(`Invalid environment configuration:\n${issues}`);
+    const issues = result.error.issues.map(
+      (issue) => `${issue.path.join(".") || "(root)"}: ${issue.message}`,
+    );
+    throw invalidEnvironment(...issues);
   }
 
   const parsed = result.data;
@@ -148,15 +155,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   const allOidcFieldsSet = oidcFieldsSet.every((v) => v != null);
 
   if (anyOidcFieldSet && !allOidcFieldsSet) {
-    throw new Error(
-      "Invalid environment configuration:\n" +
-        "  - OIDC_ISSUER_URL, OIDC_CLIENT_ID, and OIDC_CLIENT_SECRET must all be set together, or all left unset for single-user mode",
+    throw invalidEnvironment(
+      "OIDC_ISSUER_URL, OIDC_CLIENT_ID, and OIDC_CLIENT_SECRET must all be set together, or all left unset for single-user mode",
     );
   }
   if (anyOidcFieldSet && !parsed.SESSION_SECRET) {
-    throw new Error(
-      "Invalid environment configuration:\n" +
-        "  - SESSION_SECRET is required when OIDC_* is configured (at least 32 characters)",
+    throw invalidEnvironment(
+      "SESSION_SECRET is required when OIDC_* is configured (at least 32 characters)",
     );
   }
 
@@ -176,10 +181,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port: parsed.HERMANO_PORT,
     webhookSharedSecret: parsed.HERMANO_WEBHOOK_SHARED_SECRET ?? null,
     hermes: {
-      baseUrl: parsed.HERMANO_AGENT_URL ?? "",
-      apiKey: parsed.HERMANO_AGENT_TOKEN,
-      dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,
-      pollIntervalMs: parsed.HERMANO_POLL_INTERVAL_MS,
+      baseUrl: parsed[AGENT_ENV.url] ?? "",
+      apiKey: parsed[AGENT_ENV.token],
+      dispatchTimeoutMs: parsed[AGENT_ENV.dispatchTimeoutMs],
+      pollIntervalMs: parsed[AGENT_ENV.pollIntervalMs],
     },
     pushover: {
       apiToken: parsed.HERMANO_PUSHOVER_API_TOKEN,
@@ -197,10 +202,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     oidc,
     sessionSecret: parsed.SESSION_SECRET ?? null,
     envLocks: {
-      hermesAgentUrl: env.HERMANO_AGENT_URL != null,
-      hermesAgentApiKey: env.HERMANO_AGENT_TOKEN != null,
-      hermesDispatchTimeoutMs: env.HERMANO_DISPATCH_TIMEOUT_MS != null,
-      hermesPollIntervalMs: env.HERMANO_POLL_INTERVAL_MS != null,
+      hermesAgentUrl: env[AGENT_ENV.url] != null,
+      hermesAgentApiKey: env[AGENT_ENV.token] != null,
+      hermesDispatchTimeoutMs: env[AGENT_ENV.dispatchTimeoutMs] != null,
+      hermesPollIntervalMs: env[AGENT_ENV.pollIntervalMs] != null,
       oidc: allOidcFieldsSet,
       pushoverApiToken: env.HERMANO_PUSHOVER_API_TOKEN != null,
       pushoverUserKey: env.HERMANO_PUSHOVER_USER_KEY != null,

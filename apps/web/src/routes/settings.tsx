@@ -1,4 +1,4 @@
-import type { HermesProfile, SettingsResponse } from "@hermano/shared"
+import { AGENT_ENV, type HermesProfile, type SettingsResponse } from "@hermano/shared"
 import { Pencil, Plus, RotateCcw, Trash2 } from "lucide-react"
 import { useEffect, useId, useState, type FormEvent, type ReactNode } from "react"
 import { ProfileDialog } from "@/components/profile-dialog"
@@ -194,7 +194,7 @@ function HermesSection({ hermes }: { hermes: SettingsResponse["hermes"] }) {
       </CardHeader>
       <CardContent>
         <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-          <Field label="Agent URL" htmlFor={`${idPrefix}-url`} caption={hermes.agentUrl.locked ? <EnvCaption envVar="HERMANO_AGENT_URL" /> : undefined}>
+          <Field label="Agent URL" htmlFor={`${idPrefix}-url`} caption={hermes.agentUrl.locked ? <EnvCaption envVar={AGENT_ENV.url} /> : undefined}>
             <Input
               id={`${idPrefix}-url`}
               type="url"
@@ -213,7 +213,7 @@ function HermesSection({ hermes }: { hermes: SettingsResponse["hermes"] }) {
             label="API Key"
             isSet={hermes.agentApiKeySet}
             locked={hermes.agentApiKeyLocked}
-            envVar="HERMANO_AGENT_TOKEN"
+            envVar={AGENT_ENV.token}
             value={apiKeyInput}
             clearing={clearApiKey}
             onChange={(v) => {
@@ -232,7 +232,7 @@ function HermesSection({ hermes }: { hermes: SettingsResponse["hermes"] }) {
             <Field
               label="Dispatch timeout (ms)"
               htmlFor={`${idPrefix}-timeout`}
-              caption={hermes.dispatchTimeoutMs.locked ? <EnvCaption envVar="HERMANO_DISPATCH_TIMEOUT_MS" /> : undefined}
+              caption={hermes.dispatchTimeoutMs.locked ? <EnvCaption envVar={AGENT_ENV.dispatchTimeoutMs} /> : undefined}
             >
               <Input
                 id={`${idPrefix}-timeout`}
@@ -249,7 +249,7 @@ function HermesSection({ hermes }: { hermes: SettingsResponse["hermes"] }) {
             <Field
               label="Poll interval (ms)"
               htmlFor={`${idPrefix}-poll`}
-              caption={hermes.pollIntervalMs.locked ? <EnvCaption envVar="HERMANO_POLL_INTERVAL_MS" /> : undefined}
+              caption={hermes.pollIntervalMs.locked ? <EnvCaption envVar={AGENT_ENV.pollIntervalMs} /> : undefined}
             >
               <Input
                 id={`${idPrefix}-poll`}
