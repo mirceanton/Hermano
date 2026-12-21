@@ -28,7 +28,7 @@ export interface IngestResult {
   newlyUnmanaged: AlertRow[];
   /** Resolved episodes that were never delegated at all (matches AlertManager's own resolved notification for anything not covered by a rule). */
   resolvedUnmanaged: AlertRow[];
-  /** Alerts that fired again after previously being marked "completed" by the agent — the fix likely didn't hold. */
+  /** Alerts that fired again after the agent resolved or mitigated them — the fix likely didn't hold. */
   recurrences: AlertRow[];
 }
 

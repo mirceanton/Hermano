@@ -206,6 +206,7 @@ If you're already pushing Alertmanager notifications straight to [Pushover](http
 
 - **An alert fires that matches no delegation rule** → pushed immediately (nobody, human or agent, is on it) — and pushed again when it **resolves**, the same as AlertManager's own direct notifications would.
 - **A delegation gets an outcome** (when the agent reports one, or when the task ends without a report): `needs_human`, `failed`, `unreported`, `timed_out` or `dispatch_failed` → always pushed at high priority, since it needs you; `mitigated` → always pushed at normal priority; `cancelled` is never pushed. `resolved` and `no_action_needed` → only pushed (at low priority) if `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` (or the Settings-page toggle) is on — off by default, since the point of delegating is *not* getting paged for things the agent already handled. The agent's reported summary, root cause, actions taken and follow-up are included.
+- **A delegation is waiting for your input** (the agent asked a question) → always pushed at high priority, linking to the alert page where you reply.
 - **An alert fires again after previously being marked `resolved` or `mitigated`** → always pushed, whether that's the same episode that never actually stopped firing, or a brand-new episode sometime after the alert fully resolved. Either way, the fix didn't hold.
 
 Nothing else pushes a notification — an alert currently being investigated stays quiet until one of the above happens.

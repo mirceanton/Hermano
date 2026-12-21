@@ -3,7 +3,7 @@ import { loadConfig } from "../config.js";
 import { createTestDb } from "../db/test-helpers.js";
 import { alerts, type AlertRow } from "../db/schema.js";
 import { updateSettingsRow } from "../settings/queries.js";
-import { notifyDelegationOutcome, notifyRecurrence, notifyUnmanagedFiring, notifyUnmanagedResolved } from "./notify.js";
+import { notifyAwaitingInput, notifyDelegationOutcome, notifyRecurrence, notifyUnmanagedFiring, notifyUnmanagedResolved } from "./notify.js";
 
 const BASE_ENV = { HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" };
 
@@ -138,7 +138,7 @@ describe("pushover/notify", () => {
       expect(body.get("message")).toContain("fixed it");
     });
 
-    it.each(["failed", "timed_out", "unreported"] as const)("always sends a %s outcome at high priority", async (outcome) => {
+    it.each(["failed", "timed_out", "unreported", "dispatch_failed"] as const)("always sends a %s outcome at high priority", async (outcome) => {
       const db = createTestDb();
       const config = loadConfig(BASE_ENV);
       updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
@@ -206,6 +206,45 @@ describe("pushover/notify", () => {
       expect(fetchCalls(fetchSpy)[0]?.get("priority")).toBe("-1");
     });
 
+    it.each([
+      ["needs_human", "1"],
+      ["failed", "1"],
+      ["unreported", "1"],
+      ["timed_out", "1"],
+      ["dispatch_failed", "1"],
+      ["mitigated", "0"],
+    ] as const)("notifies %s at priority %s even with notifyOnCompleted off", async (outcome, priority) => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key", pushoverNotifyOnCompleted: false });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, outcome, "the summary");
+
+      const body = fetchCalls(fetchSpy)[0]!;
+      expect(body.get("priority")).toBe(priority);
+      expect(body.get("message")).toContain("the summary");
+      expect(`${body.get("title")} ${body.get("message")}`).not.toMatch(/hermes/i);
+    });
+
+    it.each(["resolved", "no_action_needed"] as const)("sends %s at low priority only when notifyOnCompleted is on", async (outcome) => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, outcome, "done");
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      updateSettingsRow(db, { pushoverNotifyOnCompleted: true });
+      await notifyDelegationOutcome(db, config, alert, outcome, "done");
+      expect(fetchCalls(fetchSpy)[0]?.get("priority")).toBe("-1");
+    });
+
     it("never notifies for a cancelled delegation", async () => {
       const db = createTestDb();
       const config = loadConfig(BASE_ENV);
@@ -218,5 +257,21 @@ describe("pushover/notify", () => {
 
       expect(fetchSpy).not.toHaveBeenCalled();
     });
+  });
+
+  it("sends an awaiting-input push at high priority, linking to the alert", async () => {
+    const db = createTestDb();
+    const config = loadConfig(BASE_ENV);
+    updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+    const alert = insertAlert(db);
+    const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", fetchSpy);
+
+    await notifyAwaitingInput(db, config, alert, "Should I restart the database?");
+
+    const body = fetchCalls(fetchSpy)[0]!;
+    expect(body.get("priority")).toBe("1");
+    expect(body.get("message")).toContain("Should I restart the database?");
+    expect(body.get("url")).toBe(`${config.webBaseUrl}/alerts/${alert.id}`);
   });
 });

@@ -306,6 +306,19 @@ describe("processWebhook", () => {
     expect(res.recurrences.map((a) => a.fingerprint)).toEqual(["fp1"]);
   });
 
+  it("flags a recurrence when a mitigated episode fires again", () => {
+    const db = createTestDb();
+    processWebhook(db, firingPayload("fp1", "TargetAlert"));
+    const alert = getActiveAlert(db, "fp1");
+    markManualDelegation(db, alert.id);
+    markDispatched(db, alert.id, "run-1");
+    recordDelegationOutcome(db, alert.id, "mitigated", "scaled up");
+    processWebhook(db, resolvedPayload("fp1", "TargetAlert"));
+
+    const res = processWebhook(db, firingPayload("fp1", "TargetAlert"));
+    expect(res.recurrences.map((a) => a.fingerprint)).toEqual(["fp1"]);
+  });
+
   it("does not flag a recurrence when the episode's latest delegation is not completed", () => {
     const db = createTestDb();
     processWebhook(db, firingPayload("fp1", "TargetAlert"));

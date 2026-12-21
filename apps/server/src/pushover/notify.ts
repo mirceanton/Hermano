@@ -61,7 +61,7 @@ export async function notifyUnmanagedResolved(db: DbClient, config: Config, aler
 }
 
 /**
- * An alert fired again after previously being resolved by the agent
+ * An alert fired again after the agent resolved or mitigated it
  * — either the same episode never actually stopped firing, or it resolved
  * and a brand-new episode started later. Either way, the fix didn't hold.
  */
@@ -71,7 +71,7 @@ export async function notifyRecurrence(db: DbClient, config: Config, alert: Aler
 
   await client.send({
     title: `⚠️ ${alert.alertName} fired again`,
-    message: "This alert was previously marked fixed by the agent and has started firing again. See Hermano for the full history.",
+    message: "The agent resolved or mitigated this alert earlier, and it has started firing again. See Hermano for the full history.",
     priority: 1,
     url: alertUrl(publicUrl, alert),
     urlTitle: "View in Hermano",
@@ -148,5 +148,23 @@ export async function notifyDelegationOutcome(
     priority: 1,
     url: alertUrl(publicUrl, alert),
     urlTitle: "View in Hermano",
+  });
+}
+
+/**
+ * The agent paused a delegation to ask a question. Always pushed at high priority,
+ * linking to the alert page, which hosts the reply view. Meant to be called by whatever
+ * moves a delegation into the `awaiting_input` state.
+ */
+export async function notifyAwaitingInput(db: DbClient, config: Config, alert: AlertRow, question: string): Promise<void> {
+  const { client, publicUrl } = resolvePushover(db, config);
+  if (!client.enabled()) return;
+
+  await client.send({
+    title: `❓ ${alert.alertName} needs your input`,
+    message: `The agent is waiting for your reply.\n\n${truncate(question, 500)}`,
+    priority: 1,
+    url: alertUrl(publicUrl, alert),
+    urlTitle: "Reply in Hermano",
   });
 }
