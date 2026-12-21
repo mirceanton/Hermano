@@ -112,6 +112,8 @@ export const delegationRules = sqliteTable("delegation_rules", {
   agentId: integer("agent_id").references(() => agents.id, { onDelete: "restrict" }),
   // Overrides the default message template (see a2a/template.ts); null = use the default.
   messageTemplate: text("message_template"),
+  // Yolo mode: delegations from this rule auto-approve tool approvals.
+  yolo: integer("yolo", { mode: "boolean" }).notNull().default(false),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
@@ -140,6 +142,9 @@ export const delegations = sqliteTable(
     // once the agent has been deleted (the name lives on in ruleSnapshot).
     agentId: integer("agent_id").references(() => agents.id, { onDelete: "set null" }),
     ruleSnapshot: text("rule_snapshot", { mode: "json" }).$type<RuleSnapshot>().notNull(),
+    // Who turned yolo mode on mid-run ("Approve all remaining"); null when nobody did.
+    // Yolo from the rule or manual delegation lives in ruleSnapshot.
+    yoloBy: text("yolo_by"),
     state: text("state", { enum: ["pending", "running", "awaiting_input", "finished"] })
       .$type<DelegationState>()
       .notNull()

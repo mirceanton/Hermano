@@ -158,3 +158,33 @@ describe("POST /api/delegations/:id/decision", () => {
     }
   });
 });
+
+describe("POST /api/delegations/:id/approve-all", () => {
+  const post = (app: FastifyInstance, id: number) => app.inject({ method: "POST", url: `/api/delegations/${id}/approve-all` });
+
+  it("approves the pending tool approval as the user, turns yolo on and returns the conversation", async () => {
+    const { agent, app, delegation } = await setupDelegation("tool-approval");
+    try {
+      const response = await post(app, delegation.id);
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json<DelegationConversation>();
+      expect(body.delegation).toMatchObject({ state: "running", yolo: true });
+      expect(body.entries.filter((e) => e.kind === "decision")).toMatchObject([{ author: "Local Owner", parts: [{ type: "text", text: "Approved: restart_pod" }] }]);
+      expect(agent.received.at(-1)?.hitl).toEqual({ type: "tool_approval_response", approvals: [{ id: "approval-1", approved: true }] });
+    } finally {
+      await agent.stop();
+    }
+  });
+
+  it("answers 404 for an unknown delegation and 409 for one that is finished", async () => {
+    const { agent, app, db, delegation } = await setupDelegation("tool-approval");
+    try {
+      expect((await post(app, 999)).statusCode).toBe(404);
+      db.update(delegations).set({ state: "finished", outcome: "unreported" }).where(eq(delegations.id, delegation.id)).run();
+      expect((await post(app, delegation.id)).statusCode).toBe(409);
+    } finally {
+      await agent.stop();
+    }
+  });
+});

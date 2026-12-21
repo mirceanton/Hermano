@@ -49,8 +49,13 @@ export function fetchAlert(id: number): Promise<AlertDetail> {
   return request<AlertDetail>(`/api/alerts/${id}`)
 }
 
-export function delegateAlert(id: number): Promise<AlertDetail> {
-  return request<AlertDetail>(`/api/alerts/${id}/delegate`, { method: "POST" })
+/** Delegates an alert by hand; with `yolo`, the agent's tool approvals are approved automatically. */
+export function delegateAlert(id: number, yolo: boolean): Promise<AlertDetail> {
+  return request<AlertDetail>(`/api/alerts/${id}/delegate`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ yolo }),
+  })
 }
 
 export function cancelDelegation(id: number): Promise<AlertDetail> {
@@ -81,6 +86,11 @@ export function replyToDelegation(id: number, text: string): Promise<DelegationC
   })
 }
 
+/** Approves the tool approval the agent is waiting on, if any, and every later one in the run; returns the updated conversation. */
+export function approveAllRemaining(id: number): Promise<DelegationConversation> {
+  return request<DelegationConversation>(`/api/delegations/${id}/approve-all`, { method: "POST" })
+}
+
 /** Answers the structured request (tool approval, question, sign-in) an agent is waiting on; returns the updated conversation. */
 export function submitDecision(id: number, decision: HitlDecision): Promise<DelegationConversation> {
   return request<DelegationConversation>(`/api/delegations/${id}/decision`, {
@@ -100,6 +110,7 @@ export function createRule(input: {
   enabled: boolean
   agentId: number | null
   messageTemplate: string | null
+  yolo: boolean
 }): Promise<DelegationRule> {
   return request<DelegationRule>("/api/rules", {
     method: "POST",
@@ -110,7 +121,7 @@ export function createRule(input: {
 
 export function updateRule(
   id: number,
-  patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null }>,
+  patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean }>,
 ): Promise<DelegationRule> {
   return request<DelegationRule>(`/api/rules/${id}`, {
     method: "PATCH",

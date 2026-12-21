@@ -42,6 +42,13 @@ export class DelegationNotFoundError extends Error {
   }
 }
 
+export class DelegationNotRunningError extends Error {
+  constructor() {
+    super("the delegation isn't running");
+    this.name = "DelegationNotRunningError";
+  }
+}
+
 export class NotAwaitingInputError extends Error {
   constructor() {
     super("the delegation isn't waiting for a reply");
@@ -118,9 +125,9 @@ function hasInFlightDelegation(db: DbClient, alertId: number): boolean {
  * comes from whichever enabled rule currently matches the alert, else the
  * default agent. That keeps a retry of, say, an alert pinned to a specialist
  * agent from quietly landing on the default bot, and makes a retry after
- * fixing a rule's agent follow the fix.
+ * fixing a rule's agent follow the fix. `yolo` turns on auto-approval of tool approvals.
  */
-export function markManualDelegation(db: DbClient, alertId: number): AlertRow {
+export function markManualDelegation(db: DbClient, alertId: number, opts: { yolo?: boolean } = {}): AlertRow {
   const alert = db
     .select()
     .from(alerts)
@@ -137,7 +144,7 @@ export function markManualDelegation(db: DbClient, alertId: number): AlertRow {
     .values({
       alertId,
       agentId: agent?.id ?? null,
-      ruleSnapshot: { name: "manual", ...(agent && { agent: agent.name }) },
+      ruleSnapshot: { name: "manual", ...(agent && { agent: agent.name }), ...(opts.yolo && { yolo: true }) },
       state: "pending",
       delegatedAt: now,
       createdAt: now,
@@ -196,6 +203,20 @@ export function markResumed(db: DbClient, delegationId: number): boolean {
       dispatchPausedMs: sql`${delegations.dispatchPausedMs} + ${now} - coalesce(${delegations.awaitingSince}, ${now})`,
     })
     .where(and(eq(delegations.id, delegationId), eq(delegations.state, "awaiting_input")))
+    .returning()
+    .all();
+  return rows.length > 0;
+}
+
+/**
+ * Turns yolo mode on for the rest of a delegation's run, recording who did.
+ * Returns false if the delegation isn't running or waiting for input (or doesn't exist).
+ */
+export function enableYolo(db: DbClient, delegationId: number, by: string): boolean {
+  const rows = db
+    .update(delegations)
+    .set({ yoloBy: by })
+    .where(and(eq(delegations.id, delegationId), inArray(delegations.state, ["running", "awaiting_input"])))
     .returning()
     .all();
   return rows.length > 0;

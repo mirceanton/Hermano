@@ -20,6 +20,8 @@ export interface RuleSnapshot {
   agent?: string;
   /** Name of the Hermes profile this delegation was routed to before agents replaced profiles. Only ever present on old history; kept so it still displays. */
   profile?: string;
+  /** Whether the rule (or the manual delegation) had yolo mode on: tool approvals are approved automatically. */
+  yolo?: boolean;
 }
 
 /** How Hermano authenticates against an agent: not at all, a bearer token, or fixed custom headers. */
@@ -89,6 +91,8 @@ export interface DelegationRule {
   agentId: number | null;
   /** Overrides the default message template; null = use the default. */
   messageTemplate: string | null;
+  /** Yolo mode: delegations from this rule have their tool approvals approved automatically. */
+  yolo: boolean;
   createdAt: number;
   updatedAt: number;
 }
@@ -99,6 +103,8 @@ export interface Delegation {
   triggerId: number | null;
   ruleId: number | null;
   rule: RuleSnapshot;
+  /** Whether tool approvals are being approved automatically: the rule or manual delegation had yolo on, or a user turned it on mid-run. */
+  yolo: boolean;
   state: DelegationState;
   outcome: DelegationOutcome | null;
   runId: string | null;

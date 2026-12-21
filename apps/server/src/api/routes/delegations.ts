@@ -6,8 +6,8 @@ import type { DbClient } from "../../db/client.js";
 import type { UserRow } from "../../db/schema.js";
 import { getDelegationConversation } from "../../delegate/conversation.js";
 import { InvalidDecisionError } from "../../a2a/hitl.js";
-import { replyToDelegationWithEffectiveConfig, submitDecisionWithEffectiveConfig } from "../../delegate/delegate.js";
-import { DELEGATIONS_PAGE_SIZE, DelegationNotFoundError, listDelegations, NoPendingRequestError, NotAwaitingInputError, ReplyDeliveryError } from "../../delegate/queries.js";
+import { approveAllRemainingWithEffectiveConfig, replyToDelegationWithEffectiveConfig, submitDecisionWithEffectiveConfig } from "../../delegate/delegate.js";
+import { DELEGATIONS_PAGE_SIZE, DelegationNotFoundError, DelegationNotRunningError, listDelegations, NoPendingRequestError, NotAwaitingInputError, ReplyDeliveryError } from "../../delegate/queries.js";
 
 const replyBodySchema = z.object({ text: z.string().trim().min(1, "a reply can't be empty") });
 
@@ -88,6 +88,20 @@ export function registerDelegationRoutes(app: FastifyInstance, db: DbClient): vo
       if (err instanceof NotAwaitingInputError || err instanceof NoPendingRequestError) return reply.code(409).send({ error: err.message });
       if (err instanceof InvalidDecisionError) return reply.code(400).send({ error: err.message });
       if (err instanceof ReplyDeliveryError) return reply.code(502).send({ error: `the agent didn't accept the decision: ${err.message}` });
+      throw err;
+    }
+
+    return getDelegationConversation(db, id)! satisfies DelegationConversation;
+  });
+
+  app.post<{ Params: { id: string } }>("/api/delegations/:id/approve-all", async (request, reply) => {
+    const id = Number.parseInt(request.params.id, 10);
+    try {
+      await approveAllRemainingWithEffectiveConfig(db, id, replyAuthor(request.user));
+    } catch (err) {
+      if (err instanceof DelegationNotFoundError) return reply.code(404).send({ error: err.message });
+      if (err instanceof DelegationNotRunningError) return reply.code(409).send({ error: err.message });
+      if (err instanceof ReplyDeliveryError) return reply.code(502).send({ error: `the agent didn't accept the approval: ${err.message}` });
       throw err;
     }
 

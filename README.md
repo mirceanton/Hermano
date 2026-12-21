@@ -124,6 +124,23 @@ When an agent's card advertises [Kagent's human-in-the-loop extension](https://g
 - **Sign-in links:** the link is shown with the MCP server that asked, plus **Continue** (you finished at the link) and **Decline**.
 - Decisions go back on the same task in the extension's structured format and record who made them in the conversation. If the agent rejects a decision, its error is shown and the request stays answerable.
 
+### Yolo mode
+
+Yolo mode **approves tool approvals automatically**, so trusted remediations don't wait for a human. It can be turned on:
+
+- on a **delegation rule** (a *Yolo mode* checkbox, off by default); the setting is frozen into the delegation's rule snapshot when the rule matches,
+- on a **manual delegation**, with the checkbox next to **Delegate now** on the alert page,
+- mid-run, with **Approve all remaining** in the delegation's chat view: it approves the tool approval the agent is waiting on right now and turns yolo on for the rest of the run.
+
+What it covers:
+
+- **Only tool approvals** (Kagent's human-in-the-loop extension, so it needs an agent that advertises it). Every tool of the request is approved, and the delegation never shows as `awaiting_input` for it.
+- **Questions and sign-in links still go to a human:** the delegation moves to `awaiting_input` and you are notified as usual. So does a request that mixes a tool approval with a question or sign-in, and a tool approval whose tool needs a sign-in.
+- If an automatic approval can't be delivered to the agent, the delegation falls back to `awaiting_input` for a human.
+- Each automatic approval is logged in the conversation as a decision, authored by what turned yolo on: `auto-approve (rule "name")`, `auto-approve (manual delegation)` or `auto-approve (turned on by <user>)`.
+
+Yolo means the agent can run its tools unsupervised, so only turn it on for rules whose remediations you trust.
+
 ## Message templates
 
 The message Hermano sends to an agent is rendered from a [Mustache](https://mustache.github.io/)-style template with no logic: only `{{variable}}` substitution. The **default template** is edited on the Settings page, starts as the built-in one and can be reset to it at any time. Each delegation rule can **override** it in its edit dialog; an empty override means the default is used. Both editors preview the rendered message against a real alert (the latest one, or any firing alert you pick).

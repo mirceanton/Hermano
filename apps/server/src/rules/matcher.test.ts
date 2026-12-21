@@ -38,6 +38,7 @@ function rule(overrides: Partial<DelegationRuleRow>): DelegationRuleRow {
     enabled: true,
     agentId: null,
     messageTemplate: null,
+    yolo: false,
     createdAt: now,
     updatedAt: now,
     ...overrides,

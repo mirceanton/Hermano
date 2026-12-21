@@ -48,11 +48,28 @@ export function recordHumanReply(db: DbClient, delegationId: number, messageId: 
     .run();
 }
 
+/** Every human-in-the-loop request the agent's latest message carries, unless something was said since (e.g. a decision on it). */
+function getPendingRequests(db: DbClient, delegationId: number): HitlRequestPart[] {
+  const latest = db.select().from(delegationEntries).where(eq(delegationEntries.delegationId, delegationId)).orderBy(desc(delegationEntries.id)).limit(1).get();
+  if (latest?.role !== "agent") return [];
+  return latest.parts.filter((part): part is HitlRequestPart => part.type === "approval_request" || part.type === "question_request" || part.type === "sign_in_request");
+}
+
 /** The human-in-the-loop request the agent is waiting on: the one its latest message carries, unless something was said since (e.g. a decision on it). */
 export function getPendingRequest(db: DbClient, delegationId: number): HitlRequestPart | null {
-  const latest = db.select().from(delegationEntries).where(eq(delegationEntries.delegationId, delegationId)).orderBy(desc(delegationEntries.id)).limit(1).get();
-  const request = latest?.role === "agent" ? latest.parts.find((part): part is HitlRequestPart => part.type === "approval_request" || part.type === "question_request" || part.type === "sign_in_request") : undefined;
-  return request ?? null;
+  return getPendingRequests(db, delegationId)[0] ?? null;
+}
+
+/**
+ * The pending request, only when it is purely a tool approval: the latest
+ * message carries nothing else for a human (a question, a sign-in link) and none
+ * of its tools needs a sign-in. Safe to approve without anyone looking.
+ */
+export function getPendingToolApproval(db: DbClient, delegationId: number): Extract<HitlRequestPart, { type: "approval_request" }> | null {
+  const requests = getPendingRequests(db, delegationId);
+  const [request] = requests;
+  if (requests.length !== 1 || request?.type !== "approval_request") return null;
+  return request.tools.some((tool) => tool.signIn) ? null : request;
 }
 
 function toConversationEntry(row: DelegationEntryRow): ConversationEntry {

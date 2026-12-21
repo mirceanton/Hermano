@@ -53,6 +53,17 @@ describe("delegation state transitions", () => {
     expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "pending", outcome: null });
   });
 
+  it("snapshots yolo on a manual delegation only when asked", () => {
+    const db = createTestDb();
+    const plain = startManualDelegation(db);
+    expect(getLatestDelegation(db, plain.id)!.ruleSnapshot).toEqual({ name: "manual" });
+
+    const otherDb = createTestDb();
+    const yolo = createAlert(otherDb);
+    markManualDelegation(otherDb, yolo.id, { yolo: true });
+    expect(getLatestDelegation(otherDb, yolo.id)!.ruleSnapshot).toEqual({ name: "manual", yolo: true });
+  });
+
   it("pending -> running on dispatch", () => {
     const db = createTestDb();
     const alert = startManualDelegation(db);

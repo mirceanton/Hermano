@@ -5,7 +5,7 @@ import { A2aClient, isTerminalState, type A2aClientLike, type A2aTaskSnapshot } 
 import { buildHitlResponse } from "../a2a/hitl.js";
 import { withReportFooter } from "../a2a/message.js";
 import { effectiveMessageTemplate, renderMessageTemplate, templateVariables } from "../a2a/template.js";
-import type { DelegationOutcome, HitlDecision } from "@hermano/shared";
+import type { DelegationOutcome, DelegationState, HitlDecision, HitlRequestPart } from "@hermano/shared";
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import { alerts, delegations, type AgentRow, type AlertRow, type DelegationRow } from "../db/schema.js";
@@ -14,7 +14,7 @@ import { getRule } from "../rules/queries.js";
 import { notifyAwaitingInput, notifyDelegationOutcome } from "../pushover/notify.js";
 import { effectiveDispatchConfig, effectivePublicUrl } from "../settings/effective.js";
 import { getSettingsRow } from "../settings/queries.js";
-import { getPendingRequest, recordHumanReply, storeTaskHistory } from "./conversation.js";
+import { getPendingRequest, getPendingToolApproval, recordHumanReply, storeTaskHistory } from "./conversation.js";
 import { outcomeOfTask, pollTask, PollTimeoutError } from "./poll.js";
 import {
   cancelAwaitingDelegation,
@@ -22,6 +22,8 @@ import {
   countAlertTriggers,
   delegationDeadline,
   DelegationNotFoundError,
+  DelegationNotRunningError,
+  enableYolo,
   finishReportedDelegation,
   getDelegation,
   getLatestDelegation,
@@ -248,7 +250,7 @@ function isInterrupted(state: A2aTaskSnapshot["state"]): boolean {
  * follows the state: the dispatch timeout while running (not counting time
  * spent waiting), the awaiting-input timeout while waiting.
  */
-function trackingFor(db: DbClient, delegation: DelegationRow | null, alert: AlertRow, opts: DispatchOptions): Tracking {
+function trackingFor(db: DbClient, client: A2aClientLike, delegation: DelegationRow | null, alert: AlertRow, opts: DispatchOptions): Tracking {
   const timeouts = {
     dispatchTimeoutMs: opts.dispatchTimeoutMs,
     awaitingInputTimeoutMs: opts.awaitingInputTimeoutMs ?? DEFAULT_AWAITING_INPUT_TIMEOUT_MS,
@@ -265,10 +267,20 @@ function trackingFor(db: DbClient, delegation: DelegationRow | null, alert: Aler
       storeTaskHistory(db, delegation.id, snapshot.history);
       if (isInterrupted(snapshot.state)) {
         if (snapshot.statusMessageId && snapshot.statusMessageId === lastQuestionId) return;
-        if (markAwaitingInput(db, delegation.id)) {
-          lastQuestionId = snapshot.statusMessageId;
-          opts.onAwaitingInput?.(alert, delegation.id, snapshot.lastMessage);
+        const awaitInput = () => {
+          if (markAwaitingInput(db, delegation.id)) opts.onAwaitingInput?.(alert, delegation.id, snapshot.lastMessage);
+        };
+        lastQuestionId = snapshot.statusMessageId;
+        // Yolo: a pure tool approval is answered right away, without the delegation showing as awaiting input.
+        // Only if that fails does a human get asked.
+        if (yoloAuthor(current()) && getPendingToolApproval(db, delegation.id)) {
+          void autoApprove(db, client, delegation.id).catch((err) => {
+            console.error(`delegate: auto-approving for delegation ${delegation.id} failed`, err);
+            awaitInput();
+          });
+          return;
         }
+        awaitInput();
       } else if (snapshot.state === "working" || snapshot.state === "submitted") {
         markResumed(db, delegation.id);
       }
@@ -298,7 +310,7 @@ async function dispatchOne(db: DbClient, client: A2aClientLike, alert: AlertRow,
 
   console.info(`delegate: sent ${alert.fingerprint} to the agent (task_id=${sent.taskId || "none"}, state=${sent.state})`);
   markDispatched(db, alert.id, sent.taskId || null);
-  const tracking = trackingFor(db, delegation, alert, opts);
+  const tracking = trackingFor(db, client, delegation, alert, opts);
   tracking.onSnapshot(sent);
 
   await trackTask(db, client, alert, sent, tracking, opts);
@@ -369,7 +381,7 @@ export function resumeRunningDelegations(db: DbClient, config: Config): void {
     }
     console.info(`delegate: resuming task ${taskId} for ${alert.fingerprint}`);
     const snapshot: A2aTaskSnapshot = { taskId, state: "unknown", lastMessage: "", history: [] };
-    void trackTask(db, client, alert, snapshot, trackingFor(db, delegation, alert, opts), opts).catch((err) => {
+    void trackTask(db, client, alert, snapshot, trackingFor(db, client, delegation, alert, opts), opts).catch((err) => {
       console.error(`delegate: unexpected error resuming task ${taskId} for ${alert.fingerprint}`, err);
     });
   }
@@ -407,15 +419,64 @@ export async function submitDecision(db: DbClient, client: A2aClientLike | null,
   await respondToDelegation(db, client, delegationId, { text, author, kind: "decision", payload });
 }
 
+/** Who is recorded as deciding a tool approval that yolo mode approved on its own: what turned yolo on. Null when yolo is off. */
+function yoloAuthor(delegation: DelegationRow | null): string | null {
+  if (!delegation) return null;
+  if (delegation.yoloBy != null) return `auto-approve (turned on by ${delegation.yoloBy})`;
+  if (delegation.ruleSnapshot.yolo !== true) return null;
+  return delegation.ruleSnapshot.name === "manual" ? "auto-approve (manual delegation)" : `auto-approve (rule "${delegation.ruleSnapshot.name}")`;
+}
+
+/** The decision that approves every tool of a request. */
+function approveAll(request: Extract<HitlRequestPart, { type: "approval_request" }>): HitlDecision {
+  return { type: "tool_approval", decisions: request.tools.map((tool) => ({ id: tool.id, approved: true })) };
+}
+
+/**
+ * Yolo mode: approves the delegation's pending tool approval, logged under the
+ * automatic author. Does nothing when yolo is off or the pending request isn't
+ * purely a tool approval — a question or sign-in link still needs a human.
+ * It works while the delegation is still `running` (the usual case: it never
+ * shows as awaiting input) as well as `awaiting_input`.
+ */
+async function autoApprove(db: DbClient, client: A2aClientLike | null, delegationId: number): Promise<void> {
+  const author = yoloAuthor(getDelegation(db, delegationId));
+  const request = getPendingToolApproval(db, delegationId);
+  if (!author || !request) return;
+  const { payload, text } = buildHitlResponse(request, approveAll(request));
+  await respondToDelegation(db, client, delegationId, { text, author, kind: "decision", payload }, ["running", "awaiting_input"]);
+}
+
+/**
+ * "Approve all remaining": turns yolo on for the rest of the run, recording
+ * `author` as who did, and approves the tool approval the agent is waiting on
+ * right now, if there is one (as that person: only later ones are automatic).
+ * A pending question or sign-in link is left for a human. Throws
+ * DelegationNotFoundError, DelegationNotRunningError for one that isn't
+ * running or waiting, and ReplyDeliveryError when the agent can't be reached —
+ * yolo stays on then, and the tracker retries the approval automatically.
+ */
+export async function approveAllRemaining(db: DbClient, client: A2aClientLike | null, delegationId: number, author: string): Promise<void> {
+  const delegation = getDelegation(db, delegationId);
+  if (!delegation) throw new DelegationNotFoundError();
+  if (!enableYolo(db, delegationId, author)) throw new DelegationNotRunningError();
+
+  const request = delegation.state === "awaiting_input" ? getPendingToolApproval(db, delegationId) : null;
+  if (!request) return;
+  const { payload, text } = buildHitlResponse(request, approveAll(request));
+  await respondToDelegation(db, client, delegationId, { text, author, kind: "decision", payload });
+}
+
 async function respondToDelegation(
   db: DbClient,
   client: A2aClientLike | null,
   delegationId: number,
   response: { text: string; author: string; kind: "reply" | "decision"; payload?: Record<string, unknown> },
+  fromStates: DelegationState[] = ["awaiting_input"],
 ): Promise<void> {
   const delegation = getDelegation(db, delegationId);
   if (!delegation) throw new DelegationNotFoundError();
-  if (delegation.state !== "awaiting_input" || !delegation.runId) throw new NotAwaitingInputError();
+  if (!fromStates.includes(delegation.state) || !delegation.runId) throw new NotAwaitingInputError();
   if (!client) throw new ReplyDeliveryError("the agent this delegation was sent to no longer exists");
 
   const messageId = randomUUID();
@@ -435,6 +496,11 @@ async function respondToDelegation(
 /** The entry point route handlers call for replies: builds the client for the agent the delegation was sent to, and hands off to replyToDelegation(). */
 export function replyToDelegationWithEffectiveConfig(db: DbClient, delegationId: number, text: string, author: string): Promise<void> {
   return replyToDelegation(db, clientForDelegation(db, getDelegation(db, delegationId)), delegationId, text, author);
+}
+
+/** The entry point route handlers call for "Approve all remaining": builds the client for the agent the delegation was sent to, and hands off to approveAllRemaining(). */
+export function approveAllRemainingWithEffectiveConfig(db: DbClient, delegationId: number, author: string): Promise<void> {
+  return approveAllRemaining(db, clientForDelegation(db, getDelegation(db, delegationId)), delegationId, author);
 }
 
 /** The entry point route handlers call for decisions: builds the client for the agent the delegation was sent to, and hands off to submitDecision(). */

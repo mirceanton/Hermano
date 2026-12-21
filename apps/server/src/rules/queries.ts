@@ -13,7 +13,7 @@ export function getRule(db: DbClient, id: number): DelegationRuleRow | null {
 
 export function createRule(
   db: DbClient,
-  input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate?: string | null },
+  input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate?: string | null; yolo?: boolean },
 ): DelegationRuleRow {
   const now = new Date();
   return db
@@ -26,7 +26,7 @@ export function createRule(
 export function updateRule(
   db: DbClient,
   id: number,
-  input: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null }>,
+  input: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean }>,
 ): DelegationRuleRow | null {
   const rows = db
     .update(delegationRules)

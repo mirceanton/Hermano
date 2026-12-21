@@ -73,6 +73,7 @@ export function AlertDetailPage() {
   const delegateNow = useDelegateAlert(alertId)
   const cancelDelegation = useCancelDelegation(alertId)
   const [openDelegation, setOpenDelegation] = useState<Delegation | null>(null)
+  const [yolo, setYolo] = useState(false)
 
   if (isPending) {
     return (
@@ -131,9 +132,15 @@ export function AlertDetailPage() {
         )}
 
         {canDelegate && !inFlight && (
-          <Button disabled={delegateNow.isPending} onClick={() => delegateNow.mutate()}>
-            {isRetryableOutcome(latest?.outcome) ? "Retry" : latest ? "Delegate again" : "Delegate now"}
-          </Button>
+          <div className="flex items-center gap-3">
+            <label className="flex items-center gap-2 text-sm" title="Automatically approve the agent's tool approvals. Questions and sign-in links still wait for you.">
+              <input type="checkbox" checked={yolo} onChange={(e) => setYolo(e.target.checked)} className="size-4 rounded border-input" />
+              Yolo mode
+            </label>
+            <Button disabled={delegateNow.isPending} onClick={() => delegateNow.mutate(yolo)}>
+              {isRetryableOutcome(latest?.outcome) ? "Retry" : latest ? "Delegate again" : "Delegate now"}
+            </Button>
+          </div>
         )}
       </div>
 

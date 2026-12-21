@@ -4,6 +4,7 @@ import {
   cancelDelegation,
   createAgent,
   createRule,
+  approveAllRemaining,
   delegateAlert,
   deleteAgent,
   deleteRule,
@@ -85,7 +86,7 @@ function useInvalidateAlert(id: number) {
 export function useDelegateAlert(id: number) {
   const invalidate = useInvalidateAlert(id)
   return useMutation({
-    mutationFn: () => delegateAlert(id),
+    mutationFn: (yolo?: boolean) => delegateAlert(id, yolo ?? false),
     onSuccess: invalidate,
   })
 }
@@ -134,6 +135,10 @@ export function useReplyToDelegation(id: number) {
   return useConversationMutation(id, (text: string) => replyToDelegation(id, text))
 }
 
+export function useApproveAllRemaining(id: number) {
+  return useConversationMutation(id, () => approveAllRemaining(id))
+}
+
 export function useSubmitDecision(id: number) {
   return useConversationMutation(id, (decision: HitlDecision) => submitDecision(id, decision))
 }
@@ -149,7 +154,7 @@ export function useRules() {
 export function useCreateRule() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null }) => createRule(input),
+    mutationFn: (input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean }) => createRule(input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
     },
@@ -164,7 +169,7 @@ export function useUpdateRule() {
       patch,
     }: {
       id: number
-      patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null }>
+      patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean }>
     }) => updateRule(id, patch),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })

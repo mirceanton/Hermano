@@ -10,6 +10,7 @@ import { createRule } from "../rules/queries.js";
 import { updateSettingsRow } from "../settings/queries.js";
 import { createAgent, deleteAgent, NO_AUTH, type StoredAgentAuth } from "../agents/queries.js";
 import {
+  approveAllRemaining,
   cancelAwaitingForResolvedAlerts,
   cancelDelegation,
   cancelDelegationWithEffectiveConfig,
@@ -23,6 +24,9 @@ import {
 import { getConversation } from "./conversation.js";
 import { InvalidDecisionError } from "../a2a/hitl.js";
 import {
+  DelegationNotFoundError,
+  DelegationNotRunningError,
+  getDelegation,
   getLatestDelegation,
   markDispatched,
   NoCancellableDelegationError,
@@ -1017,5 +1021,111 @@ describe("human-in-the-loop requests", () => {
     await submitDecision(db, clientFor(agent), delegation.id, { type: "sign_in", action: "continue" }, "Ada");
 
     await expect(submitDecision(db, clientFor(agent), delegation.id, { type: "sign_in", action: "continue" }, "Ada")).rejects.toBeInstanceOf(NotAwaitingInputError);
+  });
+});
+
+describe("yolo mode", () => {
+  /** Dispatches an alert whose delegation was created with the given rule snapshot (and yoloBy). */
+  async function dispatchWith(
+    behavior: "tool-approval" | "ask-user" | "sign-in",
+    delegationValues: { ruleSnapshot?: { name: string; yolo?: boolean }; yoloBy?: string } = {},
+    opts: Partial<Parameters<typeof dispatch>[3]> = {},
+  ) {
+    const agent = await startAgent();
+    agent.behavior = behavior;
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+    if (Object.keys(delegationValues).length > 0) db.update(delegations).set(delegationValues).where(eq(delegations.alertId, alert.id)).run();
+    const onAwaitingInput = vi.fn();
+    dispatch(db, clientFor(agent), [alert], { ...FAST, onAwaitingInput, ...opts });
+    return { agent, db, alert, onAwaitingInput };
+  }
+
+  const approvals = (db: Db, delegationId: number) => getConversation(db, delegationId).filter((entry) => entry.kind === "decision");
+
+  it.each([
+    ["a rule", { ruleSnapshot: { name: "restarts", yolo: true } }, 'auto-approve (rule "restarts")'],
+    ["a manual delegation", { ruleSnapshot: { name: "manual", yolo: true } }, "auto-approve (manual delegation)"],
+    ["a user mid-run", { yoloBy: "Ada" }, "auto-approve (turned on by Ada)"],
+  ])("approves tool approvals on its own when %s turned it on, logging who", async (_source, values, author) => {
+    const { agent, db, alert, onAwaitingInput } = await dispatchWith("tool-approval", values);
+
+    await waitForOutcome(db, alert.id, "unreported");
+    const delegation = getLatestDelegation(db, alert.id)!;
+    expect(agent.received.at(-1)).toMatchObject({ hitl: { type: "tool_approval_response", approvals: [{ id: "approval-1", approved: true }] } });
+    expect(approvals(db, delegation.id)).toMatchObject([{ role: "user", author, parts: [{ type: "text", text: "Approved: restart_pod" }] }]);
+    expect(onAwaitingInput).not.toHaveBeenCalled();
+    expect(delegation.awaitingSince).toBeNull();
+  });
+
+  it("leaves tool approvals to a human when yolo is off", async () => {
+    const { agent, db, alert, onAwaitingInput } = await dispatchWith("tool-approval");
+
+    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
+    expect(onAwaitingInput).toHaveBeenCalledOnce();
+    expect(agent.received).toHaveLength(1);
+  });
+
+  it.each(["ask-user", "sign-in"] as const)("still sends a %s request to a human", async (behavior) => {
+    const { agent, db, alert, onAwaitingInput } = await dispatchWith(behavior, { ruleSnapshot: { name: "restarts", yolo: true } });
+
+    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
+    expect(onAwaitingInput).toHaveBeenCalledOnce();
+    expect(agent.received).toHaveLength(1);
+    expect(approvals(db, getLatestDelegation(db, alert.id)!.id)).toEqual([]);
+  });
+
+  it("still sends a tool approval that needs a sign-in to a human", async () => {
+    const agent = await startAgent();
+    agent.behavior = "tool-approval";
+    agent.hitlTools = [{ id: "a1", name: "open_pr", args: {}, url_elicitation: { server: "github-mcp", url: "https://example.com/oauth/start" } }];
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+    db.update(delegations).set({ yoloBy: "Ada" }).where(eq(delegations.alertId, alert.id)).run();
+    dispatch(db, clientFor(agent), [alert], FAST);
+
+    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
+    expect(agent.received).toHaveLength(1);
+  });
+
+  it("falls back to a human when the automatic approval can't be delivered", async () => {
+    const { agent, db, alert, onAwaitingInput } = await dispatchWith("tool-approval", { yoloBy: "Ada" });
+    agent.rejectNextDecision = "nope";
+
+    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
+    expect(onAwaitingInput).toHaveBeenCalledOnce();
+  });
+
+  describe("approveAllRemaining", () => {
+    it("approves the pending request as the user and turns yolo on for the rest of the run", async () => {
+      const { agent, db, alert } = await dispatchWith("tool-approval");
+      await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
+      const delegation = getLatestDelegation(db, alert.id)!;
+
+      await approveAllRemaining(db, clientFor(agent), delegation.id, "Ada");
+
+      expect(agent.received.at(-1)).toMatchObject({ hitl: { type: "tool_approval_response", approvals: [{ id: "approval-1", approved: true }] } });
+      expect(approvals(db, delegation.id)).toMatchObject([{ author: "Ada" }]);
+      expect(getDelegation(db, delegation.id)).toMatchObject({ yoloBy: "Ada" });
+    });
+
+    it("turns yolo on without approving when the agent is waiting on a question", async () => {
+      const { agent, db, alert } = await dispatchWith("ask-user");
+      await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
+      const delegation = getLatestDelegation(db, alert.id)!;
+
+      await approveAllRemaining(db, clientFor(agent), delegation.id, "Ada");
+
+      expect(agent.received).toHaveLength(1);
+      expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "awaiting_input", yoloBy: "Ada" });
+    });
+
+    it("refuses a delegation that isn't running or waiting, and an unknown one", async () => {
+      const { agent, db, alert } = await dispatchWith("tool-approval", { yoloBy: "Ada" });
+      const delegation = await waitForOutcome(db, alert.id, "unreported");
+
+      await expect(approveAllRemaining(db, clientFor(agent), delegation.id, "Ada")).rejects.toBeInstanceOf(DelegationNotRunningError);
+      await expect(approveAllRemaining(db, clientFor(agent), 999, "Ada")).rejects.toBeInstanceOf(DelegationNotFoundError);
+    });
   });
 });

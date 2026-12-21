@@ -11,7 +11,7 @@ interface RuleDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   /** Present when editing an existing rule; absent for create (optionally pre-filled via initial). */
-  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null }
+  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean }
   initial?: { name?: string; matchers?: LabelMap }
 }
 
@@ -29,6 +29,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
   const [agentId, setAgentId] = useState<number | null>(rule?.agentId ?? null)
   // Empty = use the default template (Settings → Message template).
   const [messageTemplate, setMessageTemplate] = useState(rule?.messageTemplate ?? "")
+  const [yolo, setYolo] = useState(rule?.yolo ?? false)
   const [error, setError] = useState<string | null>(null)
 
   const { data: agents } = useAgents()
@@ -53,9 +54,9 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
     }
 
     const promise = isEdit
-      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null },
+      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo },
         })
-      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null })
+      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo })
 
     promise
       .then(() => onOpenChange(false))
@@ -129,6 +130,15 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
               className="size-4 rounded border-input"
             />
             Enabled
+          </label>
+          <label className="flex items-start gap-2 text-sm">
+            <input type="checkbox" checked={yolo} onChange={(e) => setYolo(e.target.checked)} className="mt-0.5 size-4 rounded border-input" />
+            <span>
+              Yolo mode
+              <span className="block text-xs text-muted-foreground">
+                Automatically approve the agent's tool approvals. Questions and sign-in links still wait for you.
+              </span>
+            </span>
           </label>
           {error && <p className="text-sm text-destructive">{error}</p>}
           <DialogFooter>

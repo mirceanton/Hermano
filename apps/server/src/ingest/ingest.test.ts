@@ -377,6 +377,18 @@ describe("agent routing", () => {
     expect(delegation.ruleSnapshot).toEqual({ name: "crashloops", matchers: { alertname: "Crash" }, agent: "sre-bot" });
   });
 
+  it("freezes the rule's yolo setting onto the delegation, and leaves it off by default", () => {
+    const db = createTestDb();
+    createRule(db, { name: "yolo", matchers: { alertname: "Crash" }, enabled: true, agentId: null, yolo: true });
+    createRule(db, { name: "careful", matchers: { alertname: "Other" }, enabled: true, agentId: null });
+
+    processWebhook(db, firingPayload("fp1", "Crash"));
+    processWebhook(db, firingPayload("fp2", "Other"));
+
+    expect(getLatestDelegation(db, getActiveAlert(db, "fp1").id)!.ruleSnapshot.yolo).toBe(true);
+    expect(getLatestDelegation(db, getActiveAlert(db, "fp2").id)!.ruleSnapshot.yolo).toBeUndefined();
+  });
+
   it("sends the delegation to the default agent when the rule has no agent", () => {
     const db = createTestDb();
     const fallback = newAgent(db, "default-bot");

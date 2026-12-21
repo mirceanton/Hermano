@@ -13,6 +13,7 @@ function toApiRule(row: DelegationRuleRow): DelegationRule {
     enabled: row.enabled,
     agentId: row.agentId,
     messageTemplate: row.messageTemplate,
+    yolo: row.yolo,
     createdAt: row.createdAt.getTime(),
     updatedAt: row.updatedAt.getTime(),
   };
@@ -32,10 +33,10 @@ function normalizeTemplate(template: string | null | undefined): string | null {
 export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
   app.get("/api/rules", async (): Promise<DelegationRule[]> => listRules(db).map(toApiRule));
 
-  app.post<{ Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; messageTemplate?: string | null } }>(
+  app.post<{ Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; messageTemplate?: string | null; yolo?: boolean } }>(
     "/api/rules",
     async (request, reply) => {
-      const { name, matchers, enabled, agentId, messageTemplate } = request.body ?? {};
+      const { name, matchers, enabled, agentId, messageTemplate, yolo } = request.body ?? {};
       if (!name?.trim()) {
         reply.code(400).send({ error: "name is required" });
         return;
@@ -59,6 +60,7 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
         enabled: enabled ?? true,
         agentId: agentId ?? null,
         messageTemplate: normalizeTemplate(messageTemplate),
+        yolo: yolo ?? false,
       });
       reply.code(201);
       return toApiRule(rule) satisfies DelegationRule;
@@ -67,10 +69,10 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
 
   app.patch<{
     Params: { id: string };
-    Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; messageTemplate?: string | null };
+    Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; messageTemplate?: string | null; yolo?: boolean };
   }>("/api/rules/:id", async (request, reply) => {
     const id = Number.parseInt(request.params.id, 10);
-    const { name, matchers, enabled, agentId, messageTemplate } = request.body ?? {};
+    const { name, matchers, enabled, agentId, messageTemplate, yolo } = request.body ?? {};
 
     if (matchers && Object.keys(matchers).length > 0 && ruleMatchersExist(db, matchers, id)) {
       reply.code(409).send({ error: "a rule with these exact matchers already exists" });
@@ -87,6 +89,7 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient): void {
       matchers,
       enabled,
       agentId,
+      yolo,
       messageTemplate: messageTemplate === undefined ? undefined : normalizeTemplate(messageTemplate),
     });
     if (!updated) {

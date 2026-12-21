@@ -1,5 +1,5 @@
 import type { ConversationEntry, HitlRequestPart } from "@hermano/shared"
-import { ArrowLeft, Send } from "lucide-react"
+import { ArrowLeft, CheckCheck, Send } from "lucide-react"
 import { useState, type FormEvent } from "react"
 import { Link, useParams } from "react-router"
 import { ConversationView } from "@/components/conversation-view"
@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Textarea } from "@/components/ui/textarea"
 import { agentNameOf } from "@/lib/format"
-import { useDelegationConversation, useReplyToDelegation } from "@/lib/queries"
+import { useApproveAllRemaining, useDelegationConversation, useReplyToDelegation } from "@/lib/queries"
 
 /** Where you answer an agent that is waiting for input; the reply continues the same task. */
 function ReplyBox({ delegationId }: { delegationId: number }) {
@@ -46,6 +46,27 @@ function ReplyBox({ delegationId }: { delegationId: number }) {
         <span className="text-xs text-muted-foreground">Ctrl/Cmd + Enter to send</span>
       </div>
     </form>
+  )
+}
+
+/** Approves what the agent is waiting on, if it's a tool approval, and everything it asks to approve for the rest of the run. */
+function ApproveAllButton({ delegationId }: { delegationId: number }) {
+  const approveAll = useApproveAllRemaining(delegationId)
+  return (
+    <div className="mt-4 flex items-center gap-3">
+      <Button
+        variant="outline"
+        disabled={approveAll.isPending}
+        onClick={() => {
+          if (window.confirm("Approve this and every later tool approval in this run without asking again? Questions and sign-in links still wait for you.")) {
+            approveAll.mutate()
+          }
+        }}
+      >
+        <CheckCheck className="size-4" /> Approve all remaining
+      </Button>
+      {approveAll.isError && <p className="text-sm text-destructive">{approveAll.error.message}</p>}
+    </div>
   )
 }
 
@@ -86,6 +107,9 @@ export function DelegationChatPage() {
 
       {delegation.state === "awaiting_input" &&
         (request ? <HitlRequestForm key={request.type + entries.at(-1)?.id} delegationId={delegation.id} request={request} /> : <ReplyBox delegationId={delegation.id} />)}
+
+      {running && !delegation.yolo && <ApproveAllButton delegationId={delegation.id} />}
+      {running && delegation.yolo && <p className="mt-4 text-sm text-muted-foreground">Yolo mode is on: tool approvals are approved automatically.</p>}
 
       {running && delegation.state !== "awaiting_input" && (
         <p className="mt-4 text-sm text-muted-foreground">Still running — this updates automatically.</p>

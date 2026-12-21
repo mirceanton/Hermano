@@ -185,7 +185,7 @@ function applyFiring(
           triggerId: trigger.id,
           ruleId: rule.id,
           agentId: agent?.id ?? null,
-          ruleSnapshot: { name: rule.name, matchers: rule.matchers, ...(agent && { agent: agent.name }) },
+          ruleSnapshot: { name: rule.name, matchers: rule.matchers, ...(agent && { agent: agent.name }), ...(rule.yolo && { yolo: true }) },
           state: "pending",
           delegatedAt: now,
           createdAt: now,

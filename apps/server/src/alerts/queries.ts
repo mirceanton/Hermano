@@ -21,6 +21,7 @@ export function toDelegation(d: DelegationRow): Delegation {
     triggerId: d.triggerId,
     ruleId: d.ruleId,
     rule: d.ruleSnapshot,
+    yolo: d.ruleSnapshot.yolo === true || d.yoloBy != null,
     state: d.state,
     outcome: d.outcome,
     runId: d.runId,
