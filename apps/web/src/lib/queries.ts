@@ -10,6 +10,7 @@ import {
   fetchAlert,
   fetchAlerts,
   fetchAuthMe,
+  fetchDelegationConversation,
   fetchDelegations,
   fetchOverview,
   fetchAgents,
@@ -100,6 +101,16 @@ export function useDelegations(filters: DelegationFilters = {}) {
     queryKey: ["delegations", filters],
     queryFn: () => fetchDelegations(filters),
     refetchInterval: REFETCH_INTERVAL_MS,
+  })
+}
+
+/** A delegation's chat view, refreshed while the delegation is still running and left alone once it has finished. */
+export function useDelegationConversation(id: number) {
+  return useQuery({
+    queryKey: ["delegations", "conversation", id],
+    queryFn: () => fetchDelegationConversation(id),
+    enabled: Number.isFinite(id),
+    refetchInterval: (query) => (query.state.data?.delegation.state === "finished" ? false : REFETCH_INTERVAL_MS),
   })
 }
 

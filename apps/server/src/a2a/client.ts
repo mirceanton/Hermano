@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ClientFactory, ClientFactoryOptions, DefaultAgentCardResolver, JsonRpcTransportFactory, type Client } from "@a2a-js/sdk/client";
 import { Role, TaskState, type Message, type Part, type Task } from "@a2a-js/sdk";
+import type { ConversationPart } from "@hermano/shared";
 
 /** Bounds fetching the agent card, a one-off request made before anything is sent. */
 const AGENT_CARD_TIMEOUT_MS = 10_000;
@@ -25,6 +26,14 @@ export function isTerminalState(state: A2aTaskState): boolean {
   return TERMINAL_STATES.has(state);
 }
 
+/** One message of an A2A conversation, reduced to what the chat view shows. */
+export interface A2aHistoryMessage {
+  /** The A2A message ID, unique within the conversation. */
+  messageId: string;
+  role: "user" | "agent";
+  parts: ConversationPart[];
+}
+
 /** What Hermano needs to know about an A2A task, independent of the SDK's wire types. */
 export interface A2aTaskSnapshot {
   /** Empty when the agent answered with a plain message instead of creating a task. */
@@ -32,6 +41,8 @@ export interface A2aTaskSnapshot {
   state: A2aTaskState;
   /** The agent's most recent message text, or "" if it hasn't said anything. */
   lastMessage: string;
+  /** The conversation so far, oldest first: what Hermano sent and everything the agent said, including the status message. */
+  history: A2aHistoryMessage[];
 }
 
 /** Thrown when the agent didn't answer a send within the accept timeout. */
@@ -117,26 +128,29 @@ export class A2aClient implements A2aClientLike {
   async sendMessage(text: string, acceptTimeoutMs: number): Promise<A2aTaskSnapshot> {
     const client = await this.client();
     const signal = AbortSignal.timeout(acceptTimeoutMs);
+    const sent: Message = {
+      messageId: randomUUID(),
+      contextId: randomUUID(),
+      taskId: "",
+      role: Role.ROLE_USER,
+      parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "text/plain" }],
+      metadata: undefined,
+      extensions: [],
+      referenceTaskIds: [],
+    };
     try {
       const result = await client.sendMessage(
         {
           tenant: "",
-          message: {
-            messageId: randomUUID(),
-            contextId: randomUUID(),
-            taskId: "",
-            role: Role.ROLE_USER,
-            parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "text/plain" }],
-            metadata: undefined,
-            extensions: [],
-            referenceTaskIds: [],
-          },
+          message: sent,
           configuration: { acceptedOutputModes: [], taskPushNotificationConfig: undefined, returnImmediately: true },
           metadata: undefined,
         },
         { signal },
       );
-      return "messageId" in result ? snapshotOfMessage(result) : snapshotOfTask(result);
+      const snapshot = "messageId" in result ? snapshotOfMessage(result) : snapshotOfTask(result);
+      // The agent may not echo the message back yet; Hermano's own copy of it always leads the conversation.
+      return { ...snapshot, history: [historyMessageOf(sent), ...snapshot.history.filter((m) => m.messageId !== sent.messageId)] };
     } catch (err) {
       if (signal.aborted) throw new A2aSendTimeoutError(acceptTimeoutMs);
       throw err;
@@ -169,16 +183,60 @@ const STATE_NAMES: Partial<Record<TaskState, A2aTaskState>> = {
 
 function snapshotOfTask(task: Task): A2aTaskSnapshot {
   const last = task.status?.message ?? [...task.history].reverse().find((m) => m.role === Role.ROLE_AGENT);
+  // The status message is the agent's latest word and may not be in the history yet.
+  const messages = task.status?.message && !task.history.some((m) => m.messageId === task.status?.message?.messageId) ? [...task.history, task.status.message] : task.history;
   return {
     taskId: task.id,
     state: STATE_NAMES[task.status?.state ?? TaskState.TASK_STATE_UNSPECIFIED] ?? "unknown",
     lastMessage: last ? textOf(last) : "",
+    history: messages.map(historyMessageOf),
   };
 }
 
 /** An agent that answers with a message alone has nothing left to track: it's an already-finished, task-less reply. */
 function snapshotOfMessage(message: Message): A2aTaskSnapshot {
-  return { taskId: "", state: "completed", lastMessage: textOf(message) };
+  return { taskId: "", state: "completed", lastMessage: textOf(message), history: [historyMessageOf(message)] };
+}
+
+function historyMessageOf(message: Message): A2aHistoryMessage {
+  return {
+    messageId: message.messageId,
+    role: message.role === Role.ROLE_USER ? "user" : "agent",
+    parts: message.parts.flatMap(conversationPartOf),
+  };
+}
+
+/**
+ * Agent runtimes mark structured parts in the part's metadata under a
+ * runtime prefix (`kagent_type`, `adk_type`): function calls and responses
+ * travel as data parts, reasoning as text parts flagged as thought.
+ */
+function metadataValue(part: Part, name: string): unknown {
+  return part.metadata?.[`kagent_${name}`] ?? part.metadata?.[`adk_${name}`];
+}
+
+function conversationPartOf(part: Part): ConversationPart[] {
+  const content = part.content;
+  if (content?.$case === "text") {
+    if (content.value === "") return [];
+    return [{ type: metadataValue(part, "thought") === true ? "reasoning" : "text", text: content.value }];
+  }
+  if (content?.$case === "data") {
+    const data = (content.value ?? {}) as { id?: unknown; name?: unknown; args?: unknown; response?: unknown };
+    const id = typeof data.id === "string" ? data.id : "";
+    const name = typeof data.name === "string" ? data.name : "";
+    switch (metadataValue(part, "type")) {
+      case "function_call":
+        return [{ type: "tool_call", id, name, args: data.args ?? null }];
+      case "function_response":
+        return [{ type: "tool_result", id, name, result: data.response ?? null }];
+      default:
+        return [{ type: "text", text: JSON.stringify(content.value, null, 2) }];
+    }
+  }
+  if (content?.$case === "url") return [{ type: "text", text: content.value }];
+  if (content?.$case === "raw") return [{ type: "text", text: `[file${part.filename ? `: ${part.filename}` : ""}]` }];
+  return [];
 }
 
 function textOf(message: Message): string {

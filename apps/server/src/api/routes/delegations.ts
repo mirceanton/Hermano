@@ -1,7 +1,8 @@
 import type { FastifyInstance } from "fastify";
-import type { DelegationLogEntry, Paginated } from "@hermano/shared";
+import type { DelegationConversation, DelegationLogEntry, Paginated } from "@hermano/shared";
 import { toDelegation } from "../../alerts/queries.js";
 import type { DbClient } from "../../db/client.js";
+import { getDelegationConversation } from "../../delegate/conversation.js";
 import { DELEGATIONS_PAGE_SIZE, listDelegations } from "../../delegate/queries.js";
 
 export function registerDelegationRoutes(app: FastifyInstance, db: DbClient): void {
@@ -20,5 +21,14 @@ export function registerDelegationRoutes(app: FastifyInstance, db: DbClient): vo
       page,
       pageSize: DELEGATIONS_PAGE_SIZE,
     };
+  });
+
+  app.get<{ Params: { id: string } }>("/api/delegations/:id/conversation", async (request, reply) => {
+    const conversation = getDelegationConversation(db, Number.parseInt(request.params.id, 10));
+    if (!conversation) {
+      reply.code(404).send({ error: "delegation not found" });
+      return;
+    }
+    return conversation satisfies DelegationConversation;
   });
 }

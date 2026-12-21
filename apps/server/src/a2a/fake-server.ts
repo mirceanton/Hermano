@@ -11,6 +11,7 @@ import {
   type AgentExecutor,
   type ExecutionEventBus,
   type RequestContext,
+  type TaskStore,
 } from "@a2a-js/sdk/server";
 import { agentCardHandler, jsonRpcHandler, UserBuilder } from "@a2a-js/sdk/server/express";
 
@@ -29,6 +30,13 @@ export interface FakeA2aServerOptions {
   /** When set, requests must carry `Authorization: Bearer <token>`, else 401. */
   token?: string;
 }
+
+/** One message the fake agent says while working, as an agent runtime like Kagent would structure it. */
+export type FakeStep =
+  | { text: string }
+  | { thought: string }
+  | { toolCall: { id: string; name: string; args: unknown } }
+  | { toolResult: { id: string; name: string; response: unknown } };
 
 /** One message the fake agent was sent. */
 export interface ReceivedMessage {
@@ -49,6 +57,8 @@ export class FakeA2aServer {
   workMs = 0;
   /** The final message text for `complete` / `fail` / `reject` (and `already-complete`). */
   reply = "all done";
+  /** Messages the agent says (each its own agent message in the task history) after starting work and before it finishes. */
+  steps: FakeStep[] = [];
   /** Never answers `SendMessage` (until stop()), like an agent that ignores returnImmediately and blocks. */
   hangSend = false;
   /** Refuse `CancelTask` with a "task not cancelable" error. */
@@ -60,6 +70,7 @@ export class FakeA2aServer {
   readonly calls: { method: string; headers: Record<string, string | string[] | undefined> }[] = [];
 
   private server: Server | undefined;
+  private store = new InMemoryTaskStore();
   private readonly cancelSignals = new Map<string, () => void>();
   private readonly releaseHangingSends: (() => void)[] = [];
 
@@ -87,16 +98,30 @@ export class FakeA2aServer {
     this.baseUrl = `http://127.0.0.1:${(this.server!.address() as AddressInfo).port}`;
 
     // The card advertises the port, so the handlers can only be built once it's known.
-    const requestHandler = new DefaultRequestHandler(this.agentCard(), new InMemoryTaskStore(), this.executor());
+    const requestHandler = new DefaultRequestHandler(this.agentCard(), this.taskStore(), this.executor());
     app.use("/.well-known/agent-card.json", agentCardHandler({ agentCardProvider: requestHandler }));
     app.use("/a2a", jsonRpcHandler({ requestHandler, userBuilder: UserBuilder.noAuthentication }));
     return this;
+  }
+
+  /** Drops every task, like an agent that restarted or expired them: GetTask answers "task not found" from then on. */
+  forgetTasks(): void {
+    this.store = new InMemoryTaskStore();
   }
 
   async stop(): Promise<void> {
     this.releaseHangingSends.forEach((release) => release());
     this.server?.closeAllConnections();
     await new Promise<void>((resolve) => this.server?.close(() => resolve()) ?? resolve());
+  }
+
+  /** Forwards to the current store, so forgetTasks() can swap it under the running handler. */
+  private taskStore(): TaskStore {
+    return {
+      save: (task, context) => this.store.save(task, context),
+      load: (taskId, context) => this.store.load(taskId, context),
+      list: (params, context) => this.store.list(params, context),
+    };
   }
 
   private agentCard(): AgentCard {
@@ -163,6 +188,12 @@ export class FakeA2aServer {
     bus.publish(AgentEvent.task(task(taskId, contextId, status(TaskState.TASK_STATE_SUBMITTED))));
     bus.publish(AgentEvent.statusUpdate({ taskId, contextId, status: status(TaskState.TASK_STATE_WORKING), metadata: undefined }));
 
+    for (const step of this.steps) {
+      bus.publish(
+        AgentEvent.statusUpdate({ taskId, contextId, status: status(TaskState.TASK_STATE_WORKING, stepMessage(taskId, contextId, step)), metadata: undefined }),
+      );
+    }
+
     const canceled = new Promise<"canceled">((resolve) => this.cancelSignals.set(taskId, () => resolve("canceled")));
     const worked = this.behavior === "run-forever" ? new Promise<never>(() => {}) : sleep(this.workMs);
     if ((await Promise.race([worked, canceled])) === "canceled") return;
@@ -194,6 +225,21 @@ function agentMessage(taskId: string, contextId: string, text: string): Message 
     extensions: [],
     referenceTaskIds: [],
   };
+}
+
+function stepMessage(taskId: string, contextId: string, step: FakeStep): Message {
+  const message = agentMessage(taskId, contextId, "");
+  const part = (content: Message["parts"][number]["content"], metadata?: Record<string, unknown>): Message["parts"][number] => ({
+    content,
+    metadata,
+    filename: "",
+    mediaType: content?.$case === "data" ? "application/json" : "text/plain",
+  });
+  if ("text" in step) message.parts = [part({ $case: "text", value: step.text })];
+  else if ("thought" in step) message.parts = [part({ $case: "text", value: step.thought }, { kagent_thought: true })];
+  else if ("toolCall" in step) message.parts = [part({ $case: "data", value: step.toolCall }, { kagent_type: "function_call" })];
+  else message.parts = [part({ $case: "data", value: step.toolResult }, { kagent_type: "function_response" })];
+  return message;
 }
 
 function textOf(message: Message): string {

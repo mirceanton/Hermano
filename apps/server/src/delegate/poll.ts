@@ -19,12 +19,13 @@ function sleep(ms: number): Promise<void> {
  * blip — is just retried on the next tick until the deadline. An agent that
  * says it doesn't know the task (TaskNotFoundError) can't recover it, so that
  * is rethrown straight away rather than waited out. Interrupted states (input/auth required) and unrecognised
- * ones count as "still running", failing open toward waiting.
+ * ones count as "still running", failing open toward waiting. Every
+ * snapshot is handed to onSnapshot, which is how the conversation gets stored.
  */
 export async function pollTask(
   client: A2aClientLike,
   taskId: string,
-  opts: { pollIntervalMs: number; deadlineAt: number },
+  opts: { pollIntervalMs: number; deadlineAt: number; onSnapshot?: (snapshot: A2aTaskSnapshot) => void },
 ): Promise<A2aTaskSnapshot> {
   for (;;) {
     if (Date.now() > opts.deadlineAt) {
@@ -33,6 +34,7 @@ export async function pollTask(
 
     try {
       const snapshot = await client.getTask(taskId);
+      opts.onSnapshot?.(snapshot);
       if (isTerminalState(snapshot.state)) return snapshot;
     } catch (err) {
       if (err instanceof TaskNotFoundError) throw err;

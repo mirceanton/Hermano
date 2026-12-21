@@ -5,6 +5,7 @@ import type {
   AlertDetail,
   AlertListItem,
   AuthMe,
+  DelegationConversation,
   DelegationLogEntry,
   DelegationRule,
   LabelMap,
@@ -64,6 +65,10 @@ export function fetchDelegations(filters: DelegationFilters = {}): Promise<Pagin
   if (filters.page) params.set("page", String(filters.page))
   const query = params.toString()
   return request<Paginated<DelegationLogEntry>>(`/api/delegations${query ? `?${query}` : ""}`)
+}
+
+export function fetchDelegationConversation(id: number): Promise<DelegationConversation> {
+  return request<DelegationConversation>(`/api/delegations/${id}/conversation`)
 }
 
 export function fetchRules(): Promise<DelegationRule[]> {

@@ -113,6 +113,39 @@ export interface Delegation {
   createdAt: number;
 }
 
+/** One piece of a conversation entry. Reasoning is the agent's thinking, shown apart from what it says. */
+export type ConversationPart =
+  | { type: "text"; text: string }
+  | { type: "reasoning"; text: string }
+  | { type: "tool_call"; id: string; name: string; args: unknown }
+  | { type: "tool_result"; id: string; name: string; result: unknown };
+
+/** What an entry in a delegation's conversation is. Later slices add kinds (approvals, human replies, ...). */
+export type ConversationEntryKind = "message" | "note";
+
+/** Who an entry is from: Hermano (`user`, the message it sent), the agent, or Hermano itself as a system note. */
+export type ConversationRole = "user" | "agent" | "system";
+
+/** One entry of a delegation's stored conversation, oldest first. */
+export interface ConversationEntry {
+  id: number;
+  kind: ConversationEntryKind;
+  role: ConversationRole;
+  /** Who is responsible for the entry when a person is (e.g. a human reply); null otherwise. */
+  author: string | null;
+  parts: ConversationPart[];
+  /** When Hermano stored the entry: the A2A messages carry no timestamp of their own. */
+  at: number;
+}
+
+/** The chat view of one delegation: the alert it's about, its progress and what was said. */
+export interface DelegationConversation {
+  delegation: Delegation;
+  alertName: string;
+  fingerprint: string;
+  entries: ConversationEntry[];
+}
+
 /** The Delegations-log-page projection: a Delegation joined against its parent alert. */
 export interface DelegationLogEntry extends Delegation {
   alertName: string;

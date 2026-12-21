@@ -12,6 +12,7 @@ import { getRule } from "../rules/queries.js";
 import { notifyDelegationOutcome } from "../pushover/notify.js";
 import { effectiveDispatchConfig, effectivePublicUrl } from "../settings/effective.js";
 import { getSettingsRow } from "../settings/queries.js";
+import { storeTaskHistory } from "./conversation.js";
 import { outcomeOfTask, pollTask, PollTimeoutError } from "./poll.js";
 import {
   cancelRunningDelegation,
@@ -202,6 +203,16 @@ function renderDelegationBody(db: DbClient, alert: AlertRow, delegation: Delegat
   return renderMessageTemplate(template, vars);
 }
 
+/**
+ * Stores each polled snapshot's conversation under the delegation it belongs
+ * to — pinned to that row, not "the alert's latest", so a tracker that
+ * outlives its delegation (cancelled, then retried) can't write into the retry.
+ */
+function conversationRecorder(db: DbClient, delegation: DelegationRow | null): ((snapshot: A2aTaskSnapshot) => void) | undefined {
+  if (!delegation) return undefined;
+  return (snapshot) => storeTaskHistory(db, delegation.id, snapshot.history);
+}
+
 async function dispatchOne(db: DbClient, client: A2aClientLike, alert: AlertRow, opts: DispatchOptions): Promise<void> {
   const delegation = getLatestDelegation(db, alert.id);
   const body = renderDelegationBody(db, alert, delegation, opts.publicUrl ?? "");
@@ -218,8 +229,10 @@ async function dispatchOne(db: DbClient, client: A2aClientLike, alert: AlertRow,
 
   console.info(`delegate: sent ${alert.fingerprint} to the agent (task_id=${sent.taskId || "none"}, state=${sent.state})`);
   markDispatched(db, alert.id, sent.taskId || null);
+  const onSnapshot = conversationRecorder(db, delegation);
+  onSnapshot?.(sent);
 
-  await trackTask(db, client, alert, sent, Date.now() + opts.dispatchTimeoutMs, opts);
+  await trackTask(db, client, alert, sent, Date.now() + opts.dispatchTimeoutMs, { ...opts, onSnapshot });
 }
 
 /**
@@ -233,12 +246,12 @@ async function trackTask(
   alert: AlertRow,
   sent: A2aTaskSnapshot,
   deadlineAt: number,
-  opts: Pick<DispatchOptions, "pollIntervalMs" | "onOutcome">,
+  opts: Pick<DispatchOptions, "pollIntervalMs" | "onOutcome"> & { onSnapshot?: ((snapshot: A2aTaskSnapshot) => void) | undefined },
 ): Promise<void> {
   let final = sent;
   if (!isTerminalState(sent.state)) {
     try {
-      final = await pollTask(client, sent.taskId, { pollIntervalMs: opts.pollIntervalMs, deadlineAt });
+      final = await pollTask(client, sent.taskId, { pollIntervalMs: opts.pollIntervalMs, deadlineAt, onSnapshot: opts.onSnapshot });
     } catch (err) {
       if (err instanceof PollTimeoutError) {
         console.warn(`delegate: giving up on task ${sent.taskId} for ${alert.fingerprint} after its deadline`);
@@ -285,8 +298,8 @@ export function resumeRunningDelegations(db: DbClient, config: Config): void {
     }
     console.info(`delegate: resuming task ${taskId} for ${alert.fingerprint}`);
     const deadlineAt = (delegation.dispatchedAt ?? delegation.delegatedAt).getTime() + opts.dispatchTimeoutMs;
-    const snapshot: A2aTaskSnapshot = { taskId, state: "unknown", lastMessage: "" };
-    void trackTask(db, client, alert, snapshot, deadlineAt, opts).catch((err) => {
+    const snapshot: A2aTaskSnapshot = { taskId, state: "unknown", lastMessage: "", history: [] };
+    void trackTask(db, client, alert, snapshot, deadlineAt, { ...opts, onSnapshot: conversationRecorder(db, delegation) }).catch((err) => {
       console.error(`delegate: unexpected error resuming task ${taskId} for ${alert.fingerprint}`, err);
     });
   }

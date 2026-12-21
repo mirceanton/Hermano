@@ -188,9 +188,12 @@ export function DelegationsPage() {
                   <td className="px-3 py-2 whitespace-nowrap text-muted-foreground" title={formatExactTime(entry.delegatedAt)}>
                     {formatRelativeTime(entry.delegatedAt)}
                   </td>
-                  <td className="px-3 py-2 text-right">
+                  <td className="px-3 py-2 text-right whitespace-nowrap">
                     <Button variant="ghost" size="sm" onClick={() => setOpenEntry(entry)}>
                       View
+                    </Button>
+                    <Button variant="ghost" size="sm" nativeButton={false} render={<Link to={`/delegations/${entry.id}`} />}>
+                      Chat
                     </Button>
                   </td>
                 </tr>

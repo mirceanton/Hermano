@@ -1,7 +1,16 @@
 import { randomBytes } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { sqliteTable, integer, text, uniqueIndex, index } from "drizzle-orm/sqlite-core";
-import type { LabelMap, RuleSnapshot, DelegationState, DelegationOutcome, AgentAuthType } from "@hermano/shared";
+import type {
+  AgentAuthType,
+  ConversationEntryKind,
+  ConversationPart,
+  ConversationRole,
+  DelegationOutcome,
+  DelegationState,
+  LabelMap,
+  RuleSnapshot,
+} from "@hermano/shared";
 
 /**
  * One row per alert *episode* (a firing→resolved lifecycle). A given
@@ -181,6 +190,36 @@ export const delegations = sqliteTable(
   }),
 );
 
+/**
+ * A delegation's conversation, stored by Hermano so it outlives the agent's
+ * memory of the task and the alert it belongs to. Append-only and ordered by
+ * id. Entries are keyed per delegation (the A2A message ID for messages), so
+ * storing the same history again on every poll adds only what is new.
+ */
+export const delegationEntries = sqliteTable(
+  "delegation_entries",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    delegationId: integer("delegation_id")
+      .notNull()
+      .references(() => delegations.id, { onDelete: "cascade" }),
+    // Identifies the entry within its delegation, so it's stored once.
+    key: text("key").notNull(),
+    kind: text("kind", { enum: ["message", "note"] })
+      .$type<ConversationEntryKind>()
+      .notNull(),
+    role: text("role", { enum: ["user", "agent", "system"] })
+      .$type<ConversationRole>()
+      .notNull(),
+    author: text("author"),
+    parts: text("parts", { mode: "json" }).$type<ConversationPart[]>().notNull(),
+    at: integer("at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => ({
+    delegationKeyIdx: uniqueIndex("delegation_entries_delegation_key_idx").on(table.delegationId, table.key),
+  }),
+);
+
 export const users = sqliteTable("users", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   // Null for the synthetic single-user-mode "local owner" row.
@@ -245,6 +284,8 @@ export type DelegationRuleRow = typeof delegationRules.$inferSelect;
 export type NewDelegationRuleRow = typeof delegationRules.$inferInsert;
 export type DelegationRow = typeof delegations.$inferSelect;
 export type NewDelegationRow = typeof delegations.$inferInsert;
+export type DelegationEntryRow = typeof delegationEntries.$inferSelect;
+export type NewDelegationEntryRow = typeof delegationEntries.$inferInsert;
 export type UserRow = typeof users.$inferSelect;
 export type SessionRow = typeof sessions.$inferSelect;
 export type SettingsRow = typeof settings.$inferSelect;
