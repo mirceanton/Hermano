@@ -85,6 +85,13 @@
       "when": 1791554400000,
       "tag": "0011_delegation_entries",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1791640800000,
+      "tag": "0012_awaiting_input",
+      "breakpoints": true
     }
   ]
 }

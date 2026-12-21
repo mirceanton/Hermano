@@ -15,7 +15,8 @@ function sleep(ms: number): Promise<void> {
 
 /**
  * Calls GetTask every pollIntervalMs until the task reaches a terminal A2A
- * state or deadlineAt passes (PollTimeoutError). A failed GetTask — a network
+ * state or the deadline passes (PollTimeoutError). The deadline is asked for on
+ * every tick, since it moves while the task waits for a human. A failed GetTask — a network
  * blip — is just retried on the next tick until the deadline. An agent that
  * says it doesn't know the task (TaskNotFoundError) can't recover it, so that
  * is rethrown straight away rather than waited out. Interrupted states (input/auth required) and unrecognised
@@ -25,10 +26,10 @@ function sleep(ms: number): Promise<void> {
 export async function pollTask(
   client: A2aClientLike,
   taskId: string,
-  opts: { pollIntervalMs: number; deadlineAt: number; onSnapshot?: (snapshot: A2aTaskSnapshot) => void },
+  opts: { pollIntervalMs: number; deadlineAt: () => number; onSnapshot?: (snapshot: A2aTaskSnapshot) => void },
 ): Promise<A2aTaskSnapshot> {
   for (;;) {
-    if (Date.now() > opts.deadlineAt) {
+    if (Date.now() > opts.deadlineAt()) {
       throw new PollTimeoutError();
     }
 

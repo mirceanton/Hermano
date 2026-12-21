@@ -120,8 +120,8 @@ export type ConversationPart =
   | { type: "tool_call"; id: string; name: string; args: unknown }
   | { type: "tool_result"; id: string; name: string; result: unknown };
 
-/** What an entry in a delegation's conversation is. Later slices add kinds (approvals, human replies, ...). */
-export type ConversationEntryKind = "message" | "note";
+/** What an entry in a delegation's conversation is: an A2A message, a note from Hermano, or a human's reply to the agent. Later slices add kinds (approvals, ...). */
+export type ConversationEntryKind = "message" | "note" | "reply";
 
 /** Who an entry is from: Hermano (`user`, the message it sent), the agent, or Hermano itself as a system note. */
 export type ConversationRole = "user" | "agent" | "system";
@@ -265,6 +265,8 @@ export interface SettingsResponse {
   };
   agent: {
     dispatchTimeoutMs: LockableField<number>;
+    /** How long a delegation may wait for a human reply before its task is cancelled. */
+    awaitingInputTimeoutMs: LockableField<number>;
     pollIntervalMs: LockableField<number>;
   };
   messageTemplate: {
@@ -310,6 +312,7 @@ export interface TemplateVariable {
 export interface SettingsUpdateInput {
   publicUrl?: string | null;
   dispatchTimeoutMs?: number | null;
+  awaitingInputTimeoutMs?: number | null;
   pollIntervalMs?: number | null;
   oidcIssuerUrl?: string | null;
   oidcClientId?: string | null;

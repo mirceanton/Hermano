@@ -1,3 +1,4 @@
+import { eq } from "drizzle-orm";
 import type { DelegationOutcome, DelegationState } from "@hermano/shared";
 import { describe, expect, it } from "vitest";
 import { alerts, delegations } from "../db/schema.js";
@@ -13,6 +14,8 @@ import {
   ReportRejectedError,
   NoCancellableDelegationError,
   recordDelegationOutcome,
+  markAwaitingInput,
+  markResumed,
   sweepStaleDelegations,
 } from "./queries.js";
 
@@ -40,6 +43,8 @@ function startManualDelegation(db: ReturnType<typeof createTestDb>) {
   markManualDelegation(db, alert.id);
   return alert;
 }
+
+const TIMEOUTS = { dispatchTimeoutMs: 60_000, awaitingInputTimeoutMs: 60_000 };
 
 describe("delegation state transitions", () => {
   it("starts pending with no outcome", () => {
@@ -98,7 +103,7 @@ describe("delegation state transitions", () => {
     recordAgentReport(db, b.delegationToken!, { outcome: "needs_human", summary: "stuck" });
 
     cancelRunningDelegation(db, cancelled.id, "cancelled by user");
-    sweepStaleDelegations(db, 60_000, 60_000);
+    sweepStaleDelegations(db, 60_000, TIMEOUTS);
 
     expect(getLatestDelegation(db, cancelled.id)).toMatchObject({ state: "finished", outcome: "resolved", summary: "fixed" });
     expect(getLatestDelegation(db, swept.id)).toMatchObject({ state: "finished", outcome: "needs_human", summary: "stuck" });
@@ -127,7 +132,7 @@ describe("delegation state transitions", () => {
       .values({ ...base, alertId: runningAlert.id, state: "running", runId: "run-1", dispatchedAt: old })
       .run();
 
-    expect(sweepStaleDelegations(db, 60_000, 60_000)).toEqual({ failed: 1, timedOut: 1 });
+    expect(sweepStaleDelegations(db, 60_000, TIMEOUTS)).toEqual({ failed: 1, timedOut: 1 });
     expect(getLatestDelegation(db, pendingAlert.id)).toMatchObject({ state: "finished", outcome: "dispatch_failed" });
     expect(getLatestDelegation(db, runningAlert.id)).toMatchObject({ state: "finished", outcome: "timed_out" });
   });
@@ -199,5 +204,54 @@ describe("getDelegationStats", () => {
     addDelegation(db, id, "finished", "resolved");
 
     expect(getDelegationStats(db).awaitingInput).toBe(2);
+  });
+});
+
+describe("awaiting input", () => {
+  function runningDelegation(db: ReturnType<typeof createTestDb>, fingerprint: string, dispatchedAgoMs = 0) {
+    const alert = createAlert(db, fingerprint);
+    const dispatchedAt = new Date(Date.now() - dispatchedAgoMs);
+    return db
+      .insert(delegations)
+      .values({ alertId: alert.id, ruleSnapshot: { name: "manual" }, state: "running", runId: "run-1", delegatedAt: dispatchedAt, dispatchedAt, createdAt: dispatchedAt })
+      .returning()
+      .get();
+  }
+
+  it("moves a running delegation to awaiting_input once, and back to running, adding the wait to the paused time", () => {
+    const db = createTestDb();
+    const { id, alertId } = runningDelegation(db, "fp1");
+
+    expect(markAwaitingInput(db, id)).toBe(true);
+    expect(markAwaitingInput(db, id)).toBe(false);
+    expect(getLatestDelegation(db, alertId)).toMatchObject({ state: "awaiting_input", awaitingSince: expect.any(Date) });
+
+    db.update(delegations).set({ awaitingSince: new Date(Date.now() - 5_000) }).where(eq(delegations.id, id)).run();
+    expect(markResumed(db, id)).toBe(true);
+    expect(markResumed(db, id)).toBe(false);
+    const resumed = getLatestDelegation(db, alertId)!;
+    expect(resumed).toMatchObject({ state: "running", awaitingSince: null });
+    expect(resumed.dispatchPausedMs).toBeGreaterThanOrEqual(5_000);
+  });
+
+  it("the sweeper doesn't count the waiting time against the dispatch timeout, but does time out a long wait", () => {
+    const db = createTestDb();
+    // Dispatched an hour ago, but spent 59 of its minutes waiting: one minute of running time.
+    const fresh = runningDelegation(db, "fp-fresh", 3_600_000);
+    db.update(delegations).set({ dispatchPausedMs: 59 * 60_000 }).where(eq(delegations.id, fresh.id)).run();
+    const stale = runningDelegation(db, "fp-stale", 3_600_000);
+    const waited = runningDelegation(db, "fp-waited");
+    markAwaitingInput(db, waited.id);
+    db.update(delegations).set({ awaitingSince: new Date(Date.now() - 3_600_000) }).where(eq(delegations.id, waited.id)).run();
+    const waiting = runningDelegation(db, "fp-waiting");
+    markAwaitingInput(db, waiting.id);
+
+    const result = sweepStaleDelegations(db, 60_000, { dispatchTimeoutMs: 30 * 60_000, awaitingInputTimeoutMs: 30 * 60_000 });
+
+    expect(result.timedOut).toBe(2);
+    expect(getLatestDelegation(db, fresh.alertId)?.state).toBe("running");
+    expect(getLatestDelegation(db, stale.alertId)).toMatchObject({ state: "finished", outcome: "timed_out" });
+    expect(getLatestDelegation(db, waited.alertId)).toMatchObject({ state: "finished", outcome: "timed_out" });
+    expect(getLatestDelegation(db, waiting.alertId)?.state).toBe("awaiting_input");
   });
 });

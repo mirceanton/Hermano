@@ -164,6 +164,10 @@ export const delegations = sqliteTable(
     runId: text("run_id"),
     delegatedAt: integer("delegated_at", { mode: "timestamp_ms" }).notNull(),
     dispatchedAt: integer("dispatched_at", { mode: "timestamp_ms" }),
+    // When the delegation entered `awaiting_input`; null in every other state.
+    awaitingSince: integer("awaiting_since", { mode: "timestamp_ms" }),
+    // Total time spent awaiting input so far, which the dispatch timeout doesn't count: the deadline is dispatchedAt + dispatch timeout + this.
+    dispatchPausedMs: integer("dispatch_paused_ms").notNull().default(0),
     completedAt: integer("completed_at", { mode: "timestamp_ms" }),
     summary: text("summary"),
     // Unguessable secret the agent quotes back when reporting an outcome over
@@ -205,7 +209,7 @@ export const delegationEntries = sqliteTable(
       .references(() => delegations.id, { onDelete: "cascade" }),
     // Identifies the entry within its delegation, so it's stored once.
     key: text("key").notNull(),
-    kind: text("kind", { enum: ["message", "note"] })
+    kind: text("kind", { enum: ["message", "note", "reply"] })
       .$type<ConversationEntryKind>()
       .notNull(),
     role: text("role", { enum: ["user", "agent", "system"] })
@@ -254,6 +258,7 @@ export const settings = sqliteTable("settings", {
   // redirect default). Falls back to http://127.0.0.1:<port> when unset.
   publicUrl: text("public_url"),
   dispatchTimeoutMs: integer("dispatch_timeout_ms"),
+  awaitingInputTimeoutMs: integer("awaiting_input_timeout_ms"),
   pollIntervalMs: integer("poll_interval_ms"),
   oidcIssuerUrl: text("oidc_issuer_url"),
   oidcClientId: text("oidc_client_id"),

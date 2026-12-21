@@ -1,4 +1,4 @@
-import { and, count, desc, eq, isNotNull, isNull, ne } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
 import type {
   AlertDetail,
   AlertListItem,
@@ -9,7 +9,7 @@ import type {
   TimelineEvent,
 } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
-import { alerts, type AlertRow, type AlertTriggerRow, type DelegationRow } from "../db/schema.js";
+import { alerts, delegationEntries, type AlertRow, type AlertTriggerRow, type DelegationEntryRow, type DelegationRow } from "../db/schema.js";
 import { getAlertTriggers, getDelegationsForAlert, getLatestDelegation } from "../delegate/queries.js";
 
 export const HISTORY_PAGE_SIZE = 25;
@@ -126,7 +126,7 @@ export function listResolvedAlerts(db: DbClient, page: number): { data: AlertLis
 }
 
 /** Merges an alert's firing history with its delegation lifecycle events into one chronological list. */
-function buildTimeline(triggers: AlertTriggerRow[], delegations: DelegationRow[]): TimelineEvent[] {
+function buildTimeline(triggers: AlertTriggerRow[], delegations: DelegationRow[], replies: DelegationEntryRow[]): TimelineEvent[] {
   const events: TimelineEvent[] = [];
 
   triggers.forEach((t, i) => {
@@ -140,6 +140,10 @@ function buildTimeline(triggers: AlertTriggerRow[], delegations: DelegationRow[]
     if (d.delegatedAt) events.push({ at: d.delegatedAt.getTime(), label: `Delegated to ${rule}${agent}` });
     if (d.dispatchedAt) events.push({ at: d.dispatchedAt.getTime(), label: "Dispatched to agent" });
     if (d.completedAt) events.push({ at: d.completedAt.getTime(), label: `Agent ${delegationLabel(d.outcome)}` });
+  }
+
+  for (const reply of replies) {
+    events.push({ at: reply.at.getTime(), label: `Reply to the agent from ${reply.author ?? "unknown"}` });
   }
 
   return events.sort((a, b) => a.at - b.at);
@@ -164,12 +168,19 @@ export function getAlertDetail(db: DbClient, id: number): AlertDetail | null {
 
   const triggers = getAlertTriggers(db, alert.id);
   const delegationRows = getDelegationsForAlert(db, alert.id);
+  const replies = delegationRows.length
+    ? db
+        .select()
+        .from(delegationEntries)
+        .where(and(inArray(delegationEntries.delegationId, delegationRows.map((d) => d.id)), eq(delegationEntries.kind, "reply")))
+        .all()
+    : [];
 
   return {
     ...toAlertListItem(db, alert),
     triggers: triggers.map(toAlertTrigger),
     delegations: delegationRows.map(toDelegation),
-    timeline: buildTimeline(triggers, delegationRows),
+    timeline: buildTimeline(triggers, delegationRows, replies),
     relatedEpisodes: getRelatedEpisodes(db, alert),
   };
 }

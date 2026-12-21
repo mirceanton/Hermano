@@ -39,6 +39,8 @@ export interface A2aTaskSnapshot {
   /** Empty when the agent answered with a plain message instead of creating a task. */
   taskId: string;
   state: A2aTaskState;
+  /** The ID of the agent's status message, which for an interrupted task is its question; lets a question already answered be told from a new one. */
+  statusMessageId?: string | undefined;
   /** The agent's most recent message text, or "" if it hasn't said anything. */
   lastMessage: string;
   /** The conversation so far, oldest first: what Hermano sent and everything the agent said, including the status message. */
@@ -66,6 +68,8 @@ export interface A2aClientConfig {
 export interface A2aClientLike {
   sendMessage(text: string, acceptTimeoutMs: number): Promise<A2aTaskSnapshot>;
   getTask(taskId: string): Promise<A2aTaskSnapshot>;
+  /** Sends a follow-up message, with the given ID, on an existing task (same task and context), e.g. a human's answer to a question. */
+  replyToTask(taskId: string, messageId: string, text: string, acceptTimeoutMs: number): Promise<A2aTaskSnapshot>;
   cancelTask(taskId: string): Promise<void>;
 }
 
@@ -126,18 +130,23 @@ export class A2aClient implements A2aClientLike {
    * A2aSendTimeoutError.
    */
   async sendMessage(text: string, acceptTimeoutMs: number): Promise<A2aTaskSnapshot> {
+    return this.send(userMessage(randomUUID(), randomUUID(), "", text), acceptTimeoutMs);
+  }
+
+  /**
+   * Sends text as a follow-up on an existing task, in the task's own context
+   * (read from the agent first, so the reply continues the same task rather
+   * than starting another).
+   */
+  async replyToTask(taskId: string, messageId: string, text: string, acceptTimeoutMs: number): Promise<A2aTaskSnapshot> {
+    const client = await this.client();
+    const task = await client.getTask({ tenant: "", id: taskId }, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+    return this.send(userMessage(messageId, task.contextId, taskId, text), acceptTimeoutMs);
+  }
+
+  private async send(sent: Message, acceptTimeoutMs: number): Promise<A2aTaskSnapshot> {
     const client = await this.client();
     const signal = AbortSignal.timeout(acceptTimeoutMs);
-    const sent: Message = {
-      messageId: randomUUID(),
-      contextId: randomUUID(),
-      taskId: "",
-      role: Role.ROLE_USER,
-      parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "text/plain" }],
-      metadata: undefined,
-      extensions: [],
-      referenceTaskIds: [],
-    };
     try {
       const result = await client.sendMessage(
         {
@@ -170,6 +179,19 @@ export class A2aClient implements A2aClientLike {
   }
 }
 
+function userMessage(messageId: string, contextId: string, taskId: string, text: string): Message {
+  return {
+    messageId,
+    contextId,
+    taskId,
+    role: Role.ROLE_USER,
+    parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "text/plain" }],
+    metadata: undefined,
+    extensions: [],
+    referenceTaskIds: [],
+  };
+}
+
 const STATE_NAMES: Partial<Record<TaskState, A2aTaskState>> = {
   [TaskState.TASK_STATE_SUBMITTED]: "submitted",
   [TaskState.TASK_STATE_WORKING]: "working",
@@ -188,6 +210,7 @@ function snapshotOfTask(task: Task): A2aTaskSnapshot {
   return {
     taskId: task.id,
     state: STATE_NAMES[task.status?.state ?? TaskState.TASK_STATE_UNSPECIFIED] ?? "unknown",
+    statusMessageId: task.status?.message?.messageId,
     lastMessage: last ? textOf(last) : "",
     history: messages.map(historyMessageOf),
   };

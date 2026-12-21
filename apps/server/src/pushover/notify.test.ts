@@ -259,7 +259,7 @@ describe("pushover/notify", () => {
     });
   });
 
-  it("sends an awaiting-input push at high priority, linking to the alert", async () => {
+  it("sends an awaiting-input push at high priority, linking to the reply view", async () => {
     const db = createTestDb();
     const config = loadConfig(BASE_ENV);
     updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
@@ -267,11 +267,11 @@ describe("pushover/notify", () => {
     const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", fetchSpy);
 
-    await notifyAwaitingInput(db, config, alert, "Should I restart the database?");
+    await notifyAwaitingInput(db, config, alert, 7, "Should I restart the database?");
 
     const body = fetchCalls(fetchSpy)[0]!;
     expect(body.get("priority")).toBe("1");
     expect(body.get("message")).toContain("Should I restart the database?");
-    expect(body.get("url")).toBe(`${config.webBaseUrl}/alerts/${alert.id}`);
+    expect(body.get("url")).toBe(`${config.webBaseUrl}/delegations/7`);
   });
 });

@@ -32,6 +32,21 @@ export function storeTaskHistory(db: DbClient, delegationId: number, history: A2
   );
 }
 
+/**
+ * Records a human's reply to the agent, with who sent it. The reply is also an
+ * A2A message that the agent echoes back in the task's history under the same
+ * key, so this wins whichever of the two is stored first.
+ */
+export function recordHumanReply(db: DbClient, delegationId: number, messageId: string, text: string, author: string): void {
+  db.insert(delegationEntries)
+    .values({ delegationId, key: `message:${messageId}`, kind: "reply", role: "user", author, parts: [{ type: "text", text }], at: new Date() })
+    .onConflictDoUpdate({
+      target: [delegationEntries.delegationId, delegationEntries.key],
+      set: { kind: "reply", author, parts: [{ type: "text", text }] },
+    })
+    .run();
+}
+
 function toConversationEntry(row: DelegationEntryRow): ConversationEntry {
   return { id: row.id, kind: row.kind, role: row.role, author: row.author, parts: row.parts, at: row.at.getTime() };
 }

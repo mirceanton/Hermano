@@ -1,6 +1,11 @@
+import { eq } from "drizzle-orm";
 import Fastify from "fastify";
 import { describe, expect, it } from "vitest";
 import type { DelegationConversation } from "@hermano/shared";
+import { createAgent, NO_AUTH } from "../../agents/queries.js";
+import { A2aClient } from "../../a2a/client.js";
+import { FakeA2aServer } from "../../a2a/fake-server.js";
+import { ensureLocalOwner } from "../../auth/session.js";
 import { alerts, delegations } from "../../db/schema.js";
 import { createTestDb } from "../../db/test-helpers.js";
 import { storeTaskHistory } from "../../delegate/conversation.js";
@@ -31,5 +36,70 @@ describe("GET /api/delegations/:id/conversation", () => {
     expect(body.entries).toMatchObject([{ role: "agent", kind: "message", parts: [{ type: "reasoning", text: "hmm" }] }]);
 
     expect((await app.inject({ url: "/api/delegations/999/conversation" })).statusCode).toBe(404);
+  });
+});
+
+describe("POST /api/delegations/:id/reply", () => {
+  async function setup() {
+    const agent = await new FakeA2aServer().start();
+    agent.behavior = "input-required";
+    const db = createTestDb();
+    const registered = createAgent(db, { name: "fake", cardUrl: agent.agentCardUrl, ...NO_AUTH });
+    const app = Fastify();
+    const user = ensureLocalOwner(db);
+    app.addHook("onRequest", async (request) => {
+      request.user = user;
+    });
+    registerDelegationRoutes(app, db);
+
+    const now = new Date();
+    const alert = db
+      .insert(alerts)
+      .values({ fingerprint: "fp", alertName: "Disk", severity: "warning", labels: {}, annotations: {}, generatorUrl: "", startsAt: now, createdAt: now, updatedAt: now })
+      .returning()
+      .get();
+    const sent = await new A2aClient({ agentCardUrl: agent.agentCardUrl }).sendMessage("alert", 2000);
+    const delegation = db
+      .insert(delegations)
+      .values({ alertId: alert.id, agentId: registered.id, ruleSnapshot: { name: "manual" }, state: "awaiting_input", runId: sent.taskId, delegatedAt: now, dispatchedAt: now, awaitingSince: now, createdAt: now })
+      .returning()
+      .get();
+    return { agent, app, db, delegation };
+  }
+
+  it("sends the reply to the agent, records who sent it and returns the conversation, with the delegation running again", async () => {
+    const { agent, app, delegation } = await setup();
+    try {
+      const response = await app.inject({ method: "POST", url: `/api/delegations/${delegation.id}/reply`, payload: { text: "  Yes, restart it  " } });
+
+      expect(response.statusCode).toBe(200);
+      const body = response.json<DelegationConversation>();
+      expect(body.delegation.state).toBe("running");
+      expect(body.entries.filter((e) => e.kind === "reply")).toMatchObject([{ author: "Local Owner", parts: [{ type: "text", text: "Yes, restart it" }] }]);
+      expect(agent.received.at(-1)).toMatchObject({ text: "Yes, restart it", taskId: delegation.runId });
+    } finally {
+      await agent.stop();
+    }
+  });
+
+  it("rejects an empty reply, an unknown delegation and one that isn't waiting", async () => {
+    const { agent, app, db, delegation } = await setup();
+    try {
+      expect((await app.inject({ method: "POST", url: `/api/delegations/${delegation.id}/reply`, payload: { text: "  " } })).statusCode).toBe(400);
+      expect((await app.inject({ method: "POST", url: "/api/delegations/999/reply", payload: { text: "hi" } })).statusCode).toBe(404);
+      db.update(delegations).set({ state: "running" }).where(eq(delegations.id, delegation.id)).run();
+      expect((await app.inject({ method: "POST", url: `/api/delegations/${delegation.id}/reply`, payload: { text: "hi" } })).statusCode).toBe(409);
+    } finally {
+      await agent.stop();
+    }
+  });
+
+  it("answers 502 when the agent can't be reached, leaving the delegation waiting", async () => {
+    const { agent, app, db, delegation } = await setup();
+    await agent.stop();
+    const response = await app.inject({ method: "POST", url: `/api/delegations/${delegation.id}/reply`, payload: { text: "hi" } });
+
+    expect(response.statusCode).toBe(502);
+    expect(db.select().from(delegations).where(eq(delegations.id, delegation.id)).get()?.state).toBe("awaiting_input");
   });
 });

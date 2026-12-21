@@ -294,6 +294,14 @@ describe("processWebhook", () => {
     expect(res.resolvedUnmanaged).toHaveLength(0);
   });
 
+  it("reports the active episodes a payload resolved, but not one first seen already resolved", () => {
+    const db = createTestDb();
+    processWebhook(db, firingPayload("fp1", "TestAlert"));
+
+    expect(processWebhook(db, resolvedPayload("fp1", "TestAlert")).resolvedAlerts.map((a) => a.fingerprint)).toEqual(["fp1"]);
+    expect(processWebhook(db, resolvedPayload("fp-orphan", "TestAlert")).resolvedAlerts).toEqual([]);
+  });
+
   it("flags a recurrence when an already-completed episode fires again while still active", () => {
     const db = createTestDb();
     processWebhook(db, firingPayload("fp1", "TargetAlert"));

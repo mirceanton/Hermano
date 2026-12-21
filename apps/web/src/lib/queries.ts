@@ -19,6 +19,7 @@ import {
   fetchTemplateVariables,
   logout,
   previewMessageTemplate,
+  replyToDelegation,
   updateAgent,
   updateRule,
   updateSettings,
@@ -111,6 +112,19 @@ export function useDelegationConversation(id: number) {
     queryFn: () => fetchDelegationConversation(id),
     enabled: Number.isFinite(id),
     refetchInterval: (query) => (query.state.data?.delegation.state === "finished" ? false : REFETCH_INTERVAL_MS),
+  })
+}
+
+export function useReplyToDelegation(id: number) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: (text: string) => replyToDelegation(id, text),
+    onSuccess: (conversation) => {
+      queryClient.setQueryData(["delegations", "conversation", id], conversation)
+      void queryClient.invalidateQueries({ queryKey: ["delegations"] })
+      void queryClient.invalidateQueries({ queryKey: ["alerts"] })
+      void queryClient.invalidateQueries({ queryKey: ["overview"] })
+    },
   })
 }
 

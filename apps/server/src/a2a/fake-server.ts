@@ -20,9 +20,10 @@ import { agentCardHandler, jsonRpcHandler, UserBuilder } from "@a2a-js/sdk/serve
  * - `complete`: works for `workMs`, then completes with `reply`;
  * - `fail` / `reject`: works for `workMs`, then fails (or rejects the task) with `reply`;
  * - `already-complete`: answers the send with a task that has already completed;
- * - `run-forever`: keeps working until the task is canceled.
+ * - `run-forever`: keeps working until the task is canceled;
+ * - `input-required` / `auth-required`: stops working and asks `question`, waiting for a reply. The reply (a follow-up message on the same task) is handled as `complete`.
  */
-export type FakeAgentBehavior = "complete" | "fail" | "reject" | "already-complete" | "run-forever";
+export type FakeAgentBehavior = "complete" | "fail" | "reject" | "already-complete" | "run-forever" | "input-required" | "auth-required";
 
 export interface FakeA2aServerOptions {
   /** Answer 400 to any request without an `A2A-Version` header, like a strict agent. Default true. */
@@ -42,6 +43,7 @@ export type FakeStep =
 export interface ReceivedMessage {
   text: string;
   contextId: string;
+  taskId: string;
 }
 
 /**
@@ -57,6 +59,8 @@ export class FakeA2aServer {
   workMs = 0;
   /** The final message text for `complete` / `fail` / `reject` (and `already-complete`). */
   reply = "all done";
+  /** What `input-required` / `auth-required` ask. */
+  question = "Should I restart the database?";
   /** Messages the agent says (each its own agent message in the task history) after starting work and before it finishes. */
   steps: FakeStep[] = [];
   /** Never answers `SendMessage` (until stop()), like an agent that ignores returnImmediately and blocks. */
@@ -177,7 +181,18 @@ export class FakeA2aServer {
 
   private async execute(context: RequestContext, bus: ExecutionEventBus): Promise<void> {
     const { taskId, contextId } = context;
-    this.received.push({ text: textOf(context.userMessage), contextId });
+    this.received.push({ text: textOf(context.userMessage), contextId, taskId });
+
+    if (context.task) {
+      // A follow-up message on a task that was waiting: the agent carries on and completes.
+      bus.publish(AgentEvent.task({ ...context.task, status: status(TaskState.TASK_STATE_WORKING) }));
+      await sleep(this.workMs);
+      bus.publish(
+        AgentEvent.statusUpdate({ taskId, contextId, status: status(TaskState.TASK_STATE_COMPLETED, agentMessage(taskId, contextId, this.reply)), metadata: undefined }),
+      );
+      bus.finished();
+      return;
+    }
 
     if (this.behavior === "already-complete") {
       bus.publish(AgentEvent.task(task(taskId, contextId, status(TaskState.TASK_STATE_COMPLETED, agentMessage(taskId, contextId, this.reply)))));
@@ -192,6 +207,13 @@ export class FakeA2aServer {
       bus.publish(
         AgentEvent.statusUpdate({ taskId, contextId, status: status(TaskState.TASK_STATE_WORKING, stepMessage(taskId, contextId, step)), metadata: undefined }),
       );
+    }
+
+    if (this.behavior === "input-required" || this.behavior === "auth-required") {
+      const state = this.behavior === "input-required" ? TaskState.TASK_STATE_INPUT_REQUIRED : TaskState.TASK_STATE_AUTH_REQUIRED;
+      bus.publish(AgentEvent.statusUpdate({ taskId, contextId, status: status(state, agentMessage(taskId, contextId, this.question)), metadata: undefined }));
+      bus.finished();
+      return;
     }
 
     const canceled = new Promise<"canceled">((resolve) => this.cancelSignals.set(taskId, () => resolve("canceled")));

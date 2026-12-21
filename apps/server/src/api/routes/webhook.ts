@@ -3,7 +3,7 @@ import type { WebhookIngestResult } from "@hermano/shared";
 import type { Config } from "../../config.js";
 import type { AlertRow } from "../../db/schema.js";
 import type { DbClient } from "../../db/client.js";
-import { dispatchWithEffectiveConfig } from "../../delegate/delegate.js";
+import { cancelAwaitingForResolvedAlerts, dispatchWithEffectiveConfig } from "../../delegate/delegate.js";
 import { processWebhook } from "../../ingest/ingest.js";
 import { webhookPayloadSchema } from "../../ingest/payload.js";
 import { notifyRecurrence, notifyUnmanagedFiring, notifyUnmanagedResolved } from "../../pushover/notify.js";
@@ -44,6 +44,13 @@ export function registerWebhookRoute(app: FastifyInstance, db: DbClient, config:
       // doesn't belong in the request/response cycle — Alertmanager just
       // needs a prompt 200 for its own delivery bookkeeping.
       dispatchWithEffectiveConfig(db, config, result.newlyPending);
+    }
+
+    // A resolved alert leaves nothing to answer: cancel the delegations waiting on a human for it.
+    if (result.resolvedAlerts.length > 0) {
+      void cancelAwaitingForResolvedAlerts(db, config, result.resolvedAlerts).catch((err) => {
+        console.error("delegate: cancelling delegations awaiting input for resolved alerts failed", err);
+      });
     }
 
     // Same fire-and-forget rationale applies to Pushover notifications.

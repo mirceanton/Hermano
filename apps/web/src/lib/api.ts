@@ -71,6 +71,15 @@ export function fetchDelegationConversation(id: number): Promise<DelegationConve
   return request<DelegationConversation>(`/api/delegations/${id}/conversation`)
 }
 
+/** Sends a reply to the agent of a delegation that is awaiting input; returns the updated conversation. */
+export function replyToDelegation(id: number, text: string): Promise<DelegationConversation> {
+  return request<DelegationConversation>(`/api/delegations/${id}/reply`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+  })
+}
+
 export function fetchRules(): Promise<DelegationRule[]> {
   return request<DelegationRule[]>("/api/rules")
 }

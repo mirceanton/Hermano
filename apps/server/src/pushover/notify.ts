@@ -15,6 +15,10 @@ function alertUrl(publicUrl: string, alert: AlertRow): string {
   return `${publicUrl}/alerts/${alert.id}`;
 }
 
+function delegationUrl(publicUrl: string, delegationId: number): string {
+  return `${publicUrl}/delegations/${delegationId}`;
+}
+
 function resolvePushover(db: DbClient, config: Config): { pushover: PushoverConfig; client: PushoverClient; publicUrl: string } {
   const settings = getSettingsRow(db);
   const pushover = effectivePushoverConfig(config, settings);
@@ -153,10 +157,10 @@ export async function notifyDelegationOutcome(
 
 /**
  * The agent paused a delegation to ask a question. Always pushed at high priority,
- * linking to the alert page, which hosts the reply view. Meant to be called by whatever
- * moves a delegation into the `awaiting_input` state.
+ * linking to the delegation's chat view, which has the reply box. Called when a delegation
+ * moves into the `awaiting_input` state.
  */
-export async function notifyAwaitingInput(db: DbClient, config: Config, alert: AlertRow, question: string): Promise<void> {
+export async function notifyAwaitingInput(db: DbClient, config: Config, alert: AlertRow, delegationId: number, question: string): Promise<void> {
   const { client, publicUrl } = resolvePushover(db, config);
   if (!client.enabled()) return;
 
@@ -164,7 +168,7 @@ export async function notifyAwaitingInput(db: DbClient, config: Config, alert: A
     title: `❓ ${alert.alertName} needs your input`,
     message: `The agent is waiting for your reply.\n\n${truncate(question, 500)}`,
     priority: 1,
-    url: alertUrl(publicUrl, alert),
+    url: delegationUrl(publicUrl, delegationId),
     urlTitle: "Reply in Hermano",
   });
 }

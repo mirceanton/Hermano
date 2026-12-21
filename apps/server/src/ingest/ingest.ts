@@ -28,6 +28,8 @@ export interface IngestResult {
   newlyUnmanaged: AlertRow[];
   /** Resolved episodes that were never delegated at all (matches AlertManager's own resolved notification for anything not covered by a rule). */
   resolvedUnmanaged: AlertRow[];
+  /** Active episodes this payload just resolved (not ones first seen already resolved) — anything waiting on a human for them is moot. */
+  resolvedAlerts: AlertRow[];
   /** Alerts that fired again after the agent resolved or mitigated them — the fix likely didn't hold. */
   recurrences: AlertRow[];
 }
@@ -53,6 +55,7 @@ export function processWebhook(db: DbClient, payload: WebhookPayload): IngestRes
     newlyPending: [],
     newlyUnmanaged: [],
     resolvedUnmanaged: [],
+    resolvedAlerts: [],
     recurrences: [],
   };
 
@@ -74,8 +77,9 @@ export function processWebhook(db: DbClient, payload: WebhookPayload): IngestRes
         if (newlyUnmanaged) result.newlyUnmanaged.push(alert);
         if (recurrence) result.recurrences.push(alert);
       } else if (wa.status === "resolved") {
-        const { resolvedUnmanaged } = applyResolved(tx, wa);
+        const { resolvedUnmanaged, resolvedAlert } = applyResolved(tx, wa);
         result.resolved++;
+        if (resolvedAlert) result.resolvedAlerts.push(resolvedAlert);
         if (resolvedUnmanaged) result.resolvedUnmanaged.push(resolvedUnmanaged);
       } else {
         console.warn("ingest: unknown alert status", wa.status, wa.fingerprint);
@@ -208,7 +212,7 @@ function applyFiring(
   return { alert, created, newlyPending, newlyUnmanaged, recurrence };
 }
 
-function applyResolved(tx: IngestTx, wa: WebhookAlert): { resolvedUnmanaged: AlertRow | null } {
+function applyResolved(tx: IngestTx, wa: WebhookAlert): { resolvedUnmanaged: AlertRow | null; resolvedAlert: AlertRow | null } {
   const now = new Date();
   const labels = wa.labels;
   const annotations = wa.annotations;
@@ -236,7 +240,7 @@ function applyResolved(tx: IngestTx, wa: WebhookAlert): { resolvedUnmanaged: Ale
         updatedAt: now,
       })
       .run();
-    return { resolvedUnmanaged: null };
+    return { resolvedUnmanaged: null, resolvedAlert: null };
   }
 
   const { value: delegationCount } = tx
@@ -252,5 +256,5 @@ function applyResolved(tx: IngestTx, wa: WebhookAlert): { resolvedUnmanaged: Ale
     .where(eq(alerts.id, existing.id))
     .run();
 
-  return { resolvedUnmanaged: delegationCount === 0 ? existing : null };
+  return { resolvedUnmanaged: delegationCount === 0 ? existing : null, resolvedAlert: existing };
 }

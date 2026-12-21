@@ -13,6 +13,9 @@ export function effectiveDispatchConfig(config: Config, settings: SettingsRow): 
     dispatchTimeoutMs: locks.dispatchTimeoutMs
       ? config.dispatch.dispatchTimeoutMs
       : (settings.dispatchTimeoutMs ?? config.dispatch.dispatchTimeoutMs),
+    awaitingInputTimeoutMs: locks.awaitingInputTimeoutMs
+      ? config.dispatch.awaitingInputTimeoutMs
+      : (settings.awaitingInputTimeoutMs ?? config.dispatch.awaitingInputTimeoutMs),
     pollIntervalMs: locks.pollIntervalMs
       ? config.dispatch.pollIntervalMs
       : (settings.pollIntervalMs ?? config.dispatch.pollIntervalMs),

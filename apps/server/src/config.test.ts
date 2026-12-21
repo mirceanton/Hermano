@@ -13,6 +13,7 @@ describe("loadConfig", () => {
     expect(config.envAgent).toBeNull();
     expect(config.dispatch).toEqual({
       dispatchTimeoutMs: 30 * 60_000,
+      awaitingInputTimeoutMs: 24 * 60 * 60_000,
       pollIntervalMs: 3_000,
     });
     expect(config.pushover).toEqual({
@@ -29,6 +30,7 @@ describe("loadConfig", () => {
     expect(config.publicUrl).toBe(config.webBaseUrl);
     expect(config.envLocks).toEqual({
       dispatchTimeoutMs: false,
+      awaitingInputTimeoutMs: false,
       pollIntervalMs: false,
       oidc: false,
       pushoverApiToken: false,
@@ -54,6 +56,7 @@ describe("loadConfig", () => {
       HERMANO_AGENT_TOKEN: "key123",
       HERMANO_MCP_TOKEN: "mcp-secret",
       HERMANO_DISPATCH_TIMEOUT_MS: "60000",
+      HERMANO_AWAITING_INPUT_TIMEOUT_MS: "90000",
       HERMANO_POLL_INTERVAL_MS: "1000",
       HERMANO_PUSHOVER_API_TOKEN: "app-token",
       HERMANO_PUSHOVER_USER_KEY: "user-key",
@@ -68,6 +71,7 @@ describe("loadConfig", () => {
     expect(config.envAgent).toEqual({ cardUrl: "http://agent.internal:8080/card.json", token: "key123" });
     expect(config.dispatch).toEqual({
       dispatchTimeoutMs: 60_000,
+      awaitingInputTimeoutMs: 90_000,
       pollIntervalMs: 1_000,
     });
     expect(config.pushover).toEqual({
@@ -83,6 +87,7 @@ describe("loadConfig", () => {
     expect(config.publicUrl).toBe("https://hermano.example.com");
     expect(config.envLocks).toEqual({
       dispatchTimeoutMs: true,
+      awaitingInputTimeoutMs: true,
       pollIntervalMs: true,
       oidc: false,
       pushoverApiToken: true,

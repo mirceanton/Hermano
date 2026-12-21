@@ -9,8 +9,18 @@ import { alerts, delegations, type AlertRow } from "../db/schema.js";
 import { createRule } from "../rules/queries.js";
 import { updateSettingsRow } from "../settings/queries.js";
 import { createAgent, deleteAgent, NO_AUTH, type StoredAgentAuth } from "../agents/queries.js";
-import { cancelDelegation, cancelDelegationWithEffectiveConfig, dispatch, dispatchWithEffectiveConfig, resumeRunningDelegations, startSweeper } from "./delegate.js";
-import { getLatestDelegation, markDispatched, NoCancellableDelegationError, recordAgentReport } from "./queries.js";
+import {
+  cancelAwaitingForResolvedAlerts,
+  cancelDelegation,
+  cancelDelegationWithEffectiveConfig,
+  dispatch,
+  dispatchWithEffectiveConfig,
+  replyToDelegation,
+  resumeRunningDelegations,
+  startSweeper,
+} from "./delegate.js";
+import { getConversation } from "./conversation.js";
+import { getLatestDelegation, markDispatched, NoCancellableDelegationError, NotAwaitingInputError, recordAgentReport, ReplyDeliveryError } from "./queries.js";
 const BASE_ENV = { HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" };
 
 type Db = ReturnType<typeof createTestDb>;
@@ -312,6 +322,7 @@ describe("dispatch", () => {
         if (failures-- > 0) throw new Error("connection reset");
         return real.getTask(id);
       },
+      replyToTask: (id, messageId, text, ms) => real.replyToTask(id, messageId, text, ms),
       cancelTask: (id) => real.cancelTask(id),
     };
     const db = createTestDb();
@@ -648,5 +659,226 @@ describe("resumeRunningDelegations", () => {
 
     expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "pending", outcome: null });
     expect(agent.calls).toEqual([]);
+  });
+});
+
+describe("awaiting input", () => {
+  async function waitForState(db: Db, alertId: number, want: "running" | "awaiting_input") {
+    await vi.waitFor(() => expect(getLatestDelegation(db, alertId)?.state).toBe(want), { timeout: 2000, interval: 10 });
+    return getLatestDelegation(db, alertId)!;
+  }
+
+  /** Dispatches an alert to an agent that asks a question, and waits for the delegation to be awaiting input. */
+  async function dispatchUntilAsked(behavior: "input-required" | "auth-required" = "input-required", opts: Partial<Parameters<typeof dispatch>[3]> = {}) {
+    const agent = await startAgent();
+    agent.behavior = behavior;
+    agent.question = "Should I restart the database? See https://runbook.example.com/db";
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+    const onAwaitingInput = vi.fn();
+    const onOutcome = vi.fn();
+    dispatch(db, clientFor(agent), [alert], { ...FAST, onAwaitingInput, onOutcome, ...opts });
+    const delegation = await waitForState(db, alert.id, "awaiting_input");
+    return { agent, db, alert, delegation, onAwaitingInput, onOutcome };
+  }
+
+  it.each(["input-required", "auth-required"] as const)("moves the delegation to awaiting_input on %s and notifies with the agent's question", async (behavior) => {
+    const { db, alert, delegation, onAwaitingInput } = await dispatchUntilAsked(behavior);
+
+    expect(delegation).toMatchObject({ state: "awaiting_input", outcome: null, awaitingSince: expect.any(Date) });
+    expect(onAwaitingInput).toHaveBeenCalledOnce();
+    expect(onAwaitingInput).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), delegation.id, "Should I restart the database? See https://runbook.example.com/db");
+    expect(getConversation(db, delegation.id).at(-1)).toMatchObject({ role: "agent", parts: [{ type: "text", text: expect.stringContaining("restart the database") }] });
+  });
+
+  it("notifies once per question, however often the task is polled", async () => {
+    const { onAwaitingInput } = await dispatchUntilAsked();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(onAwaitingInput).toHaveBeenCalledOnce();
+  });
+
+  it("sends a reply on the same task and context, records who sent it and returns the delegation to running, then completes", async () => {
+    const { agent, db, alert, delegation, onAwaitingInput } = await dispatchUntilAsked();
+    agent.reply = "restarted it";
+
+    await replyToDelegation(db, clientFor(agent), delegation.id, "Yes, go ahead", "Ada");
+
+    expect(agent.received).toHaveLength(2);
+    expect(agent.received[1]).toMatchObject({ text: "Yes, go ahead", taskId: delegation.runId, contextId: agent.received[0]!.contextId });
+    const done = await waitForOutcome(db, alert.id, "unreported");
+    expect(done.summary).toBe("restarted it");
+    // Its own question, answered, doesn't count as another one.
+    expect(onAwaitingInput).toHaveBeenCalledOnce();
+
+    const replies = getConversation(db, delegation.id).filter((entry) => entry.kind === "reply");
+    expect(replies).toMatchObject([{ role: "user", author: "Ada", parts: [{ type: "text", text: "Yes, go ahead" }] }]);
+  });
+
+  it("is running again right after the reply", async () => {
+    const { agent, db, alert, delegation } = await dispatchUntilAsked();
+    agent.workMs = 200;
+
+    await replyToDelegation(db, clientFor(agent), delegation.id, "go", "Ada");
+
+    expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "running", awaitingSince: null });
+    await waitForOutcome(db, alert.id, "unreported");
+  });
+
+  it("refuses a reply to a delegation that isn't awaiting input, and keeps waiting when the agent can't take it", async () => {
+    const { agent, db, alert, delegation } = await dispatchUntilAsked();
+    const unreachable = new A2aClient({ agentCardUrl: "http://127.0.0.1:1/card.json" });
+
+    await expect(replyToDelegation(db, unreachable, delegation.id, "go", "Ada")).rejects.toBeInstanceOf(ReplyDeliveryError);
+    expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input");
+    expect(getConversation(db, delegation.id).filter((entry) => entry.kind === "reply")).toEqual([]);
+
+    await replyToDelegation(db, clientFor(agent), delegation.id, "go", "Ada");
+    await expect(replyToDelegation(db, clientFor(agent), delegation.id, "again", "Ada")).rejects.toBeInstanceOf(NotAwaitingInputError);
+    await waitForOutcome(db, alert.id, "unreported");
+  });
+
+  it("doesn't count the time spent waiting towards the dispatch timeout", async () => {
+    const { agent, db, alert, delegation } = await dispatchUntilAsked("input-required", { dispatchTimeoutMs: 250 });
+    agent.workMs = 30;
+
+    // Longer than the whole dispatch timeout.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input");
+    await replyToDelegation(db, clientFor(agent), delegation.id, "go", "Ada");
+
+    await waitForOutcome(db, alert.id, "unreported");
+    expect(getLatestDelegation(db, alert.id)!.dispatchPausedMs).toBeGreaterThanOrEqual(300);
+  });
+
+  it("still applies the dispatch timeout to the time spent running after the reply", async () => {
+    const { agent, db, alert, delegation } = await dispatchUntilAsked("input-required", { dispatchTimeoutMs: 250 });
+    agent.workMs = 2000;
+
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await replyToDelegation(db, clientFor(agent), delegation.id, "go", "Ada");
+
+    await waitForOutcome(db, alert.id, "timed_out");
+    expect(agent.canceledTaskIds).toEqual([delegation.runId]);
+  });
+
+  it("cancels the task and records timed_out when the awaiting-input timeout expires", async () => {
+    const { agent, db, alert, delegation, onOutcome } = await dispatchUntilAsked("input-required", { awaitingInputTimeoutMs: 150 });
+
+    const done = await waitForOutcome(db, alert.id, "timed_out");
+
+    expect(done.summary).toContain("waiting for input");
+    expect(agent.canceledTaskIds).toEqual([delegation.runId]);
+    expect(onOutcome).toHaveBeenCalledWith(expect.objectContaining({ id: alert.id }), "timed_out", expect.any(String));
+  });
+
+  describe("when the alert resolves", () => {
+    it("cancels a delegation that's waiting, with the outcome cancelled, and cancels the task", async () => {
+      const { agent, db, alert, delegation } = await dispatchUntilAsked();
+      const registered = createAgent(db, { name: "agent-resolve", cardUrl: agent.agentCardUrl, ...NO_AUTH });
+      db.update(delegations).set({ agentId: registered.id }).where(eq(delegations.id, delegation.id)).run();
+
+      await cancelAwaitingForResolvedAlerts(db, loadConfig(BASE_ENV), [alert]);
+
+      expect(getLatestDelegation(db, alert.id)).toMatchObject({
+        state: "finished",
+        outcome: "cancelled",
+        summary: "alert resolved before input was given",
+      });
+      expect(agent.canceledTaskIds).toEqual([delegation.runId]);
+    });
+
+    it("leaves a running delegation alone", async () => {
+      const agent = await startAgent();
+      agent.behavior = "run-forever";
+      const db = createTestDb();
+      const alert = createPendingAlert(db, "fp1");
+      dispatch(db, clientFor(agent), [alert], FAST);
+      await waitForState(db, alert.id, "running");
+
+      await cancelAwaitingForResolvedAlerts(db, loadConfig(BASE_ENV), [alert]);
+
+      expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "running", outcome: null });
+      expect(agent.canceledTaskIds).toEqual([]);
+    });
+
+    it("keeps an outcome the agent already reported", async () => {
+      const { db, alert, delegation } = await dispatchUntilAsked();
+      recordAgentReport(db, delegation.delegationToken!, { outcome: "needs_human", summary: "can't tell" });
+
+      await cancelAwaitingForResolvedAlerts(db, loadConfig(BASE_ENV), [alert]);
+
+      expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "finished", outcome: "needs_human", summary: "can't tell" });
+    });
+  });
+
+  it("lets the operator cancel a delegation that's waiting", async () => {
+    const { agent, db, alert } = await dispatchUntilAsked();
+
+    await cancelDelegation(db, clientFor(agent), alert.id);
+
+    expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "finished", outcome: "cancelled" });
+  });
+
+  describe("after a restart", () => {
+    const config = (extra: Record<string, string> = {}) =>
+      loadConfig({ ...BASE_ENV, HERMANO_POLL_INTERVAL_MS: "10", HERMANO_DISPATCH_TIMEOUT_MS: "5000", ...extra });
+
+    /** The first process asked and was stopped: the delegation is awaiting input in the database, the task waiting on the agent. */
+    async function leaveAwaiting(awaitingAgoMs = 0) {
+      const { agent, db, alert, delegation } = await dispatchUntilAsked("input-required", { dispatchTimeoutMs: 600_000, awaitingInputTimeoutMs: 600_000 });
+      // The old tracker is still polling in this process; a stopped one is simulated by pointing the row at a new agent record.
+      const registered = createAgent(db, { name: "agent-restart", cardUrl: agent.agentCardUrl, ...NO_AUTH });
+      db.update(delegations)
+        .set({ agentId: registered.id, ruleSnapshot: { name: "rule", agent: registered.name }, awaitingSince: new Date(Date.now() - awaitingAgoMs) })
+        .where(eq(delegations.id, delegation.id))
+        .run();
+      return { agent, db, alert, delegation };
+    }
+
+    it("resumes tracking a delegation awaiting input, so a reply still completes it", async () => {
+      const { agent, db, alert, delegation } = await leaveAwaiting();
+      agent.reply = "done after restart";
+      resumeRunningDelegations(db, config());
+
+      await replyToDelegation(db, clientFor(agent), delegation.id, "go", "Ada");
+
+      expect((await waitForOutcome(db, alert.id, "unreported")).summary).toBe("done after restart");
+    });
+
+    it("applies the awaiting-input deadline from when it started waiting", async () => {
+      const { agent, db, alert, delegation } = await leaveAwaiting(10_000);
+
+      resumeRunningDelegations(db, config({ HERMANO_AWAITING_INPUT_TIMEOUT_MS: "1000" }));
+
+      await waitForOutcome(db, alert.id, "timed_out");
+      expect(agent.canceledTaskIds).toContain(delegation.runId);
+    });
+
+    it("fails a delegation awaiting input whose agent was deleted", async () => {
+      const { db, alert, delegation } = await leaveAwaiting();
+      deleteAgent(db, getLatestDelegation(db, alert.id)!.agentId!);
+
+      resumeRunningDelegations(db, config());
+
+      const latest = await waitForOutcome(db, alert.id, "failed");
+      expect(latest.summary).toContain("no longer exists");
+      expect(delegation.state).toBe("awaiting_input");
+    });
+  });
+
+  it("the sweeper times out a delegation that's waited too long for input", async () => {
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+    db.update(delegations)
+      .set({ state: "awaiting_input", runId: "run-1", dispatchedAt: new Date(), awaitingSince: new Date(Date.now() - 3_600_000) })
+      .where(eq(delegations.alertId, alert.id))
+      .run();
+
+    const stop = startSweeper(db, loadConfig({ ...BASE_ENV, HERMANO_AWAITING_INPUT_TIMEOUT_MS: "60000" }), { intervalMs: 20 });
+    try {
+      await waitForOutcome(db, alert.id, "timed_out");
+    } finally {
+      stop();
+    }
   });
 });

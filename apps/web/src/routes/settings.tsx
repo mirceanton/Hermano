@@ -151,13 +151,15 @@ function DispatchSection({ agent }: { agent: SettingsResponse["agent"] }) {
   const updateSettings = useUpdateSettings()
 
   const [dispatchTimeoutMs, setDispatchTimeoutMs] = useState(String(agent.dispatchTimeoutMs.value))
+  const [awaitingInputTimeoutMs, setAwaitingInputTimeoutMs] = useState(String(agent.awaitingInputTimeoutMs.value))
   const [pollIntervalMs, setPollIntervalMs] = useState(String(agent.pollIntervalMs.value))
   const [saved, setSaved] = useState(false)
 
   useEffect(() => {
     setDispatchTimeoutMs(String(agent.dispatchTimeoutMs.value))
+    setAwaitingInputTimeoutMs(String(agent.awaitingInputTimeoutMs.value))
     setPollIntervalMs(String(agent.pollIntervalMs.value))
-  }, [agent.dispatchTimeoutMs.value, agent.pollIntervalMs.value])
+  }, [agent.dispatchTimeoutMs.value, agent.awaitingInputTimeoutMs.value, agent.pollIntervalMs.value])
 
   function markDirty() {
     setSaved(false)
@@ -168,6 +170,7 @@ function DispatchSection({ agent }: { agent: SettingsResponse["agent"] }) {
     updateSettings.mutate(
       {
         ...(!agent.dispatchTimeoutMs.locked && { dispatchTimeoutMs: Number(dispatchTimeoutMs) }),
+        ...(!agent.awaitingInputTimeoutMs.locked && { awaitingInputTimeoutMs: Number(awaitingInputTimeoutMs) }),
         ...(!agent.pollIntervalMs.locked && { pollIntervalMs: Number(pollIntervalMs) }),
       },
       { onSuccess: () => setSaved(true) },
@@ -196,6 +199,29 @@ function DispatchSection({ agent }: { agent: SettingsResponse["agent"] }) {
                 value={dispatchTimeoutMs}
                 onChange={(e) => {
                   setDispatchTimeoutMs(e.target.value)
+                  markDirty()
+                }}
+              />
+            </Field>
+            <Field
+              label="Awaiting-input timeout (ms)"
+              htmlFor={`${idPrefix}-awaiting`}
+              caption={
+                agent.awaitingInputTimeoutMs.locked ? (
+                  <EnvCaption envVar="HERMANO_AWAITING_INPUT_TIMEOUT_MS" />
+                ) : (
+                  "How long an agent may wait for your reply before its task is cancelled."
+                )
+              }
+            >
+              <Input
+                id={`${idPrefix}-awaiting`}
+                type="number"
+                min={1}
+                disabled={agent.awaitingInputTimeoutMs.locked}
+                value={awaitingInputTimeoutMs}
+                onChange={(e) => {
+                  setAwaitingInputTimeoutMs(e.target.value)
                   markDirty()
                 }}
               />

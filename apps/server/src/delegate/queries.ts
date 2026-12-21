@@ -35,6 +35,28 @@ export class ReportRejectedError extends Error {
   }
 }
 
+export class DelegationNotFoundError extends Error {
+  constructor() {
+    super("delegation not found");
+    this.name = "DelegationNotFoundError";
+  }
+}
+
+export class NotAwaitingInputError extends Error {
+  constructor() {
+    super("the delegation isn't waiting for a reply");
+    this.name = "NotAwaitingInputError";
+  }
+}
+
+/** The agent couldn't be given a reply (unreachable, task unknown, message refused). */
+export class ReplyDeliveryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ReplyDeliveryError";
+  }
+}
+
 export class NoCancellableDelegationError extends Error {
   constructor() {
     super("no dispatched delegation to cancel");
@@ -133,10 +155,64 @@ export function markDispatchFailed(db: DbClient, alertId: number, reason: string
     .run();
 }
 
+/** The states in which a delegation's task is live: it can still end, be cancelled or time out. */
+const LIVE_STATES = ["running", "awaiting_input"] as const;
+
 /**
- * Finishes a running delegation with an outcome once the dispatch worker's
- * poll loop for it finishes. Returns false if no row was still "running"
- * without an outcome for this alert — most likely because the
+ * Moves a running delegation to `awaiting_input`: the agent asked a question.
+ * From now on the dispatch timeout stops counting (see markResumed) and the
+ * awaiting-input timeout applies instead. Returns false if the delegation
+ * wasn't running (already waiting, or finished).
+ */
+export function markAwaitingInput(db: DbClient, delegationId: number): boolean {
+  const rows = db
+    .update(delegations)
+    .set({ state: "awaiting_input", awaitingSince: new Date() })
+    .where(and(eq(delegations.id, delegationId), eq(delegations.state, "running")))
+    .returning()
+    .all();
+  return rows.length > 0;
+}
+
+/**
+ * Moves a delegation back from `awaiting_input` to `running` — the question
+ * was answered. The time spent waiting is added to dispatchPausedMs so the
+ * dispatch timeout doesn't count it. Returns false if it wasn't waiting.
+ */
+export function markResumed(db: DbClient, delegationId: number): boolean {
+  const now = Date.now();
+  const rows = db
+    .update(delegations)
+    .set({
+      state: "running",
+      awaitingSince: null,
+      dispatchPausedMs: sql`${delegations.dispatchPausedMs} + ${now} - coalesce(${delegations.awaitingSince}, ${now})`,
+    })
+    .where(and(eq(delegations.id, delegationId), eq(delegations.state, "awaiting_input")))
+    .returning()
+    .all();
+  return rows.length > 0;
+}
+
+export function getDelegation(db: DbClient, delegationId: number): DelegationRow | null {
+  return db.select().from(delegations).where(eq(delegations.id, delegationId)).get() ?? null;
+}
+
+/** When a live delegation's task must be given up on: while running, dispatch time + dispatch timeout + time already spent waiting; while awaiting input, when it started waiting + the awaiting-input timeout. */
+export function delegationDeadline(
+  delegation: DelegationRow,
+  timeouts: { dispatchTimeoutMs: number; awaitingInputTimeoutMs: number },
+): number {
+  if (delegation.state === "awaiting_input" && delegation.awaitingSince) {
+    return delegation.awaitingSince.getTime() + timeouts.awaitingInputTimeoutMs;
+  }
+  return (delegation.dispatchedAt ?? delegation.delegatedAt).getTime() + timeouts.dispatchTimeoutMs + delegation.dispatchPausedMs;
+}
+
+/**
+ * Finishes a live (running or awaiting input) delegation with an outcome once
+ * the dispatch worker's poll loop for it finishes. Returns false if no row
+ * was still live without an outcome for this alert — most likely because the
  * stale-delegation sweeper already resolved it first (a benign race), or
  * because the agent already reported one (see finishReportedDelegation).
  */
@@ -149,7 +225,7 @@ export function recordDelegationOutcome(
   const rows = db
     .update(delegations)
     .set({ state: "finished", outcome, summary, completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "running"), isNull(delegations.outcome)))
+    .where(and(eq(delegations.alertId, alertId), inArray(delegations.state, LIVE_STATES), isNull(delegations.outcome)))
     .returning()
     .all();
   return rows.length > 0;
@@ -164,7 +240,7 @@ export function finishReportedDelegation(db: DbClient, alertId: number): boolean
   const rows = db
     .update(delegations)
     .set({ state: "finished", completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "running"), isNotNull(delegations.outcome)))
+    .where(and(eq(delegations.alertId, alertId), inArray(delegations.state, LIVE_STATES), isNotNull(delegations.outcome)))
     .returning()
     .all();
   return rows.length > 0;
@@ -225,7 +301,7 @@ export function recordAgentReport(db: DbClient, token: string, report: OutcomeRe
 }
 
 /**
- * Atomically finishes the alert's running delegation with outcome "cancelled" —
+ * Atomically finishes the alert's live (running or awaiting input) delegation with outcome "cancelled" —
  * mirrors recordDelegationOutcome's WHERE-guarded update so a race with the
  * dispatch worker's own poll-loop resolving the task first (e.g. it finishes
  * right as the operator clicks Cancel) is handled safely: zero rows matched
@@ -236,12 +312,24 @@ export function cancelRunningDelegation(db: DbClient, alertId: number, summary: 
   const rows = db
     .update(delegations)
     .set({ state: "finished", ...unlessReported("cancelled", summary), completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "running")))
+    .where(and(eq(delegations.alertId, alertId), inArray(delegations.state, LIVE_STATES)))
     .returning()
     .all();
   const row = rows[0];
   if (!row) throw new NoCancellableDelegationError();
   return row;
+}
+
+/** Cancels the alert's delegation if it's waiting for input — what happens when the alert resolves first. A running delegation is left alone. Returns the cancelled row, or null if none was waiting. */
+export function cancelAwaitingDelegation(db: DbClient, alertId: number, summary: string): DelegationRow | null {
+  return (
+    db
+      .update(delegations)
+      .set({ state: "finished", ...unlessReported("cancelled", summary), completedAt: new Date() })
+      .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "awaiting_input")))
+      .returning()
+      .get() ?? null
+  );
 }
 
 export const DELEGATIONS_PAGE_SIZE = 25;
@@ -280,14 +368,15 @@ export function listDelegations(db: DbClient, page: number): { data: DelegationL
  * Marks delegations stuck "pending" for longer than pendingGraceMs as
  * dispatch_failed (the process likely crashed between deciding to delegate
  * and ever sending the message), and delegations stuck "running" for longer
- * than dispatchTimeoutMs as timed_out — a restart-recovery net: in normal
+ * than the dispatch timeout (not counting time awaiting input), or "awaiting_input"
+ * for longer than the awaiting-input timeout, as timed_out — a restart-recovery net: in normal
  * operation the dispatch worker resolves its own row directly once its
  * task finishes.
  */
 export function sweepStaleDelegations(
   db: DbClient,
   pendingGraceMs: number,
-  dispatchTimeoutMs: number,
+  timeouts: { dispatchTimeoutMs: number; awaitingInputTimeoutMs: number },
 ): { failed: number; timedOut: number } {
   const now = new Date();
 
@@ -303,19 +392,32 @@ export function sweepStaleDelegations(
     .returning()
     .all();
 
+  // Time spent awaiting input doesn't count towards the dispatch timeout.
   const timedOutRows = db
     .update(delegations)
     .set({ state: "finished", ...unlessReported("timed_out", null), completedAt: now })
     .where(
       and(
         eq(delegations.state, "running"),
-        lt(delegations.dispatchedAt, new Date(now.getTime() - dispatchTimeoutMs)),
+        sql`${delegations.dispatchedAt} + ${delegations.dispatchPausedMs} < ${now.getTime() - timeouts.dispatchTimeoutMs}`,
       ),
     )
     .returning()
     .all();
 
-  return { failed: failedRows.length, timedOut: timedOutRows.length };
+  const awaitingTimedOutRows = db
+    .update(delegations)
+    .set({ state: "finished", ...unlessReported("timed_out", "gave up waiting for input"), completedAt: now })
+    .where(
+      and(
+        eq(delegations.state, "awaiting_input"),
+        lt(delegations.awaitingSince, new Date(now.getTime() - timeouts.awaitingInputTimeoutMs)),
+      ),
+    )
+    .returning()
+    .all();
+
+  return { failed: failedRows.length, timedOut: timedOutRows.length + awaitingTimedOutRows.length };
 }
 
 /** Outcomes that count towards the success rate: the alert got dealt with, or turned out not to need dealing with. */

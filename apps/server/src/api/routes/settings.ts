@@ -19,6 +19,7 @@ function toSettingsResponse(config: Config, db: DbClient): SettingsResponse {
     },
     agent: {
       dispatchTimeoutMs: { value: dispatch.dispatchTimeoutMs, locked: locks.dispatchTimeoutMs },
+      awaitingInputTimeoutMs: { value: dispatch.awaitingInputTimeoutMs, locked: locks.awaitingInputTimeoutMs },
       pollIntervalMs: { value: dispatch.pollIntervalMs, locked: locks.pollIntervalMs },
     },
     messageTemplate: {
@@ -61,6 +62,7 @@ const nullableBoolean = z.boolean().nullable().optional();
 const updateBodySchema = z.object({
   publicUrl: nullableString,
   dispatchTimeoutMs: nullablePositiveInt,
+  awaitingInputTimeoutMs: nullablePositiveInt,
   pollIntervalMs: nullablePositiveInt,
   oidcIssuerUrl: nullableString,
   oidcClientId: nullableString,
@@ -77,6 +79,7 @@ const updateBodySchema = z.object({
 const FIELD_LOCKS = {
   publicUrl: "publicUrl",
   dispatchTimeoutMs: "dispatchTimeoutMs",
+  awaitingInputTimeoutMs: "awaitingInputTimeoutMs",
   pollIntervalMs: "pollIntervalMs",
   oidcIssuerUrl: "oidc",
   oidcClientId: "oidc",

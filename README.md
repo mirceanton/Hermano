@@ -53,6 +53,7 @@ All configuration options are exposed via environment variables — see `apps/se
 | `HERMANO_AGENT_TOKEN` | *(unset)* | Bearer token sent to the `default (env)` agent, if it requires one |
 | `HERMANO_MCP_TOKEN` | *(unset)* | Bearer token agents must present to Hermano's MCP server at `/mcp`. While unset (here and on the Settings page), the MCP server rejects every request — see [Reporting outcomes over MCP](#reporting-outcomes-over-mcp) |
 | `HERMANO_DISPATCH_TIMEOUT_MS` | `1800000` (30m) | How long to poll a dispatched task before giving up and marking it `timed_out` (the agent is also asked to cancel the task) |
+| `HERMANO_AWAITING_INPUT_TIMEOUT_MS` | `86400000` (24h) | How long a delegation may wait for your reply to the agent's question before its task is cancelled and the delegation marked `timed_out` — see [Answering an agent's question](#answering-an-agents-question) |
 | `HERMANO_POLL_INTERVAL_MS` | `3000` | How often to poll a dispatched task's status |
 | `HERMANO_ALERTMANAGER_URL` | *(unset = disabled)* | Alertmanager's own API root, e.g. `http://alertmanager.monitoring.svc.cluster.local:9093`. Unset = alerts are resolved solely via webhook delivery; set = a periodic job also reconciles against Alertmanager's live alert list — see [Alert Archival on Resolution](#alert-archival-on-resolution) |
 | `HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` | `300000` (5m) | How often the reconciliation job above polls Alertmanager |
@@ -102,6 +103,17 @@ The flow, entirely inside one background worker per delegated alert:
 5. If the task hasn't finished within `HERMANO_DISPATCH_TIMEOUT_MS`, Hermano calls `CancelTask` and finishes the delegation as `timed_out`. Cancelling a delegation from the dashboard also calls `CancelTask`. Either way the outcome is recorded locally even if the cancel fails, including when the agent answers that the task isn't cancelable.
 
 ![Delegation detail](.github/assets/delegation-detail.png)
+
+### Answering an agent's question
+
+An agent can stop and ask you something: its task moves to A2A `input-required` (or `auth-required`) and the delegation becomes `awaiting_input`.
+
+- The agent's message appears in the delegation's conversation (`/delegations/:id`, from the alert page's **Reply to the agent** button), with any links clickable, and a **reply box** under it. Your reply goes to the same A2A task and context, and the delegation goes back to `running`.
+- Each reply records who sent it — the logged-in OIDC user, or the local owner in single-user mode — and shows it in the conversation and on the alert's timeline.
+- You get a [high-priority Pushover notification](#notifying-you-via-pushover) linking to the reply view.
+- While the delegation waits, `HERMANO_DISPATCH_TIMEOUT_MS` stops counting; `HERMANO_AWAITING_INPUT_TIMEOUT_MS` (or the Settings page) applies instead. When it expires, Hermano calls `CancelTask` and finishes the delegation as `timed_out`.
+- If the alert resolves while the delegation waits, there's nothing left to answer: the task is cancelled and the outcome is `cancelled` ("alert resolved before input was given"). A delegation that is still running isn't affected when its alert resolves.
+- A restart picks up delegations that were waiting, with their original awaiting-input deadline.
 
 ## Message templates
 
@@ -206,7 +218,7 @@ If you're already pushing Alertmanager notifications straight to [Pushover](http
 
 - **An alert fires that matches no delegation rule** → pushed immediately (nobody, human or agent, is on it) — and pushed again when it **resolves**, the same as AlertManager's own direct notifications would.
 - **A delegation gets an outcome** (when the agent reports one, or when the task ends without a report): `needs_human`, `failed`, `unreported`, `timed_out` or `dispatch_failed` → always pushed at high priority, since it needs you; `mitigated` → always pushed at normal priority; `cancelled` is never pushed. `resolved` and `no_action_needed` → only pushed (at low priority) if `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` (or the Settings-page toggle) is on — off by default, since the point of delegating is *not* getting paged for things the agent already handled. The agent's reported summary, root cause, actions taken and follow-up are included.
-- **A delegation is waiting for your input** (the agent asked a question) → always pushed at high priority, linking to the alert page where you reply.
+- **A delegation is waiting for your input** (the agent asked a question) → always pushed at high priority, linking to the delegation's reply view.
 - **An alert fires again after previously being marked `resolved` or `mitigated`** → always pushed, whether that's the same episode that never actually stopped firing, or a brand-new episode sometime after the alert fully resolved. Either way, the fix didn't hold.
 
 Nothing else pushes a notification — an alert currently being investigated stays quiet until one of the above happens.

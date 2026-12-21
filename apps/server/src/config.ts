@@ -15,6 +15,8 @@ const envSchema = z.object({
   // MCP server rejects every request.
   HERMANO_MCP_TOKEN: z.string().min(1).optional(),
   HERMANO_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
+  // How long a delegation may wait for a human reply before its task is cancelled.
+  HERMANO_AWAITING_INPUT_TIMEOUT_MS: z.coerce.number().int().positive().default(24 * 60 * 60_000),
   HERMANO_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(3_000),
   // Alertmanager's own read API (not the webhook). Leave unset to disable
   // the reconciliation backstop entirely and rely solely on webhook
@@ -69,6 +71,7 @@ export interface EnvAgentConfig {
 
 export interface DispatchConfig {
   dispatchTimeoutMs: number;
+  awaitingInputTimeoutMs: number;
   pollIntervalMs: number;
 }
 
@@ -95,6 +98,7 @@ export interface AlertmanagerConfig {
  */
 export interface EnvLocks {
   dispatchTimeoutMs: boolean;
+  awaitingInputTimeoutMs: boolean;
   pollIntervalMs: boolean;
   oidc: boolean;
   pushoverApiToken: boolean;
@@ -197,6 +201,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     mcpToken: parsed.HERMANO_MCP_TOKEN ?? null,
     dispatch: {
       dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,
+      awaitingInputTimeoutMs: parsed.HERMANO_AWAITING_INPUT_TIMEOUT_MS,
       pollIntervalMs: parsed.HERMANO_POLL_INTERVAL_MS,
     },
     pushover: {
@@ -216,6 +221,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     sessionSecret: parsed.SESSION_SECRET ?? null,
     envLocks: {
       dispatchTimeoutMs: env.HERMANO_DISPATCH_TIMEOUT_MS != null,
+      awaitingInputTimeoutMs: env.HERMANO_AWAITING_INPUT_TIMEOUT_MS != null,
       pollIntervalMs: env.HERMANO_POLL_INTERVAL_MS != null,
       oidc: allOidcFieldsSet,
       pushoverApiToken: env.HERMANO_PUSHOVER_API_TOKEN != null,

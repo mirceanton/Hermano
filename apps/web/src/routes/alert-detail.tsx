@@ -90,6 +90,8 @@ export function AlertDetailPage() {
 
   const canDelegate = alert.resolvedAt == null
   const latest = alert.latestDelegation
+  const awaitingInput = latest?.state === "awaiting_input"
+  const inFlight = latest?.state === "running" || awaitingInput
 
   return (
     <div>
@@ -110,7 +112,11 @@ export function AlertDetailPage() {
           </div>
         </div>
 
-        {canDelegate && latest?.state === "running" && (
+        {canDelegate && latest && awaitingInput && (
+          <Button nativeButton={false} render={<Link to={`/delegations/${latest.id}`} />}>Reply to the agent</Button>
+        )}
+
+        {canDelegate && inFlight && (
           <Button
             variant="destructive"
             disabled={cancelDelegation.isPending}
@@ -124,7 +130,7 @@ export function AlertDetailPage() {
           </Button>
         )}
 
-        {canDelegate && latest?.state !== "running" && (
+        {canDelegate && !inFlight && (
           <Button disabled={delegateNow.isPending} onClick={() => delegateNow.mutate()}>
             {isRetryableOutcome(latest?.outcome) ? "Retry" : latest ? "Delegate again" : "Delegate now"}
           </Button>
