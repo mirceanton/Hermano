@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { ClientFactory, ClientFactoryOptions, DefaultAgentCardResolver, JsonRpcTransportFactory, type Client } from "@a2a-js/sdk/client";
 import { Role, TaskState, type Message, type Part, type Task } from "@a2a-js/sdk";
 import type { ConversationPart } from "@hermano/shared";
+import { HITL_EXTENSION_HEADER, HITL_EXTENSION_URI, readHitlRequest, type HitlResponse } from "./hitl.js";
 
 /** Bounds fetching the agent card, a one-off request made before anything is sent. */
 const AGENT_CARD_TIMEOUT_MS = 10_000;
@@ -68,8 +69,11 @@ export interface A2aClientConfig {
 export interface A2aClientLike {
   sendMessage(text: string, acceptTimeoutMs: number): Promise<A2aTaskSnapshot>;
   getTask(taskId: string): Promise<A2aTaskSnapshot>;
-  /** Sends a follow-up message, with the given ID, on an existing task (same task and context), e.g. a human's answer to a question. */
-  replyToTask(taskId: string, messageId: string, text: string, acceptTimeoutMs: number): Promise<A2aTaskSnapshot>;
+  /**
+   * Sends a follow-up message, with the given ID, on an existing task (same task and context), e.g. a human's answer to a question.
+   * A structured human-in-the-loop response travels as the extension's payload; its text is the message's prose.
+   */
+  replyToTask(taskId: string, messageId: string, text: string, acceptTimeoutMs: number, hitl?: HitlResponse["payload"]): Promise<A2aTaskSnapshot>;
   cancelTask(taskId: string): Promise<void>;
 }
 
@@ -83,6 +87,8 @@ export class A2aClient implements A2aClientLike {
   private readonly agentCardUrl: string;
   private readonly headers: Record<string, string>;
   private sdkClient: Promise<Client> | undefined;
+  /** Whether the agent's card advertises Kagent's human-in-the-loop extension, which is then activated on every call. Known once the card is resolved. */
+  private hitlEnabled = false;
 
   constructor(config: A2aClientConfig) {
     this.agentCardUrl = config.agentCardUrl;
@@ -95,6 +101,8 @@ export class A2aClient implements A2aClientLike {
     return async (input, init) => {
       const headers = new Headers(init?.headers);
       for (const [name, value] of Object.entries(fixedHeaders)) headers.set(name, value);
+      // The extension has to be active on the call that makes the agent ask: a request made without it is only prose, which can't be answered in kind.
+      if (this.hitlEnabled) headers.set(HITL_EXTENSION_HEADER, HITL_EXTENSION_URI);
       return fetch(input, { ...init, headers });
     };
   }
@@ -108,7 +116,7 @@ export class A2aClient implements A2aClientLike {
     return this.sdkClient;
   }
 
-  private createClient(): Promise<Client> {
+  private async createClient(): Promise<Client> {
     const fetchImpl = this.authenticatedFetch();
     const factory = new ClientFactory(
       ClientFactoryOptions.createFrom(ClientFactoryOptions.default, {
@@ -120,7 +128,10 @@ export class A2aClient implements A2aClientLike {
       }),
     );
     // The configured URL is the card itself, so no well-known path is appended.
-    return factory.createFromUrl(this.agentCardUrl, "");
+    const client = await factory.createFromUrl(this.agentCardUrl, "");
+    const card = await client.getAgentCard({ signal: AbortSignal.timeout(AGENT_CARD_TIMEOUT_MS) });
+    this.hitlEnabled = card.capabilities?.extensions.some((extension) => extension.uri === HITL_EXTENSION_URI) ?? false;
+    return client;
   }
 
   /**
@@ -138,10 +149,10 @@ export class A2aClient implements A2aClientLike {
    * (read from the agent first, so the reply continues the same task rather
    * than starting another).
    */
-  async replyToTask(taskId: string, messageId: string, text: string, acceptTimeoutMs: number): Promise<A2aTaskSnapshot> {
+  async replyToTask(taskId: string, messageId: string, text: string, acceptTimeoutMs: number, hitl?: HitlResponse["payload"]): Promise<A2aTaskSnapshot> {
     const client = await this.client();
     const task = await client.getTask({ tenant: "", id: taskId }, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-    return this.send(userMessage(messageId, task.contextId, taskId, text), acceptTimeoutMs);
+    return this.send(userMessage(messageId, task.contextId, taskId, text, hitl), acceptTimeoutMs);
   }
 
   private async send(sent: Message, acceptTimeoutMs: number): Promise<A2aTaskSnapshot> {
@@ -179,15 +190,16 @@ export class A2aClient implements A2aClientLike {
   }
 }
 
-function userMessage(messageId: string, contextId: string, taskId: string, text: string): Message {
+/** A user message; a structured human-in-the-loop response must both sit in the message's metadata and declare the extension, or the agent reads it as plain text. */
+function userMessage(messageId: string, contextId: string, taskId: string, text: string, hitl?: HitlResponse["payload"]): Message {
   return {
     messageId,
     contextId,
     taskId,
     role: Role.ROLE_USER,
     parts: [{ content: { $case: "text", value: text }, metadata: undefined, filename: "", mediaType: "text/plain" }],
-    metadata: undefined,
-    extensions: [],
+    metadata: hitl ? { [HITL_EXTENSION_URI]: hitl } : undefined,
+    extensions: hitl ? [HITL_EXTENSION_URI] : [],
     referenceTaskIds: [],
   };
 }
@@ -222,10 +234,11 @@ function snapshotOfMessage(message: Message): A2aTaskSnapshot {
 }
 
 function historyMessageOf(message: Message): A2aHistoryMessage {
+  const request = readHitlRequest(message.metadata, message.extensions);
   return {
     messageId: message.messageId,
     role: message.role === Role.ROLE_USER ? "user" : "agent",
-    parts: message.parts.flatMap(conversationPartOf),
+    parts: [...message.parts.flatMap(conversationPartOf), ...(request ? [request] : [])],
   };
 }
 

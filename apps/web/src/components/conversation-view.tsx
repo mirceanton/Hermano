@@ -1,13 +1,10 @@
 import type { ConversationEntry, ConversationPart } from "@hermano/shared"
 import { Brain, Wrench } from "lucide-react"
+import { HitlRequestSummary } from "@/components/hitl-request"
+import { Json } from "@/components/json"
 import { SummaryMarkdown } from "@/components/summary-markdown"
 import { formatExactTime, formatRelativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
-
-function Json({ value }: { value: unknown }) {
-  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2)
-  return <pre className="max-h-64 overflow-auto rounded bg-muted p-2 text-xs whitespace-pre-wrap">{text}</pre>
-}
 
 function Part({ part }: { part: ConversationPart }) {
   switch (part.type) {
@@ -40,6 +37,10 @@ function Part({ part }: { part: ConversationPart }) {
           <Json value={part.result} />
         </div>
       )
+    case "approval_request":
+    case "question_request":
+    case "sign_in_request":
+      return <HitlRequestSummary request={part} />
   }
 }
 

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import type { AgentCreateInput, AgentUpdateInput, LabelMap, SettingsUpdateInput } from "@hermano/shared"
+import type { AgentCreateInput, AgentUpdateInput, DelegationConversation, HitlDecision, LabelMap, SettingsUpdateInput } from "@hermano/shared"
 import {
   cancelDelegation,
   createAgent,
@@ -20,6 +20,7 @@ import {
   logout,
   previewMessageTemplate,
   replyToDelegation,
+  submitDecision,
   updateAgent,
   updateRule,
   updateSettings,
@@ -115,10 +116,11 @@ export function useDelegationConversation(id: number) {
   })
 }
 
-export function useReplyToDelegation(id: number) {
+/** Responding to an agent resumes its delegation: show the updated conversation and refresh everything that reflects the state. */
+function useConversationMutation<T>(id: number, mutationFn: (variables: T) => Promise<DelegationConversation>) {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (text: string) => replyToDelegation(id, text),
+    mutationFn,
     onSuccess: (conversation) => {
       queryClient.setQueryData(["delegations", "conversation", id], conversation)
       void queryClient.invalidateQueries({ queryKey: ["delegations"] })
@@ -126,6 +128,14 @@ export function useReplyToDelegation(id: number) {
       void queryClient.invalidateQueries({ queryKey: ["overview"] })
     },
   })
+}
+
+export function useReplyToDelegation(id: number) {
+  return useConversationMutation(id, (text: string) => replyToDelegation(id, text))
+}
+
+export function useSubmitDecision(id: number) {
+  return useConversationMutation(id, (decision: HitlDecision) => submitDecision(id, decision))
 }
 
 export function useRules() {

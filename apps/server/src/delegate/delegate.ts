@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { TaskNotFoundError } from "@a2a-js/sdk/errors";
 import { and, eq, inArray, isNotNull } from "drizzle-orm";
 import { A2aClient, isTerminalState, type A2aClientLike, type A2aTaskSnapshot } from "../a2a/client.js";
+import { buildHitlResponse } from "../a2a/hitl.js";
 import { withReportFooter } from "../a2a/message.js";
 import { effectiveMessageTemplate, renderMessageTemplate, templateVariables } from "../a2a/template.js";
-import type { DelegationOutcome } from "@hermano/shared";
+import type { DelegationOutcome, HitlDecision } from "@hermano/shared";
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import { alerts, delegations, type AgentRow, type AlertRow, type DelegationRow } from "../db/schema.js";
@@ -13,7 +14,7 @@ import { getRule } from "../rules/queries.js";
 import { notifyAwaitingInput, notifyDelegationOutcome } from "../pushover/notify.js";
 import { effectiveDispatchConfig, effectivePublicUrl } from "../settings/effective.js";
 import { getSettingsRow } from "../settings/queries.js";
-import { recordHumanReply, storeTaskHistory } from "./conversation.js";
+import { getPendingRequest, recordHumanReply, storeTaskHistory } from "./conversation.js";
 import { outcomeOfTask, pollTask, PollTimeoutError } from "./poll.js";
 import {
   cancelAwaitingDelegation,
@@ -29,6 +30,7 @@ import {
   markDispatched,
   markResumed,
   NoCancellableDelegationError,
+  NoPendingRequestError,
   NotAwaitingInputError,
   recordDelegationOutcome,
   ReplyDeliveryError,
@@ -382,6 +384,35 @@ export function resumeRunningDelegations(db: DbClient, config: Config): void {
  * reached or refuses the message — the delegation then keeps waiting.
  */
 export async function replyToDelegation(db: DbClient, client: A2aClientLike | null, delegationId: number, text: string, author: string): Promise<void> {
+  await respondToDelegation(db, client, delegationId, { text, author, kind: "reply" });
+}
+
+/**
+ * Answers the human-in-the-loop request (tool approval, question, sign-in)
+ * the agent is waiting on, with a complete decision, and records who made it.
+ * The decision goes to the agent in the extension's structured format on the
+ * same task. Throws what replyToDelegation does, NoPendingRequestError when the
+ * agent isn't waiting on such a request, and InvalidDecisionError when the
+ * decision doesn't answer it completely. When the agent rejects the decision the
+ * request stays answerable. `author` is whoever decided — a person, or an
+ * automatic policy like auto-approve.
+ */
+export async function submitDecision(db: DbClient, client: A2aClientLike | null, delegationId: number, decision: HitlDecision, author: string): Promise<void> {
+  const delegation = getDelegation(db, delegationId);
+  if (!delegation) throw new DelegationNotFoundError();
+  if (delegation.state !== "awaiting_input") throw new NotAwaitingInputError();
+  const request = getPendingRequest(db, delegationId);
+  if (!request) throw new NoPendingRequestError();
+  const { payload, text } = buildHitlResponse(request, decision);
+  await respondToDelegation(db, client, delegationId, { text, author, kind: "decision", payload });
+}
+
+async function respondToDelegation(
+  db: DbClient,
+  client: A2aClientLike | null,
+  delegationId: number,
+  response: { text: string; author: string; kind: "reply" | "decision"; payload?: Record<string, unknown> },
+): Promise<void> {
   const delegation = getDelegation(db, delegationId);
   if (!delegation) throw new DelegationNotFoundError();
   if (delegation.state !== "awaiting_input" || !delegation.runId) throw new NotAwaitingInputError();
@@ -390,13 +421,13 @@ export async function replyToDelegation(db: DbClient, client: A2aClientLike | nu
   const messageId = randomUUID();
   let snapshot: A2aTaskSnapshot;
   try {
-    snapshot = await client.replyToTask(delegation.runId, messageId, text, SEND_ACCEPT_TIMEOUT_MS);
+    snapshot = await client.replyToTask(delegation.runId, messageId, response.text, SEND_ACCEPT_TIMEOUT_MS, response.payload);
   } catch (err) {
     console.error(`delegate: replying to task ${delegation.runId} failed`, err);
     throw new ReplyDeliveryError(err instanceof Error ? err.message : String(err));
   }
 
-  recordHumanReply(db, delegationId, messageId, text, author);
+  recordHumanReply(db, delegationId, messageId, response.text, response.author, response.kind);
   storeTaskHistory(db, delegationId, snapshot.history);
   markResumed(db, delegationId);
 }
@@ -404,6 +435,11 @@ export async function replyToDelegation(db: DbClient, client: A2aClientLike | nu
 /** The entry point route handlers call for replies: builds the client for the agent the delegation was sent to, and hands off to replyToDelegation(). */
 export function replyToDelegationWithEffectiveConfig(db: DbClient, delegationId: number, text: string, author: string): Promise<void> {
   return replyToDelegation(db, clientForDelegation(db, getDelegation(db, delegationId)), delegationId, text, author);
+}
+
+/** The entry point route handlers call for decisions: builds the client for the agent the delegation was sent to, and hands off to submitDecision(). */
+export function submitDecisionWithEffectiveConfig(db: DbClient, delegationId: number, decision: HitlDecision, author: string): Promise<void> {
+  return submitDecision(db, clientForDelegation(db, getDelegation(db, delegationId)), delegationId, decision, author);
 }
 
 /**

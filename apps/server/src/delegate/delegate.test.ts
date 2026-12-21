@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createTestDb } from "../db/test-helpers.js";
-import type { DelegationOutcome } from "@hermano/shared";
+import type { DelegationOutcome, HitlDecision } from "@hermano/shared";
 import { A2aClient, type A2aClientLike } from "../a2a/client.js";
 import { FakeA2aServer, type FakeA2aServerOptions } from "../a2a/fake-server.js";
 import { loadConfig } from "../config.js";
@@ -17,10 +17,20 @@ import {
   dispatchWithEffectiveConfig,
   replyToDelegation,
   resumeRunningDelegations,
+  submitDecision,
   startSweeper,
 } from "./delegate.js";
 import { getConversation } from "./conversation.js";
-import { getLatestDelegation, markDispatched, NoCancellableDelegationError, NotAwaitingInputError, recordAgentReport, ReplyDeliveryError } from "./queries.js";
+import { InvalidDecisionError } from "../a2a/hitl.js";
+import {
+  getLatestDelegation,
+  markDispatched,
+  NoCancellableDelegationError,
+  NoPendingRequestError,
+  NotAwaitingInputError,
+  recordAgentReport,
+  ReplyDeliveryError,
+} from "./queries.js";
 const BASE_ENV = { HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" };
 
 type Db = ReturnType<typeof createTestDb>;
@@ -880,5 +890,132 @@ describe("awaiting input", () => {
     } finally {
       stop();
     }
+  });
+});
+
+describe("human-in-the-loop requests", () => {
+  async function dispatchUntilRequested(behavior: "tool-approval" | "ask-user" | "sign-in", options?: FakeA2aServerOptions) {
+    const agent = await startAgent(options);
+    agent.behavior = behavior;
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+    dispatch(db, clientFor(agent), [alert], FAST);
+    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
+    return { agent, db, alert, delegation: getLatestDelegation(db, alert.id)! };
+  }
+
+  it("shows the agent's request in the conversation", async () => {
+    const { db, delegation } = await dispatchUntilRequested("tool-approval");
+
+    expect(getConversation(db, delegation.id).at(-1)).toMatchObject({
+      role: "agent",
+      parts: expect.arrayContaining([{ type: "approval_request", tools: [{ id: "approval-1", name: "restart_pod", args: { pod: "db-0" } }] }]),
+    });
+  });
+
+  it("decides every requested tool call, with a reason for a rejection, and records the decision with its author", async () => {
+    const agent = await startAgent();
+    agent.behavior = "tool-approval";
+    agent.hitlTools = [
+      { id: "a1", name: "restart_pod", args: { pod: "db-0" } },
+      { id: "a2", name: "delete_pvc", args: { name: "data" } },
+    ];
+    const db = createTestDb();
+    const alert = createPendingAlert(db, "fp1");
+    dispatch(db, clientFor(agent), [alert], FAST);
+    await vi.waitFor(() => expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input"), { timeout: 2000, interval: 10 });
+    const delegation = getLatestDelegation(db, alert.id)!;
+
+    await submitDecision(
+      db,
+      clientFor(agent),
+      delegation.id,
+      {
+        type: "tool_approval",
+        decisions: [
+          { id: "a1", approved: true },
+          { id: "a2", approved: false, reason: "not the data volume" },
+        ],
+      },
+      "Ada",
+    );
+
+    expect(agent.received.at(-1)).toMatchObject({
+      taskId: delegation.runId,
+      hitl: {
+        type: "tool_approval_response",
+        approvals: [
+          { id: "a1", approved: true },
+          { id: "a2", approved: false, rejection_reason: "not the data volume" },
+        ],
+      },
+    });
+    await waitForOutcome(db, alert.id, "unreported");
+    const decisions = getConversation(db, delegation.id).filter((entry) => entry.kind === "decision");
+    expect(decisions).toMatchObject([{ role: "user", author: "Ada", parts: [{ type: "text", text: "Approved: restart_pod\nRejected: delete_pvc\nReason: not the data volume" }] }]);
+  });
+
+  it("refuses an incomplete or mismatched decision without contacting the agent, leaving the request answerable", async () => {
+    const { agent, db, delegation } = await dispatchUntilRequested("tool-approval");
+
+    await expect(submitDecision(db, clientFor(agent), delegation.id, { type: "tool_approval", decisions: [] }, "Ada")).rejects.toBeInstanceOf(InvalidDecisionError);
+    await expect(submitDecision(db, clientFor(agent), delegation.id, { type: "tool_approval", decisions: [{ id: "nope", approved: true }] }, "Ada")).rejects.toBeInstanceOf(InvalidDecisionError);
+    await expect(submitDecision(db, clientFor(agent), delegation.id, { type: "ask_user", answers: [["x"]] }, "Ada")).rejects.toBeInstanceOf(InvalidDecisionError);
+
+    expect(agent.received).toHaveLength(1);
+    expect(getLatestDelegation(db, delegation.alertId)?.state).toBe("awaiting_input");
+  });
+
+  it("answers every question, in order", async () => {
+    const { agent, db, alert, delegation } = await dispatchUntilRequested("ask-user");
+    await expect(submitDecision(db, clientFor(agent), delegation.id, { type: "ask_user", answers: [] }, "Ada")).rejects.toBeInstanceOf(InvalidDecisionError);
+    await expect(submitDecision(db, clientFor(agent), delegation.id, { type: "ask_user", answers: [["staging", "production"]] }, "Ada")).rejects.toBeInstanceOf(InvalidDecisionError);
+
+    await submitDecision(db, clientFor(agent), delegation.id, { type: "ask_user", answers: [["staging"]] }, "Ada");
+
+    expect(agent.received.at(-1)?.hitl).toEqual({ type: "ask_user_response", id: "question-1", answers: [{ answer: ["staging"] }] });
+    await waitForOutcome(db, alert.id, "unreported");
+    expect(getConversation(db, delegation.id).filter((e) => e.kind === "decision")).toMatchObject([{ author: "Ada", parts: [{ type: "text", text: "staging" }] }]);
+  });
+
+  it.each([
+    ["continue", "accept"],
+    ["decline", "decline"],
+  ] as const)("answers a sign-in request with %s", async (action, wire) => {
+    const { agent, db, alert, delegation } = await dispatchUntilRequested("sign-in");
+    expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input");
+
+    await submitDecision(db, clientFor(agent), delegation.id, { type: "sign_in", action }, "Ada");
+
+    expect(agent.received.at(-1)?.hitl).toEqual({ type: "url_elicitation_response", id: "signin-1", action: wire });
+    await waitForOutcome(db, alert.id, "unreported");
+  });
+
+  it("keeps the request answerable when the agent rejects the decision, and reports why", async () => {
+    const { agent, db, alert, delegation } = await dispatchUntilRequested("tool-approval");
+    agent.rejectNextDecision = "tool approval response contains unknown or duplicate ID";
+    const decision: HitlDecision = { type: "tool_approval", decisions: [{ id: "approval-1", approved: true }] };
+
+    await expect(submitDecision(db, clientFor(agent), delegation.id, decision, "Ada")).rejects.toThrow(/unknown or duplicate ID/);
+    expect(getLatestDelegation(db, alert.id)?.state).toBe("awaiting_input");
+    expect(getConversation(db, delegation.id).filter((e) => e.kind === "decision")).toEqual([]);
+
+    await submitDecision(db, clientFor(agent), delegation.id, decision, "Ada");
+    await waitForOutcome(db, alert.id, "unreported");
+  });
+
+  it("refuses a decision when the agent only asked in prose, and for an agent that doesn't advertise the extension", async () => {
+    const { agent, db, delegation } = await dispatchUntilRequested("tool-approval", { hitl: false });
+    await expect(submitDecision(db, clientFor(agent), delegation.id, { type: "tool_approval", decisions: [{ id: "approval-1", approved: true }] }, "Ada")).rejects.toBeInstanceOf(NoPendingRequestError);
+
+    // The generic text reply still works.
+    await replyToDelegation(db, clientFor(agent), delegation.id, "yes", "Ada");
+  });
+
+  it("refuses a second decision on a request already answered", async () => {
+    const { agent, db, delegation } = await dispatchUntilRequested("sign-in");
+    await submitDecision(db, clientFor(agent), delegation.id, { type: "sign_in", action: "continue" }, "Ada");
+
+    await expect(submitDecision(db, clientFor(agent), delegation.id, { type: "sign_in", action: "continue" }, "Ada")).rejects.toBeInstanceOf(NotAwaitingInputError);
   });
 });

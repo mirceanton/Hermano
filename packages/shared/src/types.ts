@@ -118,10 +118,57 @@ export type ConversationPart =
   | { type: "text"; text: string }
   | { type: "reasoning"; text: string }
   | { type: "tool_call"; id: string; name: string; args: unknown }
-  | { type: "tool_result"; id: string; name: string; result: unknown };
+  | { type: "tool_result"; id: string; name: string; result: unknown }
+  | HitlRequestPart;
 
-/** What an entry in a delegation's conversation is: an A2A message, a note from Hermano, or a human's reply to the agent. Later slices add kinds (approvals, ...). */
-export type ConversationEntryKind = "message" | "note" | "reply";
+/** A link an MCP server asks the person to open out of band, e.g. to sign in. */
+export interface HitlSignIn {
+  /** The MCP server that asked. */
+  server: string;
+  message?: string;
+  url: string;
+}
+
+/** One tool call awaiting a human decision (Kagent's human-in-the-loop extension). */
+export interface HitlTool {
+  /** The approval's own ID, which a decision answers. */
+  id: string;
+  name: string;
+  args: unknown;
+  /** Set when the call waits on a sign-in: approving it means the person finished at the link. */
+  signIn?: HitlSignIn;
+}
+
+/** One question an agent asks the person. Without choices it's answered in free text. */
+export interface HitlQuestion {
+  question: string;
+  choices: string[];
+  /** Whether more than one choice may be picked. */
+  multiple: boolean;
+}
+
+/** What an agent that advertises Kagent's human-in-the-loop extension is waiting for. */
+export type HitlRequestPart =
+  | { type: "approval_request"; tools: HitlTool[]; hint?: string; askedBy?: string }
+  | { type: "question_request"; id: string; questions: HitlQuestion[]; askedBy?: string }
+  | ({ type: "sign_in_request"; id: string } & HitlSignIn);
+
+/** One decision on a requested tool call; a rejection may say why. */
+export interface HitlToolDecision {
+  id: string;
+  approved: boolean;
+  reason?: string;
+}
+
+/** A person's complete answer to a human-in-the-loop request. */
+export type HitlDecision =
+  | { type: "tool_approval"; decisions: HitlToolDecision[] }
+  /** One answer (a list of picks) per question, in the order asked. */
+  | { type: "ask_user"; answers: string[][] }
+  | { type: "sign_in"; action: "continue" | "decline" };
+
+/** What an entry in a delegation's conversation is: an A2A message, a note from Hermano, a human's reply to the agent, or a decision on a human-in-the-loop request. */
+export type ConversationEntryKind = "message" | "note" | "reply" | "decision";
 
 /** Who an entry is from: Hermano (`user`, the message it sent), the agent, or Hermano itself as a system note. */
 export type ConversationRole = "user" | "agent" | "system";

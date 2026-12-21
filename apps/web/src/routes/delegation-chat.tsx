@@ -1,7 +1,9 @@
+import type { ConversationEntry, HitlRequestPart } from "@hermano/shared"
 import { ArrowLeft, Send } from "lucide-react"
 import { useState, type FormEvent } from "react"
 import { Link, useParams } from "react-router"
 import { ConversationView } from "@/components/conversation-view"
+import { HitlRequestForm } from "@/components/hitl-form"
 import { DelegationReport } from "@/components/delegation-report"
 import { StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
@@ -47,6 +49,13 @@ function ReplyBox({ delegationId }: { delegationId: number }) {
   )
 }
 
+/** The structured request the agent is waiting on: the latest thing said, if it carries one. */
+function pendingRequest(entries: ConversationEntry[]): HitlRequestPart | undefined {
+  const latest = entries.at(-1)
+  if (latest?.role !== "agent") return undefined
+  return latest.parts.find((part): part is HitlRequestPart => part.type === "approval_request" || part.type === "question_request" || part.type === "sign_in_request")
+}
+
 /** The chat view of one delegation: what Hermano sent, what the agent did and said, and the outcome it ended with. */
 export function DelegationChatPage() {
   const { id } = useParams()
@@ -57,6 +66,7 @@ export function DelegationChatPage() {
 
   const { delegation, entries, alertName } = data
   const running = delegation.state !== "finished"
+  const request = pendingRequest(entries)
 
   return (
     <div className="mx-auto max-w-3xl">
@@ -74,7 +84,8 @@ export function DelegationChatPage() {
 
       <ConversationView entries={entries} />
 
-      {delegation.state === "awaiting_input" && <ReplyBox delegationId={delegation.id} />}
+      {delegation.state === "awaiting_input" &&
+        (request ? <HitlRequestForm key={request.type + entries.at(-1)?.id} delegationId={delegation.id} request={request} /> : <ReplyBox delegationId={delegation.id} />)}
 
       {running && delegation.state !== "awaiting_input" && (
         <p className="mt-4 text-sm text-muted-foreground">Still running — this updates automatically.</p>

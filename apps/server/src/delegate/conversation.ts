@@ -1,5 +1,5 @@
-import { asc, eq } from "drizzle-orm";
-import type { ConversationEntry, DelegationConversation } from "@hermano/shared";
+import { asc, desc, eq } from "drizzle-orm";
+import type { ConversationEntry, DelegationConversation, HitlRequestPart } from "@hermano/shared";
 import type { A2aHistoryMessage } from "../a2a/client.js";
 import type { DbClient } from "../db/client.js";
 import { toDelegation } from "../alerts/queries.js";
@@ -33,18 +33,26 @@ export function storeTaskHistory(db: DbClient, delegationId: number, history: A2
 }
 
 /**
- * Records a human's reply to the agent, with who sent it. The reply is also an
- * A2A message that the agent echoes back in the task's history under the same
+ * Records a human's response to the agent — a free-text `reply`, or a
+ * `decision` on a structured request — with who sent it. It is also an A2A
+ * message that the agent echoes back in the task's history under the same
  * key, so this wins whichever of the two is stored first.
  */
-export function recordHumanReply(db: DbClient, delegationId: number, messageId: string, text: string, author: string): void {
+export function recordHumanReply(db: DbClient, delegationId: number, messageId: string, text: string, author: string, kind: "reply" | "decision" = "reply"): void {
   db.insert(delegationEntries)
-    .values({ delegationId, key: `message:${messageId}`, kind: "reply", role: "user", author, parts: [{ type: "text", text }], at: new Date() })
+    .values({ delegationId, key: `message:${messageId}`, kind, role: "user", author, parts: [{ type: "text", text }], at: new Date() })
     .onConflictDoUpdate({
       target: [delegationEntries.delegationId, delegationEntries.key],
-      set: { kind: "reply", author, parts: [{ type: "text", text }] },
+      set: { kind, author, parts: [{ type: "text", text }] },
     })
     .run();
+}
+
+/** The human-in-the-loop request the agent is waiting on: the one its latest message carries, unless something was said since (e.g. a decision on it). */
+export function getPendingRequest(db: DbClient, delegationId: number): HitlRequestPart | null {
+  const latest = db.select().from(delegationEntries).where(eq(delegationEntries.delegationId, delegationId)).orderBy(desc(delegationEntries.id)).limit(1).get();
+  const request = latest?.role === "agent" ? latest.parts.find((part): part is HitlRequestPart => part.type === "approval_request" || part.type === "question_request" || part.type === "sign_in_request") : undefined;
+  return request ?? null;
 }
 
 function toConversationEntry(row: DelegationEntryRow): ConversationEntry {

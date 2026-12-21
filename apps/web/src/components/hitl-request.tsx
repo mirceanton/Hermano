@@ -1,0 +1,77 @@
+import type { HitlQuestion, HitlRequestPart, HitlSignIn, HitlTool } from "@hermano/shared"
+import { ExternalLink, KeyRound, ShieldQuestion } from "lucide-react"
+import { Json } from "@/components/json"
+
+/** The link an MCP server asks you to open, with the server that asked. */
+export function SignInLink({ signIn }: { signIn: HitlSignIn }) {
+  return (
+    <div className="flex flex-col gap-1 text-sm">
+      <div>
+        <code>{signIn.server || "An MCP server"}</code> asks you to sign in{signIn.message ? `: ${signIn.message}` : ""}
+      </div>
+      <a href={signIn.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 break-all text-primary underline-offset-4 hover:underline">
+        <ExternalLink className="size-3.5 shrink-0" /> {signIn.url}
+      </a>
+    </div>
+  )
+}
+
+export function ToolCallSummary({ tool }: { tool: HitlTool }) {
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="text-sm font-medium">
+        <code>{tool.name || "unknown tool"}</code>
+      </div>
+      <Json value={tool.args} />
+      {tool.signIn && <SignInLink signIn={tool.signIn} />}
+    </div>
+  )
+}
+
+function QuestionSummary({ question }: { question: HitlQuestion }) {
+  return (
+    <div className="text-sm">
+      {question.question}
+      {question.choices.length > 0 && <span className="text-muted-foreground"> ({question.choices.join(" / ")})</span>}
+    </div>
+  )
+}
+
+/** What an agent asked, as it reads in the conversation (answerable only while it's the latest thing said). */
+export function HitlRequestSummary({ request }: { request: HitlRequestPart }) {
+  switch (request.type) {
+    case "approval_request":
+      return (
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground uppercase">
+            <ShieldQuestion className="size-3" /> Approval needed{request.askedBy ? ` from ${request.askedBy}` : ""}
+          </div>
+          {request.hint && <p className="text-sm text-muted-foreground">{request.hint}</p>}
+          {request.tools.map((tool) => (
+            <ToolCallSummary key={tool.id} tool={tool} />
+          ))}
+        </div>
+      )
+    case "question_request":
+      return (
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground uppercase">
+            <ShieldQuestion className="size-3" /> Question{request.questions.length > 1 ? "s" : ""}
+            {request.askedBy ? ` from ${request.askedBy}` : ""}
+          </div>
+          {request.questions.map((question, i) => (
+            <QuestionSummary key={i} question={question} />
+          ))}
+        </div>
+      )
+    case "sign_in_request":
+      return (
+        <div className="flex flex-col gap-2">
+          <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground uppercase">
+            <KeyRound className="size-3" /> Sign-in needed
+          </div>
+          <SignInLink signIn={request} />
+        </div>
+      )
+  }
+}

@@ -6,6 +6,7 @@ import type {
   AlertListItem,
   AuthMe,
   DelegationConversation,
+  HitlDecision,
   DelegationLogEntry,
   DelegationRule,
   LabelMap,
@@ -77,6 +78,15 @@ export function replyToDelegation(id: number, text: string): Promise<DelegationC
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ text }),
+  })
+}
+
+/** Answers the structured request (tool approval, question, sign-in) an agent is waiting on; returns the updated conversation. */
+export function submitDecision(id: number, decision: HitlDecision): Promise<DelegationConversation> {
+  return request<DelegationConversation>(`/api/delegations/${id}/decision`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(decision),
   })
 }
 

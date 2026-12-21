@@ -14,6 +14,7 @@ import {
   type TaskStore,
 } from "@a2a-js/sdk/server";
 import { agentCardHandler, jsonRpcHandler, UserBuilder } from "@a2a-js/sdk/server/express";
+import { HITL_EXTENSION_URI } from "./hitl.js";
 
 /**
  * How the fake agent handles an incoming message:
@@ -22,14 +23,27 @@ import { agentCardHandler, jsonRpcHandler, UserBuilder } from "@a2a-js/sdk/serve
  * - `already-complete`: answers the send with a task that has already completed;
  * - `run-forever`: keeps working until the task is canceled;
  * - `input-required` / `auth-required`: stops working and asks `question`, waiting for a reply. The reply (a follow-up message on the same task) is handled as `complete`.
+ * - `tool-approval` / `ask-user` / `sign-in`: like Kagent, waits on a human-in-the-loop request (`hitlTools`, `hitlQuestions`, `signIn`) — structured when the call activated the extension, else only its prose (`question`).
  */
-export type FakeAgentBehavior = "complete" | "fail" | "reject" | "already-complete" | "run-forever" | "input-required" | "auth-required";
+export type FakeAgentBehavior =
+  | "complete"
+  | "fail"
+  | "reject"
+  | "already-complete"
+  | "run-forever"
+  | "input-required"
+  | "auth-required"
+  | "tool-approval"
+  | "ask-user"
+  | "sign-in";
 
 export interface FakeA2aServerOptions {
   /** Answer 400 to any request without an `A2A-Version` header, like a strict agent. Default true. */
   requireVersionHeader?: boolean;
   /** When set, requests must carry `Authorization: Bearer <token>`, else 401. */
   token?: string;
+  /** Advertise Kagent's human-in-the-loop extension on the agent card. Default true. */
+  hitl?: boolean;
 }
 
 /** One message the fake agent says while working, as an agent runtime like Kagent would structure it. */
@@ -44,6 +58,8 @@ export interface ReceivedMessage {
   text: string;
   contextId: string;
   taskId: string;
+  /** The human-in-the-loop payload the message carried, if it declared the extension. */
+  hitl?: unknown;
 }
 
 /**
@@ -61,6 +77,14 @@ export class FakeA2aServer {
   reply = "all done";
   /** What `input-required` / `auth-required` ask. */
   question = "Should I restart the database?";
+  /** The tool calls `tool-approval` waits on. */
+  hitlTools: { id: string; name: string; args: unknown; url_elicitation?: { server: string; url: string } }[] = [{ id: "approval-1", name: "restart_pod", args: { pod: "db-0" } }];
+  /** The questions `ask-user` waits on. */
+  hitlQuestions: { question: string; choices: string[]; multiple: boolean }[] = [{ question: "Which environment?", choices: ["staging", "production"], multiple: false }];
+  /** The link `sign-in` waits on. */
+  signIn = { server: "github-mcp", message: "Sign in to GitHub", url: "https://example.com/oauth/start" };
+  /** Answer the next message that carries a human-in-the-loop response with this JSON-RPC error, like an agent that finds the decision invalid. */
+  rejectNextDecision: string | undefined;
   /** Messages the agent says (each its own agent message in the task history) after starting work and before it finishes. */
   steps: FakeStep[] = [];
   /** Never answers `SendMessage` (until stop()), like an agent that ignores returnImmediately and blocks. */
@@ -135,7 +159,11 @@ export class FakeA2aServer {
       supportedInterfaces: [{ url: `${this.baseUrl}/a2a`, protocolBinding: "JSONRPC", tenant: "", protocolVersion: "1.0" }],
       provider: undefined,
       version: "1.0.0",
-      capabilities: { streaming: false, pushNotifications: false, extensions: [] },
+      capabilities: {
+        streaming: false,
+        pushNotifications: false,
+        extensions: this.options.hitl === false ? [] : [{ uri: HITL_EXTENSION_URI, description: "Human approval and user input", required: false, params: undefined }],
+      },
       securitySchemes: {},
       securityRequirements: [],
       defaultInputModes: ["text/plain"],
@@ -158,6 +186,12 @@ export class FakeA2aServer {
     const method: unknown = req.body?.method;
     if (typeof method === "string") {
       this.calls.push({ method, headers: req.headers });
+      if (method === "SendMessage" && this.rejectNextDecision && req.body?.params?.message?.metadata?.[HITL_EXTENSION_URI]) {
+        const message = this.rejectNextDecision;
+        this.rejectNextDecision = undefined;
+        res.json({ jsonrpc: "2.0", id: req.body.id, error: { code: -32602, message } });
+        return;
+      }
       if (method === "SendMessage" && this.hangSend) {
         await new Promise<void>((resolve) => this.releaseHangingSends.push(resolve));
         return;
@@ -179,9 +213,22 @@ export class FakeA2aServer {
     };
   }
 
+  /** The payload of the request a human-in-the-loop behavior waits on, in Kagent's wire format. */
+  private hitlRequest(behavior: "tool-approval" | "ask-user" | "sign-in"): Record<string, unknown> {
+    switch (behavior) {
+      case "tool-approval":
+        return { type: "tool_approval_request", tools: this.hitlTools.map((tool) => ({ call_id: tool.id, ...tool })) };
+      case "ask-user":
+        return { type: "ask_user_request", id: "question-1", questions: this.hitlQuestions };
+      case "sign-in":
+        return { type: "url_elicitation_request", id: "signin-1", ...this.signIn };
+    }
+  }
+
   private async execute(context: RequestContext, bus: ExecutionEventBus): Promise<void> {
     const { taskId, contextId } = context;
-    this.received.push({ text: textOf(context.userMessage), contextId, taskId });
+    const hitl = context.userMessage.extensions.includes(HITL_EXTENSION_URI) ? context.userMessage.metadata?.[HITL_EXTENSION_URI] : undefined;
+    this.received.push({ text: textOf(context.userMessage), contextId, taskId, ...(hitl ? { hitl } : {}) });
 
     if (context.task) {
       // A follow-up message on a task that was waiting: the agent carries on and completes.
@@ -212,6 +259,20 @@ export class FakeA2aServer {
     if (this.behavior === "input-required" || this.behavior === "auth-required") {
       const state = this.behavior === "input-required" ? TaskState.TASK_STATE_INPUT_REQUIRED : TaskState.TASK_STATE_AUTH_REQUIRED;
       bus.publish(AgentEvent.statusUpdate({ taskId, contextId, status: status(state, agentMessage(taskId, contextId, this.question)), metadata: undefined }));
+      bus.finished();
+      return;
+    }
+
+    if (this.behavior === "tool-approval" || this.behavior === "ask-user" || this.behavior === "sign-in") {
+      const request = this.hitlRequest(this.behavior);
+      const asking = agentMessage(taskId, contextId, this.question);
+      // Without the extension active the agent can only ask in prose, which a person can answer only in kind.
+      if (context.context.requestedExtensions?.some((uri) => uri.includes(HITL_EXTENSION_URI))) {
+        asking.metadata = { [HITL_EXTENSION_URI]: request };
+        asking.extensions = [HITL_EXTENSION_URI];
+      }
+      const state = this.behavior === "sign-in" ? TaskState.TASK_STATE_AUTH_REQUIRED : TaskState.TASK_STATE_INPUT_REQUIRED;
+      bus.publish(AgentEvent.statusUpdate({ taskId, contextId, status: status(state, asking), metadata: undefined }));
       bus.finished();
       return;
     }

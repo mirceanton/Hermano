@@ -209,7 +209,7 @@ export const delegationEntries = sqliteTable(
       .references(() => delegations.id, { onDelete: "cascade" }),
     // Identifies the entry within its delegation, so it's stored once.
     key: text("key").notNull(),
-    kind: text("kind", { enum: ["message", "note", "reply"] })
+    kind: text("kind", { enum: ["message", "note", "reply", "decision"] })
       .$type<ConversationEntryKind>()
       .notNull(),
     role: text("role", { enum: ["user", "agent", "system"] })

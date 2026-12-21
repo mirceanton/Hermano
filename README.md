@@ -115,6 +115,15 @@ An agent can stop and ask you something: its task moves to A2A `input-required` 
 - If the alert resolves while the delegation waits, there's nothing left to answer: the task is cancelled and the outcome is `cancelled` ("alert resolved before input was given"). A delegation that is still running isn't affected when its alert resolves.
 - A restart picks up delegations that were waiting, with their original awaiting-input deadline.
 
+#### Kagent human-in-the-loop requests
+
+When an agent's card advertises [Kagent's human-in-the-loop extension](https://github.com/kagent-dev/kagent) (`https://kagent.dev/extensions/hitl/v1`), Hermano activates it (`A2A-Extensions` header) and shows the agent's structured requests instead of plain text. Other agents keep the text reply box.
+
+- **Tool approvals:** every pending tool call is shown with its arguments, with **Approve** / **Reject** (and an optional rejection reason) for each. Nothing can be submitted until every call is decided.
+- **Questions:** each question is shown, with choices where the agent offered them; all must be answered to send.
+- **Sign-in links:** the link is shown with the MCP server that asked, plus **Continue** (you finished at the link) and **Decline**.
+- Decisions go back on the same task in the extension's structured format and record who made them in the conversation. If the agent rejects a decision, its error is shown and the request stays answerable.
+
 ## Message templates
 
 The message Hermano sends to an agent is rendered from a [Mustache](https://mustache.github.io/)-style template with no logic: only `{{variable}}` substitution. The **default template** is edited on the Settings page, starts as the built-in one and can be reset to it at any time. Each delegation rule can **override** it in its edit dialog; an empty override means the default is used. Both editors preview the rendered message against a real alert (the latest one, or any firing alert you pick).

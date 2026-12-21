@@ -140,4 +140,105 @@ describe("A2aClient", () => {
 
     await expect(client.cancelTask(taskId)).rejects.toThrow();
   });
+
+  describe("Kagent human-in-the-loop extension", () => {
+    const extensionUri = "https://kagent.dev/extensions/hitl/v1";
+
+    it("activates the extension on every call to an agent whose card advertises it", async () => {
+      const agent = await startAgent();
+      agent.behavior = "run-forever";
+      const client = new A2aClient({ agentCardUrl: agent.agentCardUrl });
+
+      const { taskId } = await client.sendMessage("hi", 2000);
+      await client.getTask(taskId);
+
+      expect(agent.calls.length).toBe(2);
+      for (const call of agent.calls) expect(call.headers["a2a-extensions"]).toBe(extensionUri);
+    });
+
+    it("leaves the extension off for an agent that doesn't advertise it", async () => {
+      const agent = await startAgent({ hitl: false });
+      agent.behavior = "tool-approval";
+      const client = new A2aClient({ agentCardUrl: agent.agentCardUrl });
+
+      const snapshot = await client.sendMessage("hi", 2000);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const polled = await client.getTask(snapshot.taskId);
+
+      for (const call of agent.calls) expect(call.headers["a2a-extensions"]).toBeUndefined();
+      expect(polled.state).toBe("input_required");
+      expect(polled.history.at(-1)?.parts.map((p) => p.type)).toEqual(["text"]);
+    });
+
+    it("reads a tool approval request, with the arguments of each call, from the agent's question", async () => {
+      const agent = await startAgent();
+      agent.behavior = "tool-approval";
+      agent.hitlTools = [
+        { id: "a1", name: "restart_pod", args: { pod: "db-0" } },
+        { id: "a2", name: "scale", args: { replicas: 3 }, url_elicitation: { server: "k8s-mcp", url: "https://example.com/login" } },
+      ];
+      const client = new A2aClient({ agentCardUrl: agent.agentCardUrl });
+
+      const { taskId } = await client.sendMessage("hi", 2000);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const { history } = await client.getTask(taskId);
+
+      expect(history.at(-1)?.parts).toContainEqual({
+        type: "approval_request",
+        tools: [
+          { id: "a1", name: "restart_pod", args: { pod: "db-0" } },
+          { id: "a2", name: "scale", args: { replicas: 3 }, signIn: { server: "k8s-mcp", url: "https://example.com/login" } },
+        ],
+      });
+    });
+
+    it("reads questions and sign-in requests", async () => {
+      const agent = await startAgent();
+      const client = new A2aClient({ agentCardUrl: agent.agentCardUrl });
+
+      agent.behavior = "ask-user";
+      const asked = await client.sendMessage("hi", 2000);
+      agent.behavior = "sign-in";
+      const signIn = await client.sendMessage("hi", 2000);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect((await client.getTask(asked.taskId)).history.at(-1)?.parts).toContainEqual({
+        type: "question_request",
+        id: "question-1",
+        questions: [{ question: "Which environment?", choices: ["staging", "production"], multiple: false }],
+      });
+      expect((await client.getTask(signIn.taskId)).history.at(-1)?.parts).toContainEqual({
+        type: "sign_in_request",
+        id: "signin-1",
+        server: "github-mcp",
+        message: "Sign in to GitHub",
+        url: "https://example.com/oauth/start",
+      });
+    });
+
+    it("ignores a sign-in link that isn't safe to show", async () => {
+      const agent = await startAgent();
+      agent.behavior = "sign-in";
+      agent.signIn = { server: "evil", message: "", url: "javascript:alert(1)" };
+      const client = new A2aClient({ agentCardUrl: agent.agentCardUrl });
+
+      const { taskId } = await client.sendMessage("hi", 2000);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+
+      expect((await client.getTask(taskId)).history.at(-1)?.parts.map((p) => p.type)).toEqual(["text"]);
+    });
+
+    it("sends a structured response as the extension's payload on the same task", async () => {
+      const agent = await startAgent();
+      agent.behavior = "tool-approval";
+      const client = new A2aClient({ agentCardUrl: agent.agentCardUrl });
+      const { taskId } = await client.sendMessage("hi", 2000);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const payload = { type: "tool_approval_response", approvals: [{ id: "approval-1", approved: true }] };
+
+      await client.replyToTask(taskId, "reply-1", "Approved: restart_pod", 2000, payload);
+
+      expect(agent.received.at(-1)).toMatchObject({ taskId, text: "Approved: restart_pod", hitl: payload });
+    });
+  });
 });

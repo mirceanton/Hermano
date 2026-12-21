@@ -49,6 +49,13 @@ export class NotAwaitingInputError extends Error {
   }
 }
 
+export class NoPendingRequestError extends Error {
+  constructor() {
+    super("the agent isn't waiting on a request to decide");
+    this.name = "NoPendingRequestError";
+  }
+}
+
 /** The agent couldn't be given a reply (unreachable, task unknown, message refused). */
 export class ReplyDeliveryError extends Error {
   constructor(message: string) {
