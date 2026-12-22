@@ -10,6 +10,13 @@ const envSchema = z.object({
   // created or updated at startup and is always the default agent.
   HERMANO_AGENT_URL: z.string().url().optional(),
   HERMANO_AGENT_TOKEN: z.string().min(1).optional(),
+  // Alternative to HERMANO_AGENT_TOKEN: OAuth2 client credentials. The first
+  // three are required together; scope and audience are optional.
+  HERMANO_AGENT_OAUTH_TOKEN_URL: z.string().url().refine((v) => /^https?:\/\//i.test(v), "must be an http(s) URL").optional(),
+  HERMANO_AGENT_OAUTH_CLIENT_ID: z.string().min(1).optional(),
+  HERMANO_AGENT_OAUTH_CLIENT_SECRET: z.string().min(1).optional(),
+  HERMANO_AGENT_OAUTH_SCOPE: z.string().min(1).optional(),
+  HERMANO_AGENT_OAUTH_AUDIENCE: z.string().min(1).optional(),
   // Bearer token agents must present to Hermano's MCP server (/mcp). Can also
   // be set on the Settings page; this env var wins. Unset everywhere, the
   // MCP server rejects every request.
@@ -62,11 +69,14 @@ export interface OidcConfig {
   groupsClaim: string;
 }
 
-/** The agent defined by HERMANO_AGENT_URL / HERMANO_AGENT_TOKEN, which becomes the read-only `default (env)` agent at startup. */
+/** The agent defined by HERMANO_AGENT_URL (and its token or OAuth variables), which becomes the read-only `default (env)` agent at startup. */
 export interface EnvAgentConfig {
   /** URL of the agent card. */
   cardUrl: string;
+  /** Bearer token; never set together with `oauth`. */
   token: string | undefined;
+  /** OAuth2 client credentials, from HERMANO_AGENT_OAUTH_*. */
+  oauth?: { tokenUrl: string; clientId: string; clientSecret: string; scope: string | undefined; audience: string | undefined } | undefined;
 }
 
 export interface DispatchConfig {
@@ -151,6 +161,38 @@ function assertNoRemovedEnvVars(env: NodeJS.ProcessEnv): void {
   throw new Error(`Removed environment variables are still set:\n${lines}`);
 }
 
+function parseEnvAgent(parsed: z.infer<typeof envSchema>): EnvAgentConfig | null {
+  const required = {
+    HERMANO_AGENT_OAUTH_TOKEN_URL: parsed.HERMANO_AGENT_OAUTH_TOKEN_URL,
+    HERMANO_AGENT_OAUTH_CLIENT_ID: parsed.HERMANO_AGENT_OAUTH_CLIENT_ID,
+    HERMANO_AGENT_OAUTH_CLIENT_SECRET: parsed.HERMANO_AGENT_OAUTH_CLIENT_SECRET,
+  };
+  const anyOauth = Object.values(required).some((v) => v != null) || parsed.HERMANO_AGENT_OAUTH_SCOPE != null || parsed.HERMANO_AGENT_OAUTH_AUDIENCE != null;
+  if (anyOauth && parsed.HERMANO_AGENT_TOKEN != null) {
+    throw new Error("Invalid environment configuration:\n  - HERMANO_AGENT_TOKEN cannot be combined with HERMANO_AGENT_OAUTH_*: choose a bearer token or OAuth client credentials");
+  }
+  if (anyOauth) {
+    const missing = Object.entries(required).filter(([, v]) => v == null).map(([name]) => name);
+    if (missing.length > 0) {
+      throw new Error(`Invalid environment configuration:\n  - HERMANO_AGENT_OAUTH_* is incomplete, missing: ${missing.join(", ")}`);
+    }
+  }
+  if (!parsed.HERMANO_AGENT_URL) return null;
+  return {
+    cardUrl: parsed.HERMANO_AGENT_URL,
+    token: parsed.HERMANO_AGENT_TOKEN,
+    ...(anyOauth && {
+      oauth: {
+        tokenUrl: required.HERMANO_AGENT_OAUTH_TOKEN_URL!,
+        clientId: required.HERMANO_AGENT_OAUTH_CLIENT_ID!,
+        clientSecret: required.HERMANO_AGENT_OAUTH_CLIENT_SECRET!,
+        scope: parsed.HERMANO_AGENT_OAUTH_SCOPE,
+        audience: parsed.HERMANO_AGENT_OAUTH_AUDIENCE,
+      },
+    }),
+  };
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   assertNoRemovedEnvVars(env);
   const result = envSchema.safeParse(env);
@@ -182,6 +224,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     );
   }
 
+  const envAgent = parseEnvAgent(parsed);
+
   const oidc: OidcConfig | null = allOidcFieldsSet
     ? {
         issuerUrl: parsed.OIDC_ISSUER_URL!,
@@ -197,7 +241,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     databasePath: parsed.HERMANO_DATABASE_PATH,
     port: parsed.HERMANO_PORT,
     webhookSharedSecret: parsed.HERMANO_WEBHOOK_SHARED_SECRET ?? null,
-    envAgent: parsed.HERMANO_AGENT_URL ? { cardUrl: parsed.HERMANO_AGENT_URL, token: parsed.HERMANO_AGENT_TOKEN } : null,
+    envAgent,
     mcpToken: parsed.HERMANO_MCP_TOKEN ?? null,
     dispatch: {
       dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,

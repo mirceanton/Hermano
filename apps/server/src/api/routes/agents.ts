@@ -9,7 +9,10 @@ import {
   getAgent,
   getEnvAgent,
   listAgents,
+  bearerAuth,
+  headersAuth,
   NO_AUTH,
+  oauthAuth,
   ruleNamesUsingAgent,
   setDefaultAgent,
   updateAgent,
@@ -28,7 +31,16 @@ function toApiAgent(row: AgentRow): Agent {
         ? { type: "bearer", tokenSet: Boolean(row.bearerToken) }
         : row.authType === "headers"
           ? { type: "headers", headerNames: Object.keys(row.headers ?? {}) }
-          : { type: "none" },
+          : row.authType === "oauth"
+            ? {
+                type: "oauth",
+                tokenUrl: row.oauthTokenUrl ?? "",
+                clientId: row.oauthClientId ?? "",
+                secretSet: Boolean(row.oauthClientSecret),
+                scope: row.oauthScope,
+                audience: row.oauthAudience,
+              }
+            : { type: "none" },
     isDefault: row.isDefault,
     isEnv: row.isEnv,
     createdAt: row.createdAt.getTime(),
@@ -53,12 +65,31 @@ const headerNameSchema = z
   .trim()
   .regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/, "header names may only contain letters, digits and the characters !#$%&'*+.^_`|~-");
 
+const tokenUrlSchema = z
+  .string()
+  .trim()
+  .min(1, "a token URL is required")
+  .url("tokenUrl must be a valid URL")
+  .refine((v) => /^https?:\/\//i.test(v), "tokenUrl must be an http(s) URL");
+const optionalTextSchema = z
+  .string()
+  .transform((v) => v.trim())
+  .optional();
+
 const authSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("none") }),
   z.object({ type: z.literal("bearer"), token: secretSchema }),
   z.object({
     type: z.literal("headers"),
     headers: z.array(z.object({ name: headerNameSchema, value: secretSchema })).min(1, "add at least one header"),
+  }),
+  z.object({
+    type: z.literal("oauth"),
+    tokenUrl: tokenUrlSchema,
+    clientId: z.string().trim().min(1, "a client ID is required"),
+    clientSecret: secretSchema,
+    scope: optionalTextSchema,
+    audience: optionalTextSchema,
   }),
 ]);
 
@@ -78,7 +109,13 @@ function resolveAuth(input: AuthInput, current: AgentRow | null): StoredAgentAut
 
   if (input.type === "bearer") {
     const token = input.token || (current?.authType === "bearer" ? current.bearerToken : null);
-    return token ? { authType: "bearer", bearerToken: token, headers: null } : "a bearer token is required";
+    return token ? bearerAuth(token) : "a bearer token is required";
+  }
+
+  if (input.type === "oauth") {
+    const clientSecret = input.clientSecret || (current?.authType === "oauth" ? current.oauthClientSecret : null);
+    if (!clientSecret) return "a client secret is required";
+    return oauthAuth({ tokenUrl: input.tokenUrl, clientId: input.clientId, clientSecret, scope: input.scope, audience: input.audience });
   }
 
   const stored = current?.authType === "headers" ? (current.headers ?? {}) : {};
@@ -88,7 +125,7 @@ function resolveAuth(input: AuthInput, current: AgentRow | null): StoredAgentAut
     if (!resolved) return `a value is required for header ${name}`;
     headers[name] = resolved;
   }
-  return { authType: "headers", bearerToken: null, headers };
+  return headersAuth(headers);
 }
 
 export function registerAgentRoutes(app: FastifyInstance, db: DbClient): void {

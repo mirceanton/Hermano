@@ -12,9 +12,37 @@ export interface StoredAgentAuth {
   authType: AgentAuthType;
   bearerToken: string | null;
   headers: Record<string, string> | null;
+  oauthTokenUrl: string | null;
+  oauthClientId: string | null;
+  oauthClientSecret: string | null;
+  oauthScope: string | null;
+  oauthAudience: string | null;
 }
 
-export const NO_AUTH: StoredAgentAuth = { authType: "none", bearerToken: null, headers: null };
+const NO_OAUTH = { oauthTokenUrl: null, oauthClientId: null, oauthClientSecret: null, oauthScope: null, oauthAudience: null } as const;
+
+export const NO_AUTH: StoredAgentAuth = { authType: "none", bearerToken: null, headers: null, ...NO_OAUTH };
+
+export function bearerAuth(bearerToken: string): StoredAgentAuth {
+  return { authType: "bearer", bearerToken, headers: null, ...NO_OAUTH };
+}
+
+export function headersAuth(headers: Record<string, string>): StoredAgentAuth {
+  return { authType: "headers", bearerToken: null, headers, ...NO_OAUTH };
+}
+
+export function oauthAuth(oauth: { tokenUrl: string; clientId: string; clientSecret: string; scope?: string | null | undefined; audience?: string | null | undefined }): StoredAgentAuth {
+  return {
+    authType: "oauth",
+    bearerToken: null,
+    headers: null,
+    oauthTokenUrl: oauth.tokenUrl,
+    oauthClientId: oauth.clientId,
+    oauthClientSecret: oauth.clientSecret,
+    oauthScope: oauth.scope || null,
+    oauthAudience: oauth.audience || null,
+  };
+}
 
 export function listAgents(db: DbClient): AgentRow[] {
   return db.select().from(agents).orderBy(asc(agents.name)).all();
@@ -131,7 +159,7 @@ export function syncEnvAgent(db: DbClient, env: EnvAgentConfig | null): void {
     if (squatter) tx.update(agents).set({ name: `${ENV_AGENT_NAME} (renamed)` }).where(eq(agents.id, squatter.id)).run();
 
     const now = new Date();
-    const auth: StoredAgentAuth = env.token ? { authType: "bearer", bearerToken: env.token, headers: null } : NO_AUTH;
+    const auth: StoredAgentAuth = env.oauth ? oauthAuth(env.oauth) : env.token ? bearerAuth(env.token) : NO_AUTH;
     tx.update(agents).set({ isDefault: false }).where(and(eq(agents.isDefault, true), ne(agents.isEnv, true))).run();
     if (existing) {
       tx.update(agents)

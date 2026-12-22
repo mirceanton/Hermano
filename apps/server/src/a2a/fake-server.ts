@@ -42,6 +42,8 @@ export interface FakeA2aServerOptions {
   requireVersionHeader?: boolean;
   /** When set, requests must carry `Authorization: Bearer <token>`, else 401. */
   token?: string;
+  /** Decides per request whether its bearer token (undefined when absent) is accepted, else 401: for tokens that change, e.g. issued by a fake token endpoint. */
+  acceptToken?: (bearerToken: string | undefined) => boolean;
   /** Advertise Kagent's human-in-the-loop extension on the agent card. Default true. */
   hitl?: boolean;
   /** The URL the agent card advertises for the JSON-RPC interface, instead of this server's own `/a2a`: an agent whose interface lives on another origin. */
@@ -182,6 +184,10 @@ export class FakeA2aServer {
       return;
     }
     if (this.options.token && req.header("Authorization") !== `Bearer ${this.options.token}`) {
+      res.status(401).json({ error: "unauthorized" });
+      return;
+    }
+    if (this.options.acceptToken && !this.options.acceptToken(req.header("Authorization")?.replace(/^Bearer /, ""))) {
       res.status(401).json({ error: "unauthorized" });
       return;
     }

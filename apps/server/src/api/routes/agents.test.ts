@@ -278,4 +278,48 @@ describe("rule routes with agents", () => {
     const moved = await app.inject({ method: "PATCH", url: `/api/rules/${rule.id}`, payload: { agentId: null } });
     expect(moved.json<DelegationRule>().agentId).toBeNull();
   });
+
+  describe("OAuth client credentials", () => {
+    const oauth = { type: "oauth", tokenUrl: "https://idp.test/token", clientId: "hermano", clientSecret: "oauth-s3cret", scope: " a2a ", audience: "" };
+
+    it("stores the credentials and never echoes the secret", async () => {
+      const { app, db } = buildTestApp();
+      const res = await createAgentVia(app, { name: "gw", cardUrl: "http://gw.test/card.json", auth: oauth });
+
+      expect(res.statusCode).toBe(201);
+      expect(res.json<Agent>().auth).toEqual({ type: "oauth", tokenUrl: "https://idp.test/token", clientId: "hermano", secretSet: true, scope: "a2a", audience: null });
+      expect(res.body).not.toContain("oauth-s3cret");
+      expect((await app.inject({ method: "GET", url: "/api/agents" })).body).not.toContain("oauth-s3cret");
+      expect(db.select().from(agents).get()).toMatchObject({ authType: "oauth", oauthClientSecret: "oauth-s3cret", oauthScope: "a2a", oauthAudience: null });
+    });
+
+    it("validates the required fields", async () => {
+      const { app } = buildTestApp();
+      const post = (auth: Record<string, unknown>) => createAgentVia(app, { name: "gw", cardUrl: "http://gw.test/card.json", auth });
+
+      expect((await post({ ...oauth, tokenUrl: "not a url" })).statusCode).toBe(400);
+      expect((await post({ ...oauth, tokenUrl: "ftp://idp.test/token" })).statusCode).toBe(400);
+      expect((await post({ ...oauth, clientId: " " })).statusCode).toBe(400);
+      const noSecret = await post({ ...oauth, clientSecret: "" });
+      expect(noSecret.statusCode).toBe(400);
+      expect(noSecret.json()).toEqual({ error: "a client secret is required" });
+    });
+
+    it("keeps the stored secret when it is left blank on edit, and drops it when switching type", async () => {
+      const { app, db } = buildTestApp();
+      const agent = await makeAgent(app, "gw", { auth: oauth });
+
+      const kept = await app.inject({ method: "PATCH", url: `/api/agents/${agent.id}`, payload: { auth: { ...oauth, clientSecret: "", clientId: "other" } } });
+      expect(kept.statusCode).toBe(200);
+      expect(kept.json<Agent>().auth).toMatchObject({ type: "oauth", clientId: "other", secretSet: true });
+      expect(db.select().from(agents).get()).toMatchObject({ oauthClientSecret: "oauth-s3cret", oauthClientId: "other" });
+
+      await app.inject({ method: "PATCH", url: `/api/agents/${agent.id}`, payload: { auth: { type: "bearer", token: "t" } } });
+      expect(db.select().from(agents).get()).toMatchObject({ authType: "bearer", oauthClientSecret: null, oauthTokenUrl: null });
+
+      // A blank secret can't be borrowed from a stored one of another auth type.
+      const res = await app.inject({ method: "PATCH", url: `/api/agents/${agent.id}`, payload: { auth: { ...oauth, clientSecret: "" } } });
+      expect(res.statusCode).toBe(400);
+    });
+  });
 });

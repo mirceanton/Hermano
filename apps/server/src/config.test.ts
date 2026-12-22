@@ -227,4 +227,38 @@ describe("loadConfig", () => {
       expect(() => loadConfig({ ...BASE_ENV, HERMANO_HERMES_AGENT_URL: "http://hermes:8642" })).toThrow();
     });
   });
+
+  describe("env agent OAuth", () => {
+    const base = { HERMANO_DATABASE_PATH: ":memory:", HERMANO_AGENT_URL: "http://agent.internal/card.json" };
+    const oauth = {
+      HERMANO_AGENT_OAUTH_TOKEN_URL: "https://idp.example.com/token",
+      HERMANO_AGENT_OAUTH_CLIENT_ID: "hermano",
+      HERMANO_AGENT_OAUTH_CLIENT_SECRET: "shh",
+    };
+
+    it("builds the OAuth config, with optional scope and audience", () => {
+      expect(loadConfig({ ...base, ...oauth, HERMANO_AGENT_OAUTH_SCOPE: "a2a", HERMANO_AGENT_OAUTH_AUDIENCE: "agents" }).envAgent).toEqual({
+        cardUrl: "http://agent.internal/card.json",
+        token: undefined,
+        oauth: { tokenUrl: "https://idp.example.com/token", clientId: "hermano", clientSecret: "shh", scope: "a2a", audience: "agents" },
+      });
+      expect(loadConfig({ ...base, ...oauth }).envAgent?.oauth).toMatchObject({ scope: undefined, audience: undefined });
+    });
+
+    it("refuses a bearer token together with any OAuth variable", () => {
+      expect(() => loadConfig({ ...base, ...oauth, HERMANO_AGENT_TOKEN: "t" })).toThrow(/HERMANO_AGENT_TOKEN cannot be combined with HERMANO_AGENT_OAUTH_/);
+      expect(() => loadConfig({ ...base, HERMANO_AGENT_TOKEN: "t", HERMANO_AGENT_OAUTH_SCOPE: "a2a" })).toThrow(/cannot be combined/);
+    });
+
+    it("names the required variables that are missing", () => {
+      expect(() => loadConfig({ ...base, HERMANO_AGENT_OAUTH_TOKEN_URL: oauth.HERMANO_AGENT_OAUTH_TOKEN_URL })).toThrow(
+        /missing: HERMANO_AGENT_OAUTH_CLIENT_ID, HERMANO_AGENT_OAUTH_CLIENT_SECRET/,
+      );
+      expect(() => loadConfig({ ...base, HERMANO_AGENT_OAUTH_SCOPE: "a2a" })).toThrow(/missing: HERMANO_AGENT_OAUTH_TOKEN_URL, HERMANO_AGENT_OAUTH_CLIENT_ID, HERMANO_AGENT_OAUTH_CLIENT_SECRET/);
+    });
+
+    it("rejects a token URL that is not http(s)", () => {
+      expect(() => loadConfig({ ...base, ...oauth, HERMANO_AGENT_OAUTH_TOKEN_URL: "ftp://idp/token" })).toThrow(/http\(s\)/);
+    });
+  });
 });

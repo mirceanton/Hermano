@@ -28,14 +28,15 @@ export interface RuleSnapshot {
   awaitingInputTimeoutMs?: number;
 }
 
-/** How Hermano authenticates against an agent: not at all, a bearer token, or fixed custom headers. */
-export type AgentAuthType = "none" | "bearer" | "headers";
+/** How Hermano authenticates against an agent: not at all, a bearer token, fixed custom headers, or OAuth2 client credentials. */
+export type AgentAuthType = "none" | "bearer" | "headers" | "oauth";
 
 /** An agent's auth as shown by the API. Secrets are never returned, only whether (or which of) them are set. */
 export type AgentAuth =
   | { type: "none" }
   | { type: "bearer"; tokenSet: boolean }
-  | { type: "headers"; headerNames: string[] };
+  | { type: "headers"; headerNames: string[] }
+  | { type: "oauth"; tokenUrl: string; clientId: string; secretSet: boolean; scope: string | null; audience: string | null };
 
 /**
  * An A2A agent delegations are sent to, identified by the URL of its agent
@@ -62,7 +63,9 @@ export type AgentAuthInput =
   /** `token` may be omitted when editing an agent that already has a bearer token, to keep it. */
   | { type: "bearer"; token?: string }
   /** Each header's `value` may be omitted when editing, to keep the stored value of the header of the same name. */
-  | { type: "headers"; headers: { name: string; value?: string }[] };
+  | { type: "headers"; headers: { name: string; value?: string }[] }
+  /** OAuth2 client credentials. `clientSecret` may be omitted when editing an agent that already uses them, to keep the stored one. Blank `scope` / `audience` mean unset. */
+  | { type: "oauth"; tokenUrl: string; clientId: string; clientSecret?: string; scope?: string; audience?: string };
 
 export interface AgentCreateInput {
   name: string;
