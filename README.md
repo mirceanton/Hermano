@@ -50,7 +50,9 @@ All configuration options are exposed via environment variables — see `apps/se
 | `HERMANO_PUBLIC_URL` | *(unset)* | The externally-reachable origin Hermano is served at, e.g. `https://hermano.example.com`. Used to build links back into the dashboard (Pushover's "View in Hermano" link, OIDC's redirect default). Left unset, those links fall back to `http://127.0.0.1:<port>`, which only works from the server itself |
 | `HERMANO_WEBHOOK_SHARED_SECRET` | *(unset = open)* | Optional bearer-token check on `POST /api/webhook` — Alertmanager can't do OIDC, so this is the only auth available for that endpoint |
 | `HERMANO_AGENT_URL` | *(unset)* | The URL of an A2A agent's agent card, e.g. `http://agent.ai.svc.cluster.local:8080/.well-known/agent-card.json`. Set = a read-only `default (env)` agent is created or updated at startup and is always the default agent. Unset = agents are managed from the Settings page only — see [Agents](#agents) |
-| `HERMANO_AGENT_TOKEN` | *(unset)* | Bearer token sent to the `default (env)` agent, if it requires one |
+| `HERMANO_AGENT_TOKEN` | *(unset)* | Bearer token sent to the `default (env)` agent, if it requires one. Cannot be combined with `HERMANO_AGENT_OAUTH_*` |
+| `HERMANO_AGENT_OAUTH_TOKEN_URL` / `_CLIENT_ID` / `_CLIENT_SECRET` | *(unset)* | OAuth2 client credentials for the `default (env)` agent, as an alternative to `HERMANO_AGENT_TOKEN`. All three must be set together, otherwise startup fails naming the missing ones — see [Agents](#agents) |
+| `HERMANO_AGENT_OAUTH_SCOPE` / `HERMANO_AGENT_OAUTH_AUDIENCE` | *(unset)* | Optional `scope` and `audience` sent in the token request |
 | `HERMANO_MCP_TOKEN` | *(unset)* | Bearer token agents must present to Hermano's MCP server at `/mcp`. While unset (here and on the Settings page), the MCP server rejects every request — see [Reporting outcomes over MCP](#mcp-endpoint-and-token) |
 | `HERMANO_DISPATCH_TIMEOUT_MS` | `1800000` (30m) | How long to poll a dispatched task before giving up and marking it `timed_out` (the agent is also asked to cancel the task) |
 | `HERMANO_AWAITING_INPUT_TIMEOUT_MS` | `86400000` (24h) | How long a delegation may wait for your reply to the agent's question before its task is cancelled and the delegation marked `timed_out` — see [Answering an agent's question](#human-input) |
@@ -95,7 +97,7 @@ An **agent** is an A2A agent that delegations are sent to. Each has:
 
 - a **name**;
 - the URL of its **agent card**, e.g. `http://agent.ai.svc.cluster.local:8080/.well-known/agent-card.json`;
-- **authentication**: none, a bearer token (sent as `Authorization: Bearer <token>`), or custom fixed headers (sent as-is with every request). Secrets are write-only: the dashboard never shows them again once saved.
+- **authentication**: none, a bearer token (sent as `Authorization: Bearer <token>`), custom fixed headers (sent as-is with every request), or **OAuth2 client credentials**: the token URL, client ID, client secret and optional scope and audience (see below). Secrets are write-only: the dashboard never shows them again once saved.
 
 Agents are created, edited and deleted under **Settings → Agents**. Exactly one agent is the **default**. It handles every rule that doesn't pick an agent, and manual *delegate*/*retry* actions from the dashboard. The first agent you add becomes the default; use **Make default** to move it.
 
@@ -110,12 +112,24 @@ When several rules match one alert, **the most specific rule wins** — the one 
 
 ### Defining the default agent with environment variables
 
-Set `HERMANO_AGENT_URL` (and `HERMANO_AGENT_TOKEN`, if the agent needs a bearer token) and Hermano creates or updates an agent named `default (env)` at every startup:
+Set `HERMANO_AGENT_URL` (and `HERMANO_AGENT_TOKEN`, if the agent needs a bearer token, or the `HERMANO_AGENT_OAUTH_*` variables below for OAuth client credentials) and Hermano creates or updates an agent named `default (env)` at every startup:
 
 ```text
 HERMANO_AGENT_URL=http://agent.<namespace>.svc.cluster.local:8080/.well-known/agent-card.json
 HERMANO_AGENT_TOKEN=<bearer token, if the agent requires one>
 ```
+
+For an agent behind a gateway that only accepts short-lived access tokens, use OAuth2 client credentials instead of a static token (setting both is a startup error):
+
+```text
+HERMANO_AGENT_OAUTH_TOKEN_URL=https://idp.example.com/oauth2/token
+HERMANO_AGENT_OAUTH_CLIENT_ID=<client ID>
+HERMANO_AGENT_OAUTH_CLIENT_SECRET=<client secret>
+HERMANO_AGENT_OAUTH_SCOPE=<optional>
+HERMANO_AGENT_OAUTH_AUDIENCE=<optional>
+```
+
+The same fields are available for agents added in the dashboard. Hermano posts a `client_credentials` grant (credentials in the form body) to the token URL, caches the access token until 60 seconds before it expires, shares one request between concurrent calls, and sends it as `Authorization: Bearer` on every call to the agent. If the agent answers `401`, the token is refreshed and the call retried once. The token URL is only used to obtain tokens: the token itself is only ever sent to the agent card's origin. If the token endpoint fails, a dispatch ends as `dispatch_failed` with the endpoint's error (the secret is never included). The identity provider must issue tokens the agent's gateway accepts, so make sure the client is allowed to use client credentials and that the token's `aud`/scope claims match what the gateway expects (set `scope` / `audience` if your provider needs them in the request).
 
 It is read-only in the dashboard and always the default agent, so no other agent can be made the default while it exists. Unsetting `HERMANO_AGENT_URL` removes it again at the next startup (rules that picked it fall back to the default agent).
 

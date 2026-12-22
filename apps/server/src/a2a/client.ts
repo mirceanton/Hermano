@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { ClientFactory, ClientFactoryOptions, DefaultAgentCardResolver, JsonRpcTransportFactory, type Client } from "@a2a-js/sdk/client";
 import { Role, TaskState, type Message, type Part, type Task } from "@a2a-js/sdk";
 import type { ConversationPart } from "@hermano/shared";
+import { oauthProviderFor, type OAuthClientCredentials, type OAuthTokenProvider } from "./oauth.js";
 import { HITL_EXTENSION_HEADER, HITL_EXTENSION_URI, readHitlRequest, type HitlResponse } from "./hitl.js";
 
 /** Bounds fetching the agent card, a one-off request made before anything is sent. */
@@ -71,6 +72,8 @@ export interface A2aClientConfig {
   agentCardUrl: string;
   /** Fixed headers (e.g. `Authorization`) sent on every request to the agent. */
   headers?: Record<string, string> | undefined;
+  /** OAuth2 client credentials: a bearer access token is fetched from the token endpoint and sent on every request (and refreshed once on a 401). */
+  oauth?: OAuthClientCredentials | undefined;
 }
 
 /** The subset of A2aClient the delegation logic depends on — lets tests substitute a fake. */
@@ -94,6 +97,7 @@ export interface A2aClientLike {
 export class A2aClient implements A2aClientLike {
   private readonly agentCardUrl: string;
   private readonly headers: Record<string, string>;
+  private readonly oauth: OAuthTokenProvider | undefined;
   private sdkClient: Promise<Client> | undefined;
   /** Whether the agent's card advertises Kagent's human-in-the-loop extension, which is then activated on every call. Known once the card is resolved. */
   private hitlEnabled = false;
@@ -101,6 +105,7 @@ export class A2aClient implements A2aClientLike {
   constructor(config: A2aClientConfig) {
     this.agentCardUrl = config.agentCardUrl;
     this.headers = config.headers ?? {};
+    this.oauth = config.oauth ? oauthProviderFor(config.oauth) : undefined;
   }
 
   /**
@@ -111,6 +116,7 @@ export class A2aClient implements A2aClientLike {
   private authenticatedFetch(): typeof fetch {
     const fixedHeaders = this.headers;
     const cardOrigin = new URL(this.agentCardUrl).origin;
+    const oauth = this.oauth;
     return async (input, init) => {
       let url = input instanceof Request ? input.url : String(input);
       let method = init?.method ?? (input instanceof Request ? input.method : "GET");
@@ -120,12 +126,28 @@ export class A2aClient implements A2aClientLike {
       // The extension has to be active on the call that makes the agent ask: a request made without it is only prose, which can't be answered in kind.
       if (this.hitlEnabled) base.set(HITL_EXTENSION_HEADER, HITL_EXTENSION_URI);
 
+      // A rejected token is retried once with a fresh one, which needs the body to be sendable twice.
+      if (oauth && body != null && typeof body !== "string") body = await new Response(body).arrayBuffer();
+      let refreshed = false;
+
       for (let hop = 0; ; hop++) {
         const headers = new Headers(base);
+        let sentToken: string | undefined;
         if (new URL(url).origin === cardOrigin) {
           for (const [name, value] of Object.entries(fixedHeaders)) headers.set(name, value);
+          if (oauth) {
+            sentToken = await oauth.getToken();
+            headers.set("Authorization", `Bearer ${sentToken}`);
+          }
         }
         const response = await fetch(url, { ...init, method, body, headers, redirect: "manual", ...(body ? { duplex: "half" } : {}) } as RequestInit);
+        if (response.status === 401 && oauth && sentToken !== undefined && !refreshed) {
+          refreshed = true;
+          oauth.invalidate(sentToken);
+          await response.body?.cancel();
+          hop--;
+          continue;
+        }
         const location = response.status >= 300 && response.status < 400 ? response.headers.get("location") : null;
         if (!location) return response;
         if (hop >= MAX_REDIRECTS) throw new Error(`too many redirects fetching ${url}`);

@@ -4,6 +4,7 @@ import { createTestDb } from "../db/test-helpers.js";
 import { createRule } from "../rules/queries.js";
 import {
   agentNameExists,
+  bearerAuth,
   createAgent,
   deleteAgent,
   ENV_AGENT_NAME,
@@ -25,13 +26,13 @@ describe("agent CRUD", () => {
   it("lists agents alphabetically by name", () => {
     const db = createTestDb();
     newAgent(db, "sre-bot");
-    createAgent(db, { name: "db-bot", cardUrl: "http://db.test", authType: "bearer", bearerToken: "k", headers: null });
+    createAgent(db, { name: "db-bot", cardUrl: "http://db.test", ...bearerAuth("k") });
     expect(listAgents(db).map((a) => a.name)).toEqual(["db-bot", "sre-bot"]);
   });
 
   it("updates only the supplied fields", () => {
     const db = createTestDb();
-    const agent = createAgent(db, { name: "sre-bot", cardUrl: "http://sre.test", authType: "bearer", bearerToken: "secret", headers: null });
+    const agent = createAgent(db, { name: "sre-bot", cardUrl: "http://sre.test", ...bearerAuth("secret") });
 
     updateAgent(db, agent.id, { cardUrl: "http://sre-2.test" });
     expect(getAgent(db, agent.id)).toMatchObject({ name: "sre-bot", cardUrl: "http://sre-2.test", authType: "bearer", bearerToken: "secret" });
@@ -166,6 +167,25 @@ describe("syncEnvAgent", () => {
     const db = createTestDb();
     syncEnvAgent(db, { cardUrl: ENV.cardUrl, token: undefined });
     expect(getDefaultAgent(db)).toMatchObject({ authType: "none", bearerToken: null });
+  });
+
+  it("uses OAuth client credentials when the env defines them", () => {
+    const db = createTestDb();
+    const oauth = { tokenUrl: "http://idp.test/token", clientId: "hermano", clientSecret: "shh", scope: "a2a", audience: undefined };
+    syncEnvAgent(db, { cardUrl: ENV.cardUrl, token: undefined, oauth });
+    expect(getDefaultAgent(db)).toMatchObject({
+      authType: "oauth",
+      bearerToken: null,
+      oauthTokenUrl: "http://idp.test/token",
+      oauthClientId: "hermano",
+      oauthClientSecret: "shh",
+      oauthScope: "a2a",
+      oauthAudience: null,
+    });
+
+    // Going back to a bearer token clears the OAuth columns.
+    syncEnvAgent(db, ENV);
+    expect(getDefaultAgent(db)).toMatchObject({ authType: "bearer", bearerToken: "env-token", oauthTokenUrl: null, oauthClientSecret: null });
   });
 
   it("updates the same agent in place on the next startup", () => {

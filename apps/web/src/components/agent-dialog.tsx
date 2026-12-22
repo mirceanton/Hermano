@@ -21,7 +21,7 @@ interface HeaderRow {
   value: string
 }
 
-/** Create/edit dialog for an agent: a name, an agent card URL and how to authenticate (none, a bearer token, or fixed headers). */
+/** Create/edit dialog for an agent: a name, an agent card URL and how to authenticate (none, a bearer token, fixed headers, or OAuth client credentials). */
 export function AgentDialog({ open, onOpenChange, agent }: AgentDialogProps) {
   const isEdit = agent != null
   const [name, setName] = useState(agent?.name ?? "")
@@ -31,6 +31,12 @@ export function AgentDialog({ open, onOpenChange, agent }: AgentDialogProps) {
   const [headers, setHeaders] = useState<HeaderRow[]>(
     agent?.auth.type === "headers" ? agent.auth.headerNames.map((headerName) => ({ name: headerName, value: "" })) : [{ name: "", value: "" }],
   )
+  const storedOauth = agent?.auth.type === "oauth" ? agent.auth : undefined
+  const [tokenUrl, setTokenUrl] = useState(storedOauth?.tokenUrl ?? "")
+  const [clientId, setClientId] = useState(storedOauth?.clientId ?? "")
+  const [clientSecret, setClientSecret] = useState("")
+  const [scope, setScope] = useState(storedOauth?.scope ?? "")
+  const [audience, setAudience] = useState(storedOauth?.audience ?? "")
   const [error, setError] = useState<string | null>(null)
 
   const createAgent = useCreateAgent()
@@ -48,6 +54,16 @@ export function AgentDialog({ open, onOpenChange, agent }: AgentDialogProps) {
         headers: headers
           .filter((h) => h.name.trim() !== "")
           .map((h) => ({ name: h.name.trim(), ...(h.value && { value: h.value }) })),
+      }
+    }
+    if (authType === "oauth") {
+      return {
+        type: "oauth",
+        tokenUrl: tokenUrl.trim(),
+        clientId: clientId.trim(),
+        ...(clientSecret && { clientSecret }),
+        scope: scope.trim(),
+        audience: audience.trim(),
       }
     }
     return { type: "none" }
@@ -70,6 +86,20 @@ export function AgentDialog({ open, onOpenChange, agent }: AgentDialogProps) {
     if (authType === "bearer" && !token && storedAuthType !== "bearer") {
       setError("A bearer token is required.")
       return
+    }
+    if (authType === "oauth") {
+      if (!tokenUrl.trim()) {
+        setError("A token URL is required.")
+        return
+      }
+      if (!clientId.trim()) {
+        setError("A client ID is required.")
+        return
+      }
+      if (!clientSecret && storedAuthType !== "oauth") {
+        setError("A client secret is required.")
+        return
+      }
     }
 
     const auth = buildAuth()
@@ -127,6 +157,7 @@ export function AgentDialog({ open, onOpenChange, agent }: AgentDialogProps) {
               <option value="none">None</option>
               <option value="bearer">Bearer token</option>
               <option value="headers">Custom headers</option>
+              <option value="oauth">OAuth client credentials</option>
             </select>
           </div>
 
@@ -185,6 +216,60 @@ export function AgentDialog({ open, onOpenChange, agent }: AgentDialogProps) {
                 </Button>
               </div>
               <p className="text-xs text-muted-foreground">Sent with every request to this agent only. Values are never shown again once saved.</p>
+            </div>
+          )}
+
+          {authType === "oauth" && (
+            <div className="flex flex-col gap-3">
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="agent-oauth-token-url" className="text-sm font-medium">
+                  Token URL
+                </label>
+                <Input
+                  id="agent-oauth-token-url"
+                  type="url"
+                  value={tokenUrl}
+                  onChange={(e) => setTokenUrl(e.target.value)}
+                  placeholder="https://idp.example.com/oauth2/token"
+                />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="agent-oauth-client-id" className="text-sm font-medium">
+                  Client ID
+                </label>
+                <Input id="agent-oauth-client-id" autoComplete="off" value={clientId} onChange={(e) => setClientId(e.target.value)} />
+              </div>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="agent-oauth-client-secret" className="text-sm font-medium">
+                  Client secret
+                </label>
+                <Input
+                  id="agent-oauth-client-secret"
+                  type="password"
+                  autoComplete="off"
+                  value={clientSecret}
+                  onChange={(e) => setClientSecret(e.target.value)}
+                  placeholder={storedAuthType === "oauth" ? "•••••••• (configured — leave blank to keep)" : "Not set"}
+                />
+              </div>
+              <div className="flex gap-2">
+                <div className="flex flex-1 flex-col gap-1.5">
+                  <label htmlFor="agent-oauth-scope" className="text-sm font-medium">
+                    Scope <span className="font-normal text-muted-foreground">(optional)</span>
+                  </label>
+                  <Input id="agent-oauth-scope" value={scope} onChange={(e) => setScope(e.target.value)} />
+                </div>
+                <div className="flex flex-1 flex-col gap-1.5">
+                  <label htmlFor="agent-oauth-audience" className="text-sm font-medium">
+                    Audience <span className="font-normal text-muted-foreground">(optional)</span>
+                  </label>
+                  <Input id="agent-oauth-audience" value={audience} onChange={(e) => setAudience(e.target.value)} />
+                </div>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                Hermano fetches a short-lived access token from the token URL (client credentials grant) and sends it as{" "}
+                <code className="rounded bg-muted px-1 py-0.5">Authorization: Bearer</code> to this agent only.
+              </p>
             </div>
           )}
 

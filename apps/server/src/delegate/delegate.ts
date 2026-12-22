@@ -103,7 +103,11 @@ function clientForAgent(agent: AgentRow): A2aClient {
       : agent.authType === "headers"
         ? (agent.headers ?? {})
         : {};
-  return new A2aClient({ agentCardUrl: agent.cardUrl, headers });
+  const oauth =
+    agent.authType === "oauth" && agent.oauthTokenUrl && agent.oauthClientId && agent.oauthClientSecret
+      ? { tokenUrl: agent.oauthTokenUrl, clientId: agent.oauthClientId, clientSecret: agent.oauthClientSecret, scope: agent.oauthScope, audience: agent.oauthAudience }
+      : undefined;
+  return new A2aClient({ agentCardUrl: agent.cardUrl, headers, oauth });
 }
 
 /** Why a delegation has no agent to talk to, for the dispatch_failed summary. */

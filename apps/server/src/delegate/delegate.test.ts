@@ -4,11 +4,12 @@ import { createTestDb } from "../db/test-helpers.js";
 import type { DelegationOutcome, HitlDecision } from "@hermano/shared";
 import { A2aClient, type A2aClientLike } from "../a2a/client.js";
 import { FakeA2aServer, type FakeA2aServerOptions } from "../a2a/fake-server.js";
+import { FakeTokenEndpoint } from "../a2a/fake-token-endpoint.js";
 import { loadConfig } from "../config.js";
 import { alerts, delegations, type AlertRow } from "../db/schema.js";
 import { createRule } from "../rules/queries.js";
 import { updateSettingsRow } from "../settings/queries.js";
-import { createAgent, deleteAgent, NO_AUTH, type StoredAgentAuth } from "../agents/queries.js";
+import { bearerAuth, createAgent, deleteAgent, headersAuth, NO_AUTH, oauthAuth, type StoredAgentAuth } from "../agents/queries.js";
 import {
   approveAllRemaining,
   cancelAwaitingForResolvedAlerts,
@@ -569,9 +570,9 @@ describe("agent-aware dispatch", () => {
     const dbBot = await startAgent();
     const custom = await startAgent();
     const db = createTestDb();
-    const sreAgent = addAgent(db, "sre-bot", sre, { authType: "bearer", bearerToken: "sre-key", headers: null });
+    const sreAgent = addAgent(db, "sre-bot", sre, bearerAuth("sre-key"));
     const dbAgent = addAgent(db, "db-bot", dbBot);
-    const customAgent = addAgent(db, "custom", custom, { authType: "headers", bearerToken: null, headers: { "X-Api-Key": "k-1" } });
+    const customAgent = addAgent(db, "custom", custom, headersAuth({ "X-Api-Key": "k-1" }));
     const a = createRoutedAlert(db, "fp-sre", sreAgent);
     const b = createRoutedAlert(db, "fp-db", dbAgent);
     const c = createRoutedAlert(db, "fp-custom", customAgent);
@@ -587,6 +588,48 @@ describe("agent-aware dispatch", () => {
     expect(headerOf(dbBot, "authorization")).toBeUndefined();
     expect(headerOf(custom, "x-api-key")).toBe("k-1");
     expect(headerOf(custom, "authorization")).toBeUndefined();
+  });
+
+  describe("OAuth client-credentials agents", () => {
+    const tokenEndpoints: FakeTokenEndpoint[] = [];
+    afterEach(async () => {
+      await Promise.all(tokenEndpoints.splice(0).map((t) => t.stop()));
+    });
+    async function oauthAgent(db: Db, server: FakeA2aServer, tokens: FakeTokenEndpoint, clientId: string) {
+      tokenEndpoints.push(tokens);
+      return addAgent(db, clientId, server, oauthAuth({ tokenUrl: tokens.url, clientId, clientSecret: "delegate-s3cret", scope: "a2a" }));
+    }
+
+    it("dispatches with a token fetched from the token endpoint", async () => {
+      const tokens = await new FakeTokenEndpoint().start();
+      const server = await startAgent({ acceptToken: (t) => t != null && tokens.issued.includes(t) });
+      const db = createTestDb();
+      const agent = await oauthAgent(db, server, tokens, "client-ok");
+      const alert = createRoutedAlert(db, "fp-oauth", agent);
+
+      dispatchWithEffectiveConfig(db, loadConfig({ ...BASE_ENV, ...fast() }), [alert]);
+      await waitForOutcome(db, alert.id, "unreported");
+
+      expect(headerOf(server, "authorization")).toBe("Bearer token-1");
+      expect(tokens.requests.every((r) => r.form.get("client_id") === "client-ok")).toBe(true);
+    });
+
+    it("ends as dispatch_failed with the token endpoint's reason, never the secret", async () => {
+      const tokens = await new FakeTokenEndpoint().start();
+      tokens.failure = { status: 401, body: { error: "invalid_client" } };
+      const server = await startAgent();
+      const db = createTestDb();
+      const agent = await oauthAgent(db, server, tokens, "client-bad");
+      const alert = createRoutedAlert(db, "fp-oauth-bad", agent);
+
+      dispatchWithEffectiveConfig(db, loadConfig({ ...BASE_ENV, ...fast() }), [alert]);
+
+      const latest = await waitForOutcome(db, alert.id, "dispatch_failed");
+      expect(latest.summary).toContain("OAuth token endpoint");
+      expect(latest.summary).toContain("invalid_client");
+      expect(JSON.stringify(latest)).not.toContain("delegate-s3cret");
+      expect(server.received).toEqual([]);
+    });
   });
 
   it("ends as dispatch_failed, 'no default agent configured', when the delegation has no agent", async () => {

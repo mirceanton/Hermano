@@ -67,7 +67,7 @@ export const alertTriggers = sqliteTable(
  * how to authenticate against it. Exactly one agent is the default (enforced
  * by the partial unique index below) and is what rules without an agent, and
  * manual delegations, use. The "default (env)" agent mirrors
- * HERMANO_AGENT_URL / HERMANO_AGENT_TOKEN: it is rewritten at every startup
+ * HERMANO_AGENT_URL / HERMANO_AGENT_TOKEN / HERMANO_AGENT_OAUTH_*: it is rewritten at every startup
  * (see agents/queries.ts), read-only in the UI and always the default.
  */
 export const agents = sqliteTable(
@@ -76,13 +76,19 @@ export const agents = sqliteTable(
     id: integer("id").primaryKey({ autoIncrement: true }),
     name: text("name").notNull().unique(),
     cardUrl: text("card_url").notNull(),
-    authType: text("auth_type", { enum: ["none", "bearer", "headers"] })
+    authType: text("auth_type", { enum: ["none", "bearer", "headers", "oauth"] })
       .$type<AgentAuthType>()
       .notNull()
       .default("none"),
     // Only meaningful for authType "bearer" / "headers" respectively.
     bearerToken: text("bearer_token"),
     headers: text("headers", { mode: "json" }).$type<Record<string, string>>(),
+    // Only meaningful for authType "oauth" (client credentials); scope and audience are optional.
+    oauthTokenUrl: text("oauth_token_url"),
+    oauthClientId: text("oauth_client_id"),
+    oauthClientSecret: text("oauth_client_secret"),
+    oauthScope: text("oauth_scope"),
+    oauthAudience: text("oauth_audience"),
     isDefault: integer("is_default", { mode: "boolean" }).notNull().default(false),
     isEnv: integer("is_env", { mode: "boolean" }).notNull().default(false),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),

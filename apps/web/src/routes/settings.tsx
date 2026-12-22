@@ -262,6 +262,7 @@ function DispatchSection({ agent }: { agent: SettingsResponse["agent"] }) {
 function authSummary(auth: Agent["auth"]): string {
   if (auth.type === "bearer") return "Bearer token"
   if (auth.type === "headers") return `Headers: ${auth.headerNames.join(", ")}`
+  if (auth.type === "oauth") return `OAuth client credentials (${auth.clientId})`
   return "None"
 }
 
