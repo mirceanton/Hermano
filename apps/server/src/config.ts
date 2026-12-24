@@ -52,7 +52,18 @@ const envSchema = z.object({
   // http://127.0.0.1:<port> and therefore unusable from anywhere but the
   // server itself.
   HERMANO_PUBLIC_URL: z.string().url().optional(),
+  // Origins of the pages that may show Hermano in a frame, besides its own.
+  HERMANO_FRAME_ANCESTORS: z
+    .string()
+    .transform((value) => value.split(/[\s,]+/).filter(Boolean).map((origin) => origin.replace(/\/$/, "")))
+    .refine((origins) => origins.length > 0 && origins.every(isOrigin), "must be a list of origins such as https://dashboard.example.com, separated by spaces")
+    .default([]),
 });
+
+/** Strict, as it becomes part of a header: nothing but a scheme, a host name and a port. */
+function isOrigin(value: string): boolean {
+  return /^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(value) && URL.canParse(value);
+}
 
 export interface OidcConfig {
   issuerUrl: string;
@@ -134,6 +145,8 @@ export type Config = {
   /** The externally-reachable origin used to build dashboard links (see HERMANO_PUBLIC_URL). Falls back to webBaseUrl when unset. */
   publicUrl: string;
   staticWebDir: string | null;
+  /** Origins of other pages that may show Hermano in a frame. */
+  frameAncestors: string[];
   /** null means single-user mode: no auth middleware is mounted at all. */
   oidc: OidcConfig | null;
   sessionSecret: string | null;
@@ -232,6 +245,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     webBaseUrl,
     publicUrl,
     staticWebDir: parsed.STATIC_WEB_DIR ?? null,
+    frameAncestors: parsed.HERMANO_FRAME_ANCESTORS,
     oidc,
     sessionSecret: parsed.SESSION_SECRET ?? null,
     envLocks: {

@@ -4,7 +4,9 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { CallToolResultSchema, ErrorCode, ListToolsResultSchema, McpError, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { oauthProviderFor } from "./oauth.js";
 import { patientFetch } from "../lib/patient-fetch.js";
-import { mapStrings, type McpServerAuth, type McpServerConfig } from "../profiles/config.js";
+import type { OmittedTool } from "@hermano/shared";
+import { mayBeCredential, type McpServerAuth, type McpServerConfig } from "../profiles/config.js";
+import { redactTool } from "./redact-tool.js";
 
 /** Bounds telling a server that its session is over, which nothing waits for. */
 const TERMINATE_TIMEOUT_MS = 2_000;
@@ -38,6 +40,8 @@ export interface McpClientOptions {
   timeoutMs: number;
   /** Removes configured secrets from any text the server sends (ProfilesConfig.redact). */
   redact: (text: string) => string;
+  /** The same for the names of tools and parameters (ProfilesConfig.redactName). */
+  redactName: (text: string) => string;
   /** Gives up connecting; its reason is thrown. It has no effect once connected. */
   signal?: AbortSignal;
 }
@@ -46,8 +50,10 @@ type Fetch = (url: string | URL, init?: RequestInit) => Promise<Response>;
 
 /** A session with an MCP server. Everything it returns or throws has been stripped of credentials. */
 export interface McpConnection {
-  /** The tools the server offered when the session started. */
+  /** The tools the server offered when the session started, apart from the omitted ones. */
   tools: Tool[];
+  /** Tools that can't be used because a name contains a credential. */
+  omittedTools: OmittedTool[];
   /**
    * Calls a tool and returns its result as text. A failure, whether reported by the tool or in
    * reaching it, is thrown as an McpServerError; when `signal` aborts, its reason is thrown and the server is told to stop.
@@ -58,14 +64,14 @@ export interface McpConnection {
 }
 
 /** Connects to an MCP server, lists its tools and disconnects. Throws an McpServerError if any of that fails. */
-export async function listMcpTools(server: McpServerConfig, options: McpClientOptions): Promise<Tool[]> {
+export async function listMcpTools(server: McpServerConfig, options: McpClientOptions): Promise<Pick<McpConnection, "tools" | "omittedTools">> {
   const connection = await connectMcpServer(server, options);
   void connection.close();
-  return connection.tools;
+  return { tools: connection.tools, omittedTools: connection.omittedTools };
 }
 
 /** Starts a session with an MCP server and lists its tools. Throws an McpServerError if that fails. */
-export async function connectMcpServer(server: McpServerConfig, { timeoutMs, redact, signal: connectSignal }: McpClientOptions): Promise<McpConnection> {
+export async function connectMcpServer(server: McpServerConfig, { timeoutMs, redact, redactName, signal: connectSignal }: McpClientOptions): Promise<McpConnection> {
   connectSignal?.throwIfAborted();
   const sentTokens = new Set<string>();
   const client = new Client({ name: "hermano", version: "1.0.0" });
@@ -75,7 +81,9 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
     ...(server.auth.type === "headers" && { requestInit: { headers: server.auth.headers } }),
     fetch: cancellableFetch(server.auth.type === "oauth" ? oauthFetch(server.auth, sentTokens) : trackedFetch),
   });
-  const clean = (text: string) => [...sentTokens].reduce((result, token) => result.replaceAll(token, "[redacted]"), redact(text));
+  const withoutTokens = (text: string, tokens: string[]) => tokens.reduce((result, token) => result.replaceAll(token, "[redacted]"), text);
+  const clean = (text: string) => withoutTokens(redact(text), [...sentTokens]);
+  const cleanName = (name: string) => withoutTokens(redactName(name), [...sentTokens].filter((token) => mayBeCredential(token)));
   const toError = (err: unknown, maxLength: number) => new McpServerError(clean(describeError(err)).slice(0, maxLength));
   const toCallError = (err: unknown, { mayHaveArrived }: CallInProgress) => {
     const { message } = toError(err, MAX_TOOL_ERROR_LENGTH);
@@ -96,9 +104,14 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
     timer = setTimeout(() => reject(new McpServerError(`the server did not answer within ${timeoutMs / 1000}s`)), timeoutMs);
     connectSignal?.addEventListener("abort", abandon = () => reject(connectSignal.reason));
   });
-  let tools: Tool[];
+  const tools: Tool[] = [];
+  const omittedTools: OmittedTool[] = [];
   try {
-    tools = withoutCredentials(await Promise.race([connectAndList(client, transport), deadline]), server.name, clean);
+    for (const tool of await Promise.race([connectAndList(client, transport), deadline])) {
+      const result = redactTool(tool, { text: clean, name: cleanName });
+      if ("tool" in result) tools.push(result.tool);
+      else omittedTools.push(result.omitted);
+    }
   } catch (err) {
     void disconnect(client, transport);
     connectSignal?.throwIfAborted();
@@ -107,6 +120,7 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
     clearTimeout(timer);
     connectSignal?.removeEventListener("abort", abandon);
   }
+  for (const omitted of omittedTools) warnAboutOmitted(server.name, omitted);
   // The SDK only says like this that it has given up on resuming a response.
   client.onerror = (err) => {
     if (err.message.startsWith("Maximum reconnection attempts")) callInProgress.getStore()?.onResponseEnded();
@@ -114,6 +128,7 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
 
   return {
     tools,
+    omittedTools,
     async callTool(name, args, signal) {
       signal.throwIfAborted();
       // Also aborted once the call has ended some other way, e.g. timed out: it must not reach the server after that either.
@@ -269,25 +284,11 @@ async function connectAndList(client: Client, transport: StreamableHTTPClientTra
 /** Warnings about tools that were given already. Servers are connected to again and again. */
 const warned = new Set<string>();
 
-/**
- * The tools with credentials removed from their descriptions and schemas. One with a credential in its name,
- * or in that of a parameter, is left out: under a changed name it couldn't be called.
- */
-function withoutCredentials(tools: Tool[], server: string, clean: (text: string) => string): Tool[] {
-  return tools.flatMap((tool) => {
-    let parameterChanged = false;
-    const cleaned = mapStrings(tool, (value, _path, kind) => {
-      const text = clean(value);
-      if (kind === "key" && text !== value) parameterChanged = true;
-      return text;
-    }) as Tool;
-    if (cleaned.name === tool.name && !parameterChanged) return [cleaned];
-    const where = cleaned.name === tool.name ? "the name of one of its parameters" : "its name";
-    const warning = `mcp: left out the tool "${cleaned.name}" of MCP server "${server}", as ${where} contains a configured credential`;
-    if (!warned.has(warning)) console.warn(warning);
-    warned.add(warning);
-    return [];
-  });
+function warnAboutOmitted(server: string, { name, reason }: OmittedTool): void {
+  const where = reason === "name" ? "its name" : "the name of one of its parameters";
+  const warning = `mcp: left out the tool "${name}" of MCP server "${server}", as ${where} contains a configured credential`;
+  if (!warned.has(warning)) console.warn(warning);
+  warned.add(warning);
 }
 
 /** A tool result as text. Content a model can't read as text is only named. */

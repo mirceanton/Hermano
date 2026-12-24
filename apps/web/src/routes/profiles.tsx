@@ -68,7 +68,8 @@ function McpServerSection({ server, profile }: { server: McpServerSummary; profi
   const checking = !problem && data?.status !== "reachable"
   const tools = data?.status === "reachable" ? data.tools : undefined
   const exceptions = profile?.mcpServers.find((s) => s.name === server.name)?.toolPolicies ?? {}
-  const unmatched = tools ? Object.keys(exceptions).filter((name) => !tools.some((tool) => tool.name === name)) : []
+  const omitted = data?.status === "reachable" ? data.omittedTools : []
+  const unmatched = tools ? Object.keys(exceptions).filter((name) => ![...tools, ...omitted].some((tool) => tool.name === name)) : []
 
   return (
     <section className="flex flex-col gap-2" aria-label={`MCP server ${server.name}`}>
@@ -95,10 +96,16 @@ function McpServerSection({ server, profile }: { server: McpServerSummary; profi
       </div>
       {checking && <Skeleton className="h-10" />}
       {problem && <p className="text-sm break-words text-destructive">{problem}</p>}
-      {tools && <ToolTable tools={tools} profile={profile} />}
+      {tools && (tools.length > 0 || omitted.length === 0) && <ToolTable tools={tools} profile={profile} />}
+      {omitted.length > 0 && (
+        <p className="text-sm break-words text-destructive">
+          {omitted.length === 1 ? "1 tool can't be used" : `${omitted.length} tools can't be used`}, because a name contains a configured credential:{" "}
+          {omitted.map(({ name, reason }) => (reason === "name" ? name : `${name} (in a parameter's name)`)).join(", ")}
+        </p>
+      )}
       {unmatched.length > 0 && (
         <p className="text-sm text-destructive">
-          The config file sets a policy for tools this server doesn't have: {unmatched.join(", ")}
+          The config file sets a policy for tools this server doesn't have{omitted.length > 0 && ", or that can't be used"}: {unmatched.join(", ")}
         </p>
       )}
     </section>

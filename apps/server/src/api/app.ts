@@ -40,7 +40,7 @@ export function buildApp(db: DbClient, config: Config): FastifyInstance {
   registerMessageTemplateRoutes(app, db, config);
 
   if (config.staticWebDir) {
-    registerStaticSpa(app, config.staticWebDir);
+    registerStaticSpa(app, config.staticWebDir, config.frameAncestors);
   }
 
   return app;

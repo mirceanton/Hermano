@@ -109,7 +109,14 @@ describe("profile routes", () => {
         { name: "pods_exec", description: "", readOnly: false, policies: { sre: "deny", trusting: "allow" } },
         { name: "constructor", description: "", readOnly: false, policies: { sre: "ask", trusting: "allow" } },
       ],
+      omittedTools: [],
     });
+  });
+
+  it("says which tools were left out because of a credential in a name", async () => {
+    const server = await startMcp({ tools: [{ name: "exec_mcp-secret-value-1", inputSchema: { type: "object" } }] });
+    const { app } = buildTestApp(configFor(server.url), { ...ENV, MCP_TOKEN: "mcp-secret-value-1" });
+    expect(await settledStatus(app, "kubernetes")).toEqual({ status: "reachable", tools: [], omittedTools: [{ name: "exec_${MCP_TOKEN}", reason: "name" }] });
   });
 
   it("answers at once while servers hang, and then shows why they are unreachable", async () => {

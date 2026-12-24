@@ -31,9 +31,9 @@ async function startTokens(): Promise<FakeTokenEndpoint> {
 }
 
 /** Lists a server's tools the way the app does: from its entry in the config file. */
-function listTools(url: string, auth = "", env: Record<string, string> = {}, timeoutMs = 5000) {
+async function listTools(url: string, auth = "", env: Record<string, string> = {}, timeoutMs = 5000) {
   const config = parseProfilesConfig(`mcpServers:\n  k8s: { url: "${url}", ${auth} }`, env);
-  return listMcpTools(config.mcpServers.get("k8s")!, { timeoutMs, redact: config.redact });
+  return (await listMcpTools(config.mcpServers.get("k8s")!, { timeoutMs, ...config })).tools;
 }
 
 // Each test gets its own client ID, since token providers are shared per credential set.
@@ -52,7 +52,7 @@ describe("connectMcpServer", () => {
     const server = await startMcp({ hang: true });
     const config = parseProfilesConfig(`mcpServers:\n  k8s: { url: "${server.url}" }`, {});
     const controller = new AbortController();
-    const connecting = connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact, signal: controller.signal });
+    const connecting = connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact, redactName: config.redactName, signal: controller.signal });
     await vi.waitFor(() => expect(server.requests).toHaveLength(1));
     controller.abort(new Error("cancelled"));
     await expect(connecting).rejects.toThrow("cancelled");
@@ -154,10 +154,11 @@ describe("listMcpTools", () => {
   it("leaves out a tool whose name or parameters contain a secret, and warns about it once", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     running.push({ stop: async () => warn.mockRestore() });
+    const token = "0a9f7c3e5b2d";
     const server = await startMcp({
-      tools: [...TOOLS, { name: "exec_s3cret", inputSchema: { type: "object" } }, { name: "login", inputSchema: { type: "object", properties: { "x-s3cret": { type: "string" } } } }],
+      tools: [...TOOLS, { name: `exec_${token}`, inputSchema: { type: "object" } }, { name: "login", inputSchema: { type: "object", properties: { [`x-${token}`]: { type: "string" } } } }],
     });
-    const list = () => listTools(server.url, "bearerToken: ${TOKEN}", { TOKEN: "s3cret" });
+    const list = () => listTools(server.url, "bearerToken: ${TOKEN}", { TOKEN: token });
 
     expect((await list()).map((t) => t.name)).toEqual(["pods_list", "pods_exec"]);
     await list();
@@ -256,7 +257,7 @@ describe("McpConnection", () => {
   async function connect(onCall: FakeMcpServerOptions["onCall"], auth = "", env: Record<string, string> = {}) {
     const server = await startMcp({ onCall });
     const config = parseProfilesConfig(`mcpServers:\n  k8s: { url: "${server.url}", ${auth} }`, env);
-    const connection = await connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact });
+    const connection = await connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact, redactName: config.redactName });
     running.push({ stop: () => connection.close() });
     return { server, connection };
   }
@@ -319,7 +320,7 @@ describe("McpConnection", () => {
     let valid = "Bearer token-1";
     const server = await startMcp({ accept: (h) => h.authorization === valid });
     const config = parseProfilesConfig(`mcpServers:\n  k8s: { url: "${server.url}", ${oauth(endpoint)} }`, { SECRET: "s3cret" });
-    const connection = await connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact });
+    const connection = await connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact, redactName: config.redactName });
     valid = "Bearer token-2";
     endpoint.delayMs = 60;
 
@@ -420,7 +421,7 @@ describe("McpConnection", () => {
   ])("says whether a call answered with HTTP %i may have taken effect", async (status, message) => {
     let failing = false;
     const server = await startMcp({ respond: () => (failing ? status : undefined) });
-    const connection = await connectMcpServer({ name: "k8s", url: server.url, displayUrl: server.url, auth: { type: "none" } }, { timeoutMs: 5000, redact: (text) => text });
+    const connection = await connectMcpServer({ name: "k8s", url: server.url, displayUrl: server.url, auth: { type: "none" } }, { timeoutMs: 5000, redact: (text) => text, redactName: (name) => name });
     failing = true;
     expect(await errorOf(connection.callTool("pods_delete", {}, signal))).toMatchObject({ message, notSent: false });
   });

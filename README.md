@@ -190,7 +190,7 @@ A rule whose profile is no longer in the file doesn't fall back to another one: 
 
 `${NAME}` is replaced with that environment variable, in any value but not in keys. A variable that is unset or empty stops startup. In a `systemPrompt`, `${NAME}` is not replaced.
 
-Hermano blanks out the credentials from this file wherever they turn up in tool results, errors, the model's output, or the descriptions and parameters of tools as an MCP server lists them. It refuses a tool call whose arguments contain one. A tool with a credential in its name, or in that of a parameter, is left out, with a warning in the log. What counts as a credential:
+Hermano blanks out the credentials from this file wherever they turn up in tool results, errors, the model's output, or the descriptions and parameters of tools as an MCP server lists them. It refuses a tool call whose arguments contain one. A tool with a credential in its name, or in that of a parameter, can't be used: the log and the Profiles page say so. Only values that look like a credential count for names, so an ordinary word set as a key doesn't hide tools. What counts as a credential:
 
 - **Always:** `apiKey`, `bearerToken`, `clientSecret`, and any header whose name suggests one (it contains `auth`, `key`, `token`, `secret`, `cookie` or the like).
 - **If it looks like one**, being long or a mix of digits and upper and lower case: other headers, and variables used in the path or query of a URL. In a URL, always use a variable, and name it like a credential, e.g. `HOOK_TOKEN`. The dashboard shows URLs as written in the file, without their query.
@@ -244,6 +244,7 @@ A good start is `defaultPolicy: ask`, with `allow` for tools that only read, and
 | `OIDC_GROUPS_CLAIM` | `groups` | The ID token claim that has the groups |
 | `HERMANO_PUSHOVER_API_TOKEN` ⚙, `HERMANO_PUSHOVER_USER_KEY` ⚙ | *(none: disabled)* | [Pushover](#pushover-notifications) application token and user or group key. Both are needed |
 | `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` ⚙ | `false` | `true` also sends a notification when nothing is left to do |
+| `HERMANO_FRAME_ANCESTORS` | *(none)* | Origins of the pages that may show Hermano in a frame, e.g. `https://home.example.com`, separated by spaces. See [Security](#security) |
 | `LOG_LEVEL` | `info` | `fatal`, `error`, `warn`, `info`, `debug` or `trace` |
 | `STATIC_WEB_DIR` | *(none)* | Path of the built web app. Set in the Docker image |
 
@@ -449,7 +450,9 @@ Hermano gives an LLM access to your infrastructure. It is up to you how much.
 
 - Anyone who can reach the dashboard can approve tool calls, unless you set up a [login](#login). All users who can log in have the same rights.
 - `POST /api/webhook` never requires a login. Anyone who can reach it can make up alerts, and with that start runs, unless you set `HERMANO_WEBHOOK_SHARED_SECRET`.
-- The API refuses changes that a browser requests on behalf of another website, apart from the webhook. Scripts are not affected. If the dashboard gets such an error itself, your reverse proxy changes the `Host` header: set `HERMANO_PUBLIC_URL` to the address you open Hermano at.
+- The API refuses changes that a browser requests on behalf of another website. Scripts and Alertmanager are not affected. If the dashboard itself gets that error, your reverse proxy changes the `Host` header. Let it pass the header on as it is, including the port (nginx: `proxy_set_header Host $http_host;`), which works for any number of addresses, or set `HERMANO_PUBLIC_URL` to the one you use.
+- That check can't tell when somebody else's DNS name points at your Hermano. Set up a [login](#login), or a reverse proxy that only accepts the host names you use.
+- Other websites can't show Hermano in a frame. If you embed it in a dashboard such as Homepage, set `HERMANO_FRAME_ANCESTORS` to that dashboard's origin. With a login, it only works if both are on the same domain.
 - Images in reports and conversations are shown as links, since loading one would tell its server that you are reading, along with whatever its address contains. Look at a link before you open it.
 - Hermano speaks plain HTTP. Put a reverse proxy with TLS in front of it, and keep it off the internet.
 
@@ -489,6 +492,9 @@ Hermano used to delegate alerts to external A2A agents such as Kagent. It now ru
    The backup still holds the credentials that the upgrade removes. Git and the image build ignore a directory of this name in the repository.
 
 6. **Start the new version** with `docker compose up -d --build`, or, if you use a published image, `docker compose pull` and `docker compose up -d`. The first start upgrades the database, and rewrites its file to erase the removed credentials, which temporarily needs free disk space of up to twice its size. If rewriting fails, Hermano starts anyway, logs a warning that the credentials may still be in the file, and tries again at every start until it works.
+
+   If you use a reverse proxy and the dashboard now refuses to change anything, see [Security](#security) about the `Host` header. If you show Hermano in a frame of another dashboard, set `HERMANO_FRAME_ANCESTORS`.
+
 7. **Set up again** what couldn't be migrated: pick a profile in the rules that need one other than the default, and check the message templates for instructions meant for the old agent.
 8. **Delete the backup**, and the copy of `docker-compose.yml` if it holds credentials, once everything works and the log has no warning about the credentials.
 

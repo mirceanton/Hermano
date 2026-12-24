@@ -90,8 +90,14 @@ export interface McpToolSummary {
   policies: Record<string, ToolPolicy>;
 }
 
+/** A tool that isn't used because its name, or that of one of its parameters, contains a configured credential. The credential is blanked out in `name`. */
+export interface OmittedTool {
+  name: string;
+  reason: "name" | "parameter";
+}
+
 /** Whether an MCP server can be reached right now, and the tools it offers. While "checking", ask again shortly. */
-export type McpServerStatus = { status: "checking" } | { status: "reachable"; tools: McpToolSummary[] } | { status: "unreachable"; error: string };
+export type McpServerStatus = { status: "checking" } | { status: "reachable"; tools: McpToolSummary[]; omittedTools: OmittedTool[] } | { status: "unreachable"; error: string };
 
 export interface AlertTrigger {
   id: number;

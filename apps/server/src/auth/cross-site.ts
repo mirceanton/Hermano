@@ -8,17 +8,16 @@ const READ_METHODS = ["GET", "HEAD", "OPTIONS"];
 
 /**
  * Refuses requests to change something that a browser sends on behalf of
- * another website, which matters most without a login. The webhook is exempt: it
- * has a secret of its own. Requests that don't come from a browser, such as those of scripts, are
- * not affected. Goes by the route that was matched, since the same URL can be written in many ways.
+ * another website, which matters most without a login. Requests that don't come from a browser,
+ * such as those of scripts and Alertmanager, are not affected. Goes by the route that was matched, since the same URL can be written in many ways.
  */
 export function registerCrossSiteGuard(app: FastifyInstance, db: DbClient, config: Config): void {
   app.addHook("onRequest", async (request, reply) => {
     const route = request.routeOptions.url;
-    if (!route?.startsWith("/api/") || route === "/api/webhook" || READ_METHODS.includes(request.method)) return;
+    if (!route?.startsWith("/api/") || READ_METHODS.includes(request.method)) return;
     if (isFromAnotherSite(request, () => configuredPublicUrl(db, config))) {
       return reply.code(403).send({
-        error: "refused a request that seems to come from another website; if you use a reverse proxy, set HERMANO_PUBLIC_URL to the address you open Hermano at",
+        error: "refused a request that seems to come from another website; if you use a reverse proxy, let it pass on the Host header unchanged, including the port, or set HERMANO_PUBLIC_URL to the address you open Hermano at",
       });
     }
   });

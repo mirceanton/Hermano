@@ -23,12 +23,12 @@ async function start(env: Record<string, string> = {}, db: DbClient = createTest
   await app.listen({ port: 0, host: "127.0.0.1" });
   const { port } = app.server.address() as AddressInfo;
   // Not fetch(), which doesn't allow setting these headers.
-  return (headers: Record<string, string>, path = DELEGATE, method = "POST") =>
+  return (headers: Record<string, string>, path = DELEGATE, method = "POST", body = "") =>
     new Promise<number>((resolve, reject) => {
       const req = httpRequest({ port, host: "127.0.0.1", path, method, headers: { host: HOST, ...headers } }, (res) => {
         res.resume().on("end", () => resolve(res.statusCode!));
       });
-      req.on("error", reject).end();
+      req.on("error", reject).end(body);
     });
 }
 
@@ -64,6 +64,7 @@ describe("cross-site requests", () => {
       "/api/delegations/999/approve-all",
       "/api/delegations/999/decision",
       "/api/rules",
+      "/api/webhook",
       `${DELEGATE}?x=/api/webhook`,
       "/%61pi/alerts/999/delegate",
       "/api/%61lerts/999/delegate",
@@ -76,13 +77,22 @@ describe("cross-site requests", () => {
     expect(await send(crossSite, "/api/settings", "PATCH")).toBe(403);
   });
 
-  it("may read, and reach the webhook", async () => {
+  it("may read", async () => {
     const send = await start();
     for (const headers of [{ "sec-fetch-site": "cross-site" }, { origin: "http://other.example" }] as Record<string, string>[]) {
       expect(await send(headers, "/api/overview", "GET")).toBe(200);
       expect(await send(headers, "/api/overview", "HEAD")).toBe(200);
-      // Refused only for its missing payload.
-      expect(await send(headers, "/api/webhook")).toBe(400);
+    }
+  });
+
+  it("don't include those of Alertmanager, even with a login", async () => {
+    const oidc = { OIDC_ISSUER_URL: "https://auth.example", OIDC_CLIENT_ID: "hermano", OIDC_CLIENT_SECRET: "x", SESSION_SECRET: "x".repeat(32) };
+    for (const env of [{}, oidc]) {
+      const send = await start(env as Record<string, string>);
+      expect(await send({ "content-type": "application/json", "user-agent": "Alertmanager/0.28.0" }, "/api/webhook", "POST", '{"alerts":[]}')).toBe(200);
+      // What a page can send without asking first.
+      expect(await send({ "content-type": "text/plain" }, "/api/webhook", "POST", '{"alerts":[]}')).toBe(400);
+      expect(await send({ "content-type": "application/x-www-form-urlencoded" }, "/api/webhook", "POST", "alerts=")).toBe(415);
     }
   });
 

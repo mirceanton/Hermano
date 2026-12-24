@@ -47,6 +47,8 @@ export interface ProfilesConfig {
   profiles: Map<string, ProfileConfig>;
   /** Replaces every configured value that is, or may well be, a credential in a text that came from elsewhere, e.g. an error message. */
   redact: (text: string) => string;
+  /** The same for names, which stop working when changed: only replaces values that look like a credential, not ordinary words that someone set as one. */
+  redactName: (text: string) => string;
 }
 
 /** The name of the default profile; null when no profiles are defined. */
@@ -196,7 +198,7 @@ function describeIssue(issue: z.core.$ZodIssue, file: unknown): string {
 const CREDENTIAL_NAME = /auth|key|token|secret|passw|credential|cookie|signature|jwt|session/i;
 
 /** Whether a value that nothing marks as a credential could be one: long, or of some length with digits or mixed case. */
-function mayBeCredential(value: string, minLength: number): boolean {
+export function mayBeCredential(value: string, minLength = 8): boolean {
   return value.length >= 20 || (value.length >= minLength && (/\d/.test(value) || (/[a-z]/.test(value) && /[A-Z]/.test(value))));
 }
 
@@ -209,12 +211,12 @@ function isSecretHeader(name: string, value: string): boolean {
 function secretsInUrl(variable: string, value: string, before: string): string[] {
   const parameterBefore = /[?&]([^=&]*)=[^&]*$/.exec(before)?.[1] ?? "";
   const afterHost = /^[a-z]+:\/\/[^/?#]*[/?#]/i.test(before);
-  if (afterHost && (CREDENTIAL_NAME.test(variable) || CREDENTIAL_NAME.test(parameterBefore) || mayBeCredential(value, 8))) return [value];
+  if (afterHost && (CREDENTIAL_NAME.test(variable) || CREDENTIAL_NAME.test(parameterBefore) || mayBeCredential(value))) return [value];
   const [, rest = ""] = afterHost ? [value, value] : /^(?:[a-z]+:\/\/)?[^/?#]*(.*)$/is.exec(value)!;
   return rest
     .split(/[/?#&]/)
     .map((part) => /^([^=]*)=(.*)$/s.exec(part) ?? [part, "", part])
-    .filter(([, name, part]) => part && (CREDENTIAL_NAME.test(name!) || mayBeCredential(part, 8)))
+    .filter(([, name, part]) => part && (CREDENTIAL_NAME.test(name!) || mayBeCredential(part)))
     .map(([, , part]) => part!);
 }
 
@@ -300,7 +302,9 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
       const credentials = /^\S+\s+(.+)$/.exec(secret)?.[1];
       return [[secret, replacement], ...(credentials ? [[credentials, replacement]] : [])] as [string, string][];
     });
-  const redact = createRedactor(new Map([...withCredentials(secrets.map((secret) => [secret, "[redacted]"])), ...withCredentials([...references])]));
+  const replacements = [...withCredentials(secrets.map((secret) => [secret, "[redacted]"])), ...withCredentials([...references])];
+  const redact = createRedactor(new Map(replacements));
+  const redactName = createRedactor(new Map(replacements.filter(([secret]) => mayBeCredential(secret))));
 
   const byName = <T, U>(entries: Record<string, T>, build: (entry: T, name: string) => U) =>
     new Map(Object.entries(entries).map(([name, entry]) => [name, build(entry, name)]));
@@ -326,6 +330,7 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
       mcpServers: new Map(Object.entries(servers)),
     })),
     redact,
+    redactName,
   };
 }
 
