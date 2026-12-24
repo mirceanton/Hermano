@@ -18,6 +18,9 @@ import type { RunTools } from "./tools.js";
  */
 export type RunEnd = { type: "reported"; report: OutcomeReport } | { type: "unreported"; summary: string } | { type: "awaiting_input"; question: string };
 
+/** Another process, which should have been stopped first, is running the same delegation. It is that one's to finish. */
+export class RunTakenOverError extends Error {}
+
 export interface RunContext {
   db: DbClient;
   delegationId: number;
@@ -127,7 +130,7 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
     if (!author) throw new Error(`the call of ${call.name} has not been approved`);
     saveDecisions(db, delegationId, [call], [{ id: String(call.id), approved: true }], author);
   }
-  markCallStarted(db, call.id);
+  if (!markCallStarted(db, call.id)) throw new RunTakenOverError(`another process is already making the call of ${call.name}`);
   let result: string;
   try {
     result = await access.call(args, signal);

@@ -6,7 +6,7 @@ import type { AlertRow, DelegationRow } from "../db/schema.js";
 import type { ProfileConfig, ProfilesConfig } from "../profiles/config.js";
 import type { OutcomeDetails } from "../pushover/notify.js";
 import { LlmClient } from "../run/llm.js";
-import { runLoop, type RunEnd } from "../run/loop.js";
+import { runLoop, RunTakenOverError, type RunEnd } from "../run/loop.js";
 import { buildSystemPrompt } from "../run/prompt.js";
 import { callsAwaitingInput, isQuestion } from "../run/requests.js";
 import { saveAnswers, saveDecisions, startRun } from "../run/store.js";
@@ -51,11 +51,16 @@ export function stopRun(delegationId: number): void {
   activeRuns.get(delegationId)?.controller.abort(new Error("the delegation has ended"));
 }
 
+/** The databases of apps that are shutting down, on which no run may start anymore. */
+const suspended = new WeakSet<DbClient>();
+
 /**
  * Stops every run for a shutdown of Hermano, without an outcome, and resolves
- * once they have stopped. Each is left as it was last saved, to be resumed by the next start.
+ * once they have stopped. Each is left as it was last saved, to be resumed by the next start,
+ * and so is any delegation dispatched from now on.
  */
-export async function suspendRuns(): Promise<void> {
+export async function suspendRuns(db: DbClient): Promise<void> {
+  suspended.add(db);
   const runs = [...activeRuns.values()];
   const stopped = runs.map(({ events }) => once(events, "stopped"));
   for (const { controller } of runs) controller.abort(new ShutdownError("Hermano is shutting down"));
@@ -131,6 +136,7 @@ function missingProfileReason(name: string): string {
  * outcome, unless the delegation was ended meanwhile or Hermano is shutting down.
  */
 export async function runDelegation(db: DbClient, config: ProfilesConfig | null, alert: AlertRow, delegation: DelegationRow, opts: BuiltinRunOptions): Promise<void> {
+  if (suspended.has(db)) return;
   const profileName = delegation.ruleSnapshot.profile ?? "";
   const profile = config?.profiles.get(profileName);
   const dispatchFailed = (reason: string) => {
@@ -176,6 +182,10 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
       return;
     }
     const reason = describe(err, config);
+    if (err instanceof RunTakenOverError) {
+      console.error(`delegate: stopped running alert ${alert.fingerprint}: ${reason}. Only one instance of Hermano may use a database`);
+      return;
+    }
     console.error(`delegate: running alert ${alert.fingerprint} with profile ${profileName} failed: ${reason}`);
     if (started) record(db, alert, delegation.id, "failed", reason, opts);
     else dispatchFailed(reason);

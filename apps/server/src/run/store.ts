@@ -153,9 +153,17 @@ export function saveAnswers(db: DbClient, delegationId: number, call: AgentRunTo
   });
 }
 
-/** Records that a call is about to be sent to its MCP server: from here on it may have taken effect. */
-export function markCallStarted(db: DbClient, callId: number): void {
-  db.update(agentRunToolCalls).set({ state: "started", startedAt: new Date() }).where(eq(agentRunToolCalls.id, callId)).run();
+/**
+ * Records that a call is about to be sent to its MCP server: from here on it may have taken effect.
+ * Returns false, and the call must not be sent, if it isn't pending anymore: another process has taken it.
+ */
+export function markCallStarted(db: DbClient, callId: number): boolean {
+  const { changes } = db
+    .update(agentRunToolCalls)
+    .set({ state: "started", startedAt: new Date() })
+    .where(and(eq(agentRunToolCalls.id, callId), eq(agentRunToolCalls.state, "pending")))
+    .run();
+  return changes > 0;
 }
 
 /** Stores what the model is told about a call, which completes it. */

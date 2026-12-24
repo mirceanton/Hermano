@@ -11,6 +11,9 @@ export function createDbClient(databasePath: string): DbClient {
 
   const sqlite = new Database(databasePath);
   sqlite.pragma("journal_mode = WAL");
+  // A commit must survive a power loss, which in WAL mode it doesn't by default here: were the
+  // mark that a tool call has started lost, the call would be made again after the restart.
+  sqlite.pragma("synchronous = FULL");
   sqlite.pragma("foreign_keys = ON");
 
   return drizzle(sqlite, { schema });

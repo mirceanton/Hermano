@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { DelegationConversation } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
 import { alerts, delegations } from "../db/schema.js";
+import { createTestDb } from "../db/test-helpers.js";
 import type { FakeLlm, ScriptedTurn } from "../run/fake-llm.js";
 import { REPORT_REMINDER, UNKNOWN_RESULT } from "../run/prompt.js";
 import { partsOf, PUSHOVER_ENV, report, running, setup, startLlm, startMcp, stubPushover, text, tool, toolResults, type SetupOptions } from "./builtin.test-helpers.js";
@@ -311,6 +312,36 @@ describe("a run interrupted by a restart", () => {
   });
 });
 
+describe("a run that another process continues too", () => {
+  it("leaves a call to the process that made it first, and stops without an outcome", async () => {
+    const pushes = stubPushover();
+    const mcp = await startMcp({ tools: [tool("delete")], onCall: () => text("ok") });
+    const llm = await startLlm({ calls: [{ name: "k8s__delete" }] });
+    const { first } = restartable(llm, { servers: { k8s: { url: mcp.url } }, env: PUSHOVER_ENV });
+    first.addRule();
+    // Stands in for the other process: it takes the call as soon as this one has read it.
+    first.db.$client.exec("CREATE TRIGGER other AFTER INSERT ON agent_run_tool_calls BEGIN UPDATE agent_run_tool_calls SET state = 'started' WHERE id = NEW.id; END");
+    const prepare = first.db.$client.prepare.bind(first.db.$client);
+    let hidden = false;
+    first.db.$client.prepare = ((sql: string) => {
+      const statement = prepare(sql);
+      if (!/^select .* from "agent_run_tool_calls"/.test(sql)) return statement;
+      const all = statement.all.bind(statement);
+      hidden = true;
+      return Object.assign(statement, { all: (...args: unknown[]) => (all(...args) as unknown[][]).map((row) => row.map((value) => (value === "started" ? "pending" : value))) });
+    }) as typeof prepare;
+
+    const alertId = await first.fire();
+
+    await vi.waitFor(() => expect(mcp.requests.at(-1)?.method).toBe("DELETE"));
+    expect(hidden).toBe(true);
+    expect(mcp.calls).toEqual([]);
+    expect(first.latest(alertId)).toMatchObject({ state: "running", outcome: null });
+    expect(llm.requests).toHaveLength(1);
+    expect(pushes).toEqual([]);
+  });
+});
+
 describe("a run waiting for a person during a restart", () => {
   /** An app stopped while it waits for the approval of `k8s__delete` and an answer to "Where?". */
   async function waiting(options: SetupOptions = {}, ...rest: ScriptedTurn[]) {
@@ -466,7 +497,7 @@ describe("a graceful shutdown", () => {
     const state = { connecting: "pending", "waiting for a person": "awaiting_input" }[doing] ?? "running";
     const conversation = await first.conversation(alertId);
 
-    await suspendRuns();
+    await suspendRuns(first.db);
 
     // It has really stopped: the servers know, and there is nothing left to happen.
     if (doing === "calling a tool") expect([cancelled, mcp.sessions.size]).toEqual([1, 0]);
@@ -486,6 +517,6 @@ describe("a graceful shutdown", () => {
   });
 
   it("resolves when there is nothing to stop", async () => {
-    await expect(suspendRuns()).resolves.toBeUndefined();
+    await expect(suspendRuns(createTestDb())).resolves.toBeUndefined();
   });
 });
