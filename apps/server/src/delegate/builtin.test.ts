@@ -1,146 +1,11 @@
-import { eq } from "drizzle-orm";
-import Fastify from "fastify";
-import type { Tool } from "@modelcontextprotocol/sdk/types.js";
-import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
-import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ConversationPart, DelegationConversation, DelegationRule, HitlToolDecision } from "@hermano/shared";
+import { describe, expect, it, vi } from "vitest";
+import type { ConversationPart, DelegationConversation, DelegationRule } from "@hermano/shared";
 import { createAgent, NO_AUTH } from "../agents/queries.js";
 import { FakeA2aServer } from "../a2a/fake-server.js";
-import { registerAlertRoutes } from "../api/routes/alerts.js";
-import { registerDelegationRoutes } from "../api/routes/delegations.js";
-import { registerRuleRoutes } from "../api/routes/rules.js";
-import { registerWebhookRoute } from "../api/routes/webhook.js";
-import { ensureLocalOwner } from "../auth/session.js";
-import { loadConfig, type Config } from "../config.js";
-import { alerts, delegations } from "../db/schema.js";
-import { createTestDb } from "../db/test-helpers.js";
-import { FakeMcpServer, type FakeMcpServerOptions } from "../mcp/fake-server.js";
-import { parseProfilesConfig } from "../profiles/config.js";
-import { FakeLlm } from "../run/fake-llm.js";
+import { delegations } from "../db/schema.js";
 import { REPORT_REMINDER } from "../run/prompt.js";
-import { createRule } from "../rules/queries.js";
-import { resumeRunningDelegations, startSweeper } from "./delegate.js";
-import { getLatestDelegation } from "./queries.js";
-
-const tool = (name: string): Tool => ({ name, description: `Does ${name}`, inputSchema: { type: "object", properties: { ns: { type: "string" } } } });
-const text = (value: string) => ({ content: [{ type: "text" as const, text: value }] });
-const report = (args: object = {}) => ({ calls: [{ name: "report_outcome", args: { outcome: "resolved", summary: "Fixed it", ...args } }] });
-
-const running: { stop(): Promise<void> | void }[] = [];
-afterEach(async () => {
-  vi.unstubAllGlobals();
-  await Promise.all(running.splice(0).map((server) => server.stop()));
-});
-
-async function started<T extends { start(): Promise<unknown>; stop(): Promise<void> }>(server: T): Promise<T> {
-  await server.start();
-  running.push(server);
-  return server;
-}
-
-const startLlm = (...script: ConstructorParameters<typeof FakeLlm>[0]) => started(new FakeLlm(script));
-const startMcp = (options: FakeMcpServerOptions) => started(new FakeMcpServer(options));
-
-const PUSHOVER_ENV = { HERMANO_PUSHOVER_API_TOKEN: "a", HERMANO_PUSHOVER_USER_KEY: "u" };
-/** Collects the notifications sent to Pushover instead of sending them. */
-function stubPushover(): URLSearchParams[] {
-  const pushes: URLSearchParams[] = [];
-  const realFetch = globalThis.fetch;
-  vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
-    if (!String(url instanceof Request ? url.url : url).includes("pushover.net")) return realFetch(url, init);
-    pushes.push(init!.body as URLSearchParams);
-    return new Response("{}");
-  });
-  return pushes;
-}
-
-interface SetupOptions {
-  servers?: Record<string, { url: string; auth?: string; tools?: string }>;
-  defaultPolicy?: string;
-  env?: Record<string, string>;
-  secrets?: Record<string, string>;
-}
-
-/** The app with a config file whose only profile, `sre`, uses the given LLM and MCP servers. */
-function setup(llm: FakeLlm, { servers = {}, defaultPolicy = "allow", env = {}, secrets = {} }: SetupOptions = {}) {
-  const entries = Object.entries(servers);
-  const yaml = `
-llms:
-  gateway: { baseUrl: "${llm.baseUrl}", apiKey: "\${LLM_KEY}" }
-mcpServers: {${entries.map(([name, { url, auth }]) => `"${name}": { url: "${url}", ${auth ?? ""} }`).join(", ")}}
-profiles:
-  sre:
-    default: true
-    llm: gateway
-    model: test-model
-    systemPrompt: You look after a homelab.
-    defaultPolicy: ${defaultPolicy}
-    mcpServers: {${entries.map(([name, { tools }]) => `"${name}": { tools: { ${tools ?? ""} } }`).join(", ")}}
-`;
-  const config: Config = {
-    ...loadConfig({ HERMANO_DATABASE_PATH: "/data/hermano.sqlite3", ...env }),
-    profiles: parseProfilesConfig(yaml, { LLM_KEY: "llm-secret", ...secrets }),
-  };
-  const db = createTestDb();
-  const app = Fastify();
-  const user = { ...ensureLocalOwner(db), name: "Ada" };
-  app.addHook("onRequest", async (request) => {
-    request.user = user;
-  });
-  registerWebhookRoute(app, db, config);
-  registerAlertRoutes(app, db, config);
-  registerDelegationRoutes(app, db);
-  registerRuleRoutes(app, db, config);
-
-  const fire = async (fingerprint = "fp", status: "firing" | "resolved" = "firing") => {
-    const payload = {
-      alerts: [{ status, fingerprint, labels: { alertname: "Disk" }, annotations: {}, startsAt: new Date().toISOString(), endsAt: "0001-01-01T00:00:00Z", generatorURL: "" }],
-    };
-    expect((await app.inject({ method: "POST", url: "/api/webhook", payload })).statusCode).toBe(200);
-    return db.select().from(alerts).where(eq(alerts.fingerprint, fingerprint)).get()!.id;
-  };
-  const addRule = (input: { profile?: string | null; agentId?: number | null; dispatchTimeoutMs?: number; awaitingInputTimeoutMs?: number; messageTemplate?: string; yolo?: boolean } = {}) =>
-    createRule(db, { name: "disks", matchers: { alertname: "Disk" }, enabled: true, agentId: null, ...input });
-  const latest = (alertId: number) => getLatestDelegation(db, alertId)!;
-  const finished = (alertId: number) =>
-    vi.waitFor(
-      () => {
-        const row = latest(alertId);
-        expect(row.state).toBe("finished");
-        return row;
-      },
-      { timeout: 4000, interval: 5 },
-    );
-  const conversation = async (alertId: number) => (await app.inject({ url: `/api/delegations/${latest(alertId).id}/conversation` })).json<DelegationConversation>().entries;
-  const awaitingInput = (alertId: number) => vi.waitFor(() => expect(latest(alertId).state).toBe("awaiting_input"), { timeout: 4000, interval: 5 });
-  /** The tool calls the latest request in the conversation asks to approve. */
-  const requested = async (alertId: number) =>
-    partsOf(await conversation(alertId), "approval_request")
-      .flatMap((part) => (part.type === "approval_request" ? [part.tools] : []))
-      .at(-1)!;
-  const decide = (alertId: number, decisions: HitlToolDecision[]) =>
-    app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/decision`, payload: { type: "tool_approval", decisions } });
-  /** What the chat view offers to answer. */
-  const pending = async (alertId: number) => (await app.inject({ url: `/api/delegations/${latest(alertId).id}/conversation` })).json<DelegationConversation>().pendingRequests;
-  /** The question requests waiting for an answer. */
-  const questions = async (alertId: number) => (await pending(alertId)).filter((request) => request.type === "question_request");
-  const answer = (alertId: number, id: string | undefined, answers: string[][]) =>
-    app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/decision`, payload: { type: "ask_user", id, answers } });
-  const approveAll = (alertId: number) => app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/approve-all`, payload: {} });
-  /** The decisions shown in the conversation, as [who, what]. */
-  const decisions = async (alertId: number) =>
-    (await conversation(alertId)).filter((e) => e.kind === "decision").map((e) => [e.author, ...e.parts.map((p) => (p.type === "text" ? p.text : p.type))]);
-  /** Fires an alert that a rule delegates to the default profile, and waits for the outcome. */
-  const run = async () => {
-    addRule();
-    const alertId = await fire();
-    return { alertId, delegation: await finished(alertId) };
-  };
-  return { app, db, config, fire, addRule, latest, finished, conversation, run, awaitingInput, requested, decide, pending, questions, answer, approveAll, decisions };
-}
-
-const toolResults = (messages: ChatCompletionMessageParam[]) => messages.filter((m) => m.role === "tool").map((m) => m.content as string);
-const partsOf = (entries: { parts: ConversationPart[] }[], type: ConversationPart["type"]) => entries.flatMap((e) => e.parts).filter((p) => p.type === type);
+import { partsOf, PUSHOVER_ENV, report, running, setup, started, startLlm, startMcp, stubPushover, text, tool, toolResults } from "./builtin.test-helpers.js";
+import { startSweeper } from "./delegate.js";
 
 describe("a delegation to a profile", () => {
   it("lets the model call tools until it reports, and stores the report and the whole conversation", async () => {
@@ -1009,17 +874,6 @@ describe("stopping a run", () => {
     expect((await finished(alertId)).outcome).toBe("timed_out");
     await vi.waitFor(() => expect(llm.aborted).toBe(1));
     expect(onOutcome).toHaveBeenCalledTimes(1);
-  });
-
-  it("ends as failed when a restart interrupted it", async () => {
-    const { db, config, addRule, fire, finished, latest } = setup(await startLlm({ hang: true }));
-    addRule();
-    const alertId = await fire();
-    await vi.waitFor(() => expect(latest(alertId).state).toBe("running"));
-
-    resumeRunningDelegations(db, config);
-
-    expect(await finished(alertId)).toMatchObject({ outcome: "failed", summary: expect.stringContaining("restart") });
   });
 });
 

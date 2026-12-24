@@ -10,6 +10,7 @@ import { startReconciler } from "./reconcile/reconcile.js";
 import { rulesWithMissingProfileWarning } from "./rules/queries.js";
 import { effectiveOidcConfig } from "./settings/effective.js";
 import { ensureSessionSecret, getSettingsRow } from "./settings/queries.js";
+import { shutDown } from "./shutdown.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
@@ -67,19 +68,13 @@ async function main(): Promise<void> {
   resumeRunningDelegations(db, runtimeConfig);
   const stopSweeper = startSweeper(db, runtimeConfig);
   const stopReconciler = startReconciler(db, runtimeConfig);
-  app.addHook("onClose", async () => {
-    stopSweeper();
-    stopReconciler();
-  });
 
   await app.listen({ port: config.port, host: "0.0.0.0" });
 
-  // Graceful shutdown: stop accepting new connections and run onClose hooks
-  // (including the sweeper above) before exiting. In-flight dispatchOne
+  // Graceful shutdown (see shutdown.ts). In-flight dispatchOne
   // workers (see delegate.ts) are not awaited here — they poll an A2A task
   // to completion with no cancellation hook, so waiting on them would need
-  // its own bounded grace period; the sweeper's crash-recovery sweep on next
-  // boot already resolves any delegation abandoned mid-flight. A repeated
+  // its own bounded grace period; the next boot re-attaches to their tasks. A repeated
   // signal while shutdown is already in progress is a no-op.
   let shuttingDown = false;
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
@@ -87,7 +82,9 @@ async function main(): Promise<void> {
       if (shuttingDown) return;
       shuttingDown = true;
       app.log.info(`received ${signal}, shutting down gracefully`);
-      app.close().then(() => process.exit(0));
+      stopSweeper();
+      stopReconciler();
+      void shutDown(app, db).then(() => process.exit(0));
     });
   }
 }

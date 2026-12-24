@@ -14,6 +14,14 @@ export interface PushoverClientConfig {
   userKey: string | undefined;
 }
 
+/** The messages on their way, for all clients. */
+const inFlight = new Set<Promise<void>>();
+
+/** Resolves once no message is on its way anymore. */
+export async function pushesSent(): Promise<void> {
+  while (inFlight.size > 0) await Promise.all(inFlight);
+}
+
 /**
  * Thin client for Pushover's message API (https://pushover.net/api). Unlike
  * A2aClient, send() never throws — a notification failure must never
@@ -35,7 +43,13 @@ export class PushoverClient {
 
   async send(message: PushoverMessage): Promise<void> {
     if (!this.enabled()) return;
+    const sent = this.post(message);
+    inFlight.add(sent);
+    await sent;
+    inFlight.delete(sent);
+  }
 
+  private async post(message: PushoverMessage): Promise<void> {
     try {
       const body = new URLSearchParams({
         token: this.apiToken!,
