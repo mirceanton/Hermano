@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { buildApp } from "../api/app.js";
 import { loadConfig } from "../config.js";
 import { createTestDb } from "../db/test-helpers.js";
+import { parseProfilesConfig } from "../profiles/config.js";
 import { SESSION_COOKIE_NAME } from "./constants.js";
 import { createSession, upsertOidcUser } from "./session.js";
 
@@ -34,14 +35,19 @@ const OIDC_ENV = {
   SESSION_SECRET: "x".repeat(32),
 };
 
+// Some routes are only there with a config file.
+const PROFILES = parseProfilesConfig("mcpServers:\n  k8s: { url: http://k8s.test/mcp }", {});
+
 const UNAUTHENTICATED = { error: "authentication required" };
 
 let webDir: string;
 let app: FastifyInstance;
 
-async function start(env: Record<string, string> = OIDC_ENV) {
+async function start(env: Record<string, string> = OIDC_ENV, addRoutes?: (app: FastifyInstance) => void) {
   const db = createTestDb();
-  app = buildApp(db, loadConfig({ HERMANO_DATABASE_PATH: ":memory:", LOG_LEVEL: "fatal", STATIC_WEB_DIR: webDir, ...env }));
+  const config = loadConfig({ HERMANO_DATABASE_PATH: ":memory:", LOG_LEVEL: "fatal", STATIC_WEB_DIR: webDir, ...env });
+  app = buildApp(db, { ...config, profiles: PROFILES });
+  addRoutes?.(app);
   await app.ready();
   return db;
 }
@@ -104,6 +110,33 @@ describe("auth guard in OIDC mode, without a session", () => {
     );
   });
 
+  it("rejects every protected route, however its URL is spelled", async () => {
+    await start();
+    await app.listen({ port: 0, host: "127.0.0.1" });
+    const isPublic = (url: string) => !url.startsWith("/api/") || ["/api/auth/me", "/api/webhook"].includes(url);
+    const routes = registeredRoutes.filter(({ url }) => !isPublic(url));
+    expect(routes).toContainEqual({ method: "POST", url: "/api/mcp-servers/:name/status" });
+
+    const requests = routes.flatMap(({ method, url }) => {
+      const path = url.replace(/:\w+/g, "1").replace("*", "nope");
+      const spellings = [path, path.replace("a", "%61"), path.replace("/api/", "/ap%69/"), `http://hermano.test${path}`, `${path}?x=/api/webhook`, `${path}#/healthz`, `${path};/healthz`];
+      return spellings.map((spelling) => `${method} ${spelling}`);
+    });
+    const statuses = await Promise.all(requests.map(async (request) => [request, (await rawRequest(request)).split(" ")[1]]));
+    expect(statuses.filter(([, status]) => status !== "401")).toEqual([]);
+  });
+
+  it("rejects a route nobody thought of, wherever it is", async () => {
+    await start(OIDC_ENV, (app) => {
+      app.get("/api/later", async () => "secret");
+      app.get("/later", async () => "secret");
+      app.register(async (scope) => scope.get("/", async () => "secret"), { prefix: "/plugin" });
+    });
+    for (const url of ["/api/later", "/later", "/%6cater", "/plugin"]) {
+      expect([url, (await app.inject({ url })).statusCode]).toEqual([url, 401]);
+    }
+  });
+
   it.each([
     "/api/delegations",
     "/%61pi/delegations",
@@ -128,7 +161,7 @@ describe("auth guard in OIDC mode, without a session", () => {
     expect(await rawRequest(`HEAD ${url}`)).toMatch(/^HTTP\/1\.1 401 /);
   });
 
-  it.each(["/%61pi/alerts/1/delegate", "/%61pi/delegations/1/approve-all", "/api/webhook/x"])("answers POST %s with a 401", async (url) => {
+  it.each(["/%61pi/alerts/1/delegate", "/%61pi/delegations/1/decision", "/%61pi/delegations/1/approve-all", "/api/webhook/x"])("answers POST %s with a 401", async (url) => {
     await start();
     const response = await app.inject({ method: "POST", url, payload: {} });
     expect(response.statusCode).toBe(401);
