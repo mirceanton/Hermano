@@ -48,8 +48,8 @@ function redactValue(value: unknown, onString: (text: string) => string, redact:
 
 function redactSchema(schema: unknown, redact: Redactors, onParameterChanged = () => {}): unknown {
   if (Array.isArray(schema)) return schema.map((item) => redactSchema(item, redact, onParameterChanged));
-  // Besides a mapping, it can be true or false.
-  if (!isMapping(schema)) return schema;
+  // Besides a mapping, it can be true or false. Servers may send anything else, though.
+  if (!isMapping(schema)) return redactValue(schema, redact.text, redact);
   return Object.fromEntries(
     Object.entries(schema).map(([keyword, value]) => {
       const key = redact.name(keyword);

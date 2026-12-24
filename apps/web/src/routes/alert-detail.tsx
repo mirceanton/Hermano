@@ -67,9 +67,13 @@ function DelegationDialog({ delegation, alertName, onClose }: { delegation: Dele
   )
 }
 
+/** Keyed by the alert, as a link to a related one would otherwise take what was entered here, and the error of a failed action, along. */
 export function AlertDetailPage() {
   const { id } = useParams<{ id: string }>()
-  const alertId = Number(id)
+  return <AlertDetail key={id} alertId={Number(id)} />
+}
+
+function AlertDetail({ alertId }: { alertId: number }) {
   const { data: alert, isPending } = useAlert(alertId)
   const delegateNow = useDelegateAlert(alertId)
   const cancelDelegation = useCancelDelegation(alertId)

@@ -58,6 +58,12 @@ describe("redactTool", () => {
     expect(redact({ ...tool(), description: `Uses ${LONG}` }, LONG)).toEqual({ tool: { ...tool(), description: "Uses ${KEY}" } });
   });
 
+  it("removes one from where a schema belongs", () => {
+    const schema = (s: string) => ({ type: "object", allOf: s, additionalProperties: s, properties: { a: { items: s, anyOf: [s, true, null], properties: { b: s, c: false } } } });
+    const input = { name: "x", inputSchema: schema(LONG) } as unknown as Tool;
+    expect(redact(input, LONG)).toEqual({ tool: { name: "x", inputSchema: schema("${KEY}") } });
+  });
+
   it("removes one from anywhere else in a schema, references included", () => {
     const input: Tool = { name: "x", inputSchema: { type: "object", $id: `https://h/?k=${LONG}`, properties: { a: { $ref: `#/$defs/${LONG}`, default: { [LONG]: LONG } } }, $defs: { [LONG]: { type: "string" } } }, _meta: { [LONG]: LONG } };
     expect(redact(input, LONG)).toEqual({ tool: JSON.parse(JSON.stringify(input).replaceAll(LONG, "${KEY}")) });
