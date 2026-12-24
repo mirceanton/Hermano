@@ -17,6 +17,8 @@ export function RulesPage() {
   const updateRule = useUpdateRule()
   const deleteRule = useDeleteRule()
 
+  const error = updateRule.error ?? deleteRule.error
+
   const [search, setSearch] = useState("")
   const [status, setStatus] = useState<StatusFilter>("all")
   const [editing, setEditing] = useState<DelegationRule | "new" | null>(null)
@@ -47,6 +49,12 @@ export function RulesPage() {
           <Plus className="size-4" /> Add rule
         </Button>
       </div>
+
+      {error && (
+        <p role="alert" className="mb-4 text-sm text-destructive">
+          {error.message}
+        </p>
+      )}
 
       {isPending && (
         <div className="flex flex-col gap-2">
@@ -131,7 +139,10 @@ export function RulesPage() {
                           size="icon-sm"
                           aria-label={rule.enabled ? "Disable rule" : "Enable rule"}
                           className={rule.enabled ? "" : "opacity-45"}
-                          onClick={() => updateRule.mutate({ id: rule.id, patch: { enabled: !rule.enabled } })}
+                          onClick={() => {
+                            deleteRule.reset()
+                            updateRule.mutate({ id: rule.id, patch: { enabled: !rule.enabled } })
+                          }}
                         >
                           <span className="text-xs">⏻</span>
                         </Button>
@@ -141,7 +152,9 @@ export function RulesPage() {
                           aria-label="Delete rule"
                           className="text-destructive hover:bg-destructive/10"
                           onClick={() => {
-                            if (window.confirm("Delete this rule?")) deleteRule.mutate(rule.id)
+                            if (!window.confirm("Delete this rule?")) return
+                            updateRule.reset()
+                            deleteRule.mutate(rule.id)
                           }}
                         >
                           <Trash2 className="size-3.5" />

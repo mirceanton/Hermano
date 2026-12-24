@@ -95,6 +95,7 @@ export function AlertDetailPage() {
   const awaitingInput = latest?.state === "awaiting_input"
   // It is queued, or connects to its MCP servers.
   const unstarted = latest?.state === "pending"
+  const error = cancelDelegation.error ?? delegateNow.error
   const inFlight = latest?.state === "running" || awaitingInput || unstarted
 
   return (
@@ -126,6 +127,7 @@ export function AlertDetailPage() {
             disabled={cancelDelegation.isPending}
             onClick={() => {
               if (window.confirm(unstarted ? "Cancel this delegation before it starts?" : "Cancel this in-progress delegation?")) {
+                delegateNow.reset()
                 cancelDelegation.mutate()
               }
             }}
@@ -146,12 +148,24 @@ export function AlertDetailPage() {
                 <span className="block text-xs text-muted-foreground">{YOLO_WARNING}</span>
               </span>
             </label>
-            <Button disabled={delegateNow.isPending} onClick={() => delegateNow.mutate(yolo)}>
+            <Button
+              disabled={delegateNow.isPending}
+              onClick={() => {
+                cancelDelegation.reset()
+                delegateNow.mutate(yolo)
+              }}
+            >
               {isRetryableOutcome(latest?.outcome) ? "Retry" : latest ? "Delegate again" : "Delegate now"}
             </Button>
           </div>
         )}
       </div>
+
+      {error && (
+        <p role="alert" className="mb-4 text-sm text-destructive">
+          {error.message}
+        </p>
+      )}
 
       {Object.keys(alert.labels).length > 0 && (
         <div className="mb-4 flex flex-wrap gap-1.5">
