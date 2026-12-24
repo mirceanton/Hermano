@@ -27,7 +27,7 @@ export function UsageByRule({ rules }: { rules: RuleUsage[] }) {
                 {formatTokenCount(rule.totalTokens, rule.tokensIncomplete)}
               </td>
               <td className="px-3 py-2 text-right" title={rule.avgTokensPerRun?.toLocaleString()}>
-                {formatTokenCount(rule.avgTokensPerRun, rule.tokensIncomplete)}
+                {formatTokenCount(rule.avgTokensPerRun, rule.avgTokensIncomplete)}
               </td>
               <td className="px-3 py-2 text-right whitespace-nowrap">{rule.avgRunTimeMs == null ? "—" : formatMs(rule.totalRunTimeMs)}</td>
               <td className="px-3 py-2 text-right whitespace-nowrap">{rule.avgRunTimeMs == null ? "—" : formatMs(rule.avgRunTimeMs)}</td>

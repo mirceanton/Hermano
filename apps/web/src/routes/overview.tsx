@@ -33,7 +33,7 @@ const OUTCOME_TILES: Array<{ outcome: DelegationOutcome; label: string }> = [
 ]
 
 function UsageTiles({ usage }: { usage: RunUsage }) {
-  const { totalTokens, avgTokensPerRun, tokensIncomplete, avgRunTimeMs } = usage
+  const { totalTokens, avgTokensPerRun, tokensIncomplete, avgTokensIncomplete, avgRunTimeMs } = usage
   return (
     <>
       <div className="mb-6 flex flex-wrap rounded-xl border">
@@ -45,7 +45,7 @@ function UsageTiles({ usage }: { usage: RunUsage }) {
         <StatTile label="Total Tokens" value={formatTokenCount(totalTokens, tokensIncomplete)} />
         <StatTile label="Input Tokens" value={formatTokenCount(usage.inputTokens, tokensIncomplete)} />
         <StatTile label="Output Tokens" value={formatTokenCount(usage.outputTokens, tokensIncomplete)} />
-        <StatTile label="Avg Tokens / Run" value={formatTokenCount(avgTokensPerRun, tokensIncomplete)} />
+        <StatTile label="Avg Tokens / Run" value={formatTokenCount(avgTokensPerRun, avgTokensIncomplete)} />
       </div>
     </>
   )
@@ -224,7 +224,7 @@ export function OverviewPage() {
           <UsageByRule rules={stats.usage.byRule} />
           <p className="mt-2 text-xs text-muted-foreground">
             All time. Run time leaves out waiting for input or for a free slot; averages cover finished runs.
-            {stats.usage.total.tokensIncomplete && " ≥ marks counts where the LLM gateway didn't report all usage."}
+            {stats.usage.total.tokensIncomplete && " ≥ marks counts where some usage is unknown."}
           </p>
         </>
       )}

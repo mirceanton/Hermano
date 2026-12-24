@@ -344,11 +344,13 @@ export interface RunUsage {
   inputTokens: number | null;
   outputTokens: number | null;
   totalTokens: number | null;
-  /** Over the finished runs that reported tokens; null if there are none. */
+  /** Over the finished runs; null if none of them reported tokens. */
   avgTokensPerRun: number | null;
-  /** Whether some run came without (complete) usage, so that the token counts are too low. */
+  /** Whether the usage of some run is (partly) unknown, so that the token counts are too low. */
   tokensIncomplete: boolean;
-  /** Of finished runs. */
+  /** The same for the finished runs alone, so that the average is too low. */
+  avgTokensIncomplete: boolean;
+  /** Of finished runs, except those ended by an upgrade of Hermano, whose run time is unknown. */
   totalRunTimeMs: number;
   /** Null while no run has finished. */
   avgRunTimeMs: number | null;

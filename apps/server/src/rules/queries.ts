@@ -1,7 +1,7 @@
-import { desc, eq, ne } from "drizzle-orm";
+import { desc, eq, ne, sql } from "drizzle-orm";
 import { labelMapsEqual, type LabelMap } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
-import { delegationRules, type DelegationRuleRow } from "../db/schema.js";
+import { delegationRules, delegations, type DelegationRuleRow } from "../db/schema.js";
 import { defaultProfileName, type ProfilesConfig } from "../profiles/config.js";
 
 export function listRules(db: DbClient): DelegationRuleRow[] {
@@ -39,8 +39,14 @@ export function updateRule(
 }
 
 export function deleteRule(db: DbClient, id: number): boolean {
-  const rows = db.delete(delegationRules).where(eq(delegationRules.id, id)).returning().all();
-  return rows.length > 0;
+  return db.transaction((tx) => {
+    // Old delegations know their rule only by rule_id, which the deletion clears: keep it, to tell the rule's history apart.
+    tx.update(delegations)
+      .set({ ruleSnapshot: sql`json_set(${delegations.ruleSnapshot}, '$.id', ${delegations.ruleId})` })
+      .where(eq(delegations.ruleId, id))
+      .run();
+    return tx.delete(delegationRules).where(eq(delegationRules.id, id)).returning().all().length > 0;
+  });
 }
 
 /**
