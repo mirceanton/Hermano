@@ -188,10 +188,10 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
 }
 
 /** Starts, or after a restart resumes, the built-in agent's run for a delegation. Returns immediately. */
-function runOnProfile(db: DbClient, config: Config, alert: AlertRow, delegation: DelegationRow, opts: DispatchOptions): void {
+function runOnProfile(db: DbClient, config: Config, alert: AlertRow, delegation: DelegationRow, opts: DispatchOptions, resumed = false): void {
   const run = async () => {
     const prompt = renderDelegationBody(db, alert, delegation, opts.publicUrl ?? "");
-    await runDelegation(db, config.profiles, alert, delegation, { prompt, timeouts: globalTimeouts(opts), limits: config.limits, onOutcome: opts.onOutcome, onAwaitingInput: opts.onAwaitingInput });
+    await runDelegation(db, config.profiles, alert, delegation, { prompt, resumed, timeouts: globalTimeouts(opts), limits: config.limits, onOutcome: opts.onOutcome, onAwaitingInput: opts.onAwaitingInput });
   };
   void run().catch((err) => {
     console.error(`delegate: unexpected error running alert ${alert.fingerprint}`, err);
@@ -430,7 +430,7 @@ export function resumeRunningDelegations(db: DbClient, config: Config): void {
     if (usesProfile(delegation)) {
       if (cancelIfResolvedMeanwhile(db, alert, delegation)) continue;
       console.info(`delegate: resuming the ${delegation.state} run for ${alert.fingerprint}`);
-      runOnProfile(db, config, alert, delegation, opts);
+      runOnProfile(db, config, alert, delegation, opts, true);
       continue;
     }
     if (!delegation.runId) continue;
