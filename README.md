@@ -53,6 +53,7 @@ All configuration options are exposed via environment variables — see `apps/se
 | `HERMANO_AGENT_TOKEN` | *(unset)* | Bearer token sent to the `default (env)` agent, if it requires one. Cannot be combined with `HERMANO_AGENT_OAUTH_*` |
 | `HERMANO_AGENT_OAUTH_TOKEN_URL` / `_CLIENT_ID` / `_CLIENT_SECRET` | *(unset)* | OAuth2 client credentials for the `default (env)` agent, as an alternative to `HERMANO_AGENT_TOKEN`. All three must be set together, otherwise startup fails naming the missing ones — see [Agents](#agents) |
 | `HERMANO_AGENT_OAUTH_SCOPE` / `HERMANO_AGENT_OAUTH_AUDIENCE` | *(unset)* | Optional `scope` and `audience` sent in the token request |
+| `HERMANO_CONFIG_FILE` | *(unset)* | Path of a YAML file defining LLM connections, MCP servers and profiles, read once at startup — see [Profiles](#profiles) |
 | `HERMANO_MCP_TOKEN` | *(unset)* | Bearer token agents must present to Hermano's MCP server at `/mcp`. While unset (here and on the Settings page), the MCP server rejects every request — see [Reporting outcomes over MCP](#mcp-endpoint-and-token) |
 | `HERMANO_DISPATCH_TIMEOUT_MS` | `1800000` (30m) | How long to poll a dispatched task before giving up and marking it `timed_out` (the agent is also asked to cancel the task) |
 | `HERMANO_AWAITING_INPUT_TIMEOUT_MS` | `86400000` (24h) | How long a delegation may wait for your reply to the agent's question before its task is cancelled and the delegation marked `timed_out` — see [Answering an agent's question](#human-input) |
@@ -67,7 +68,7 @@ All configuration options are exposed via environment variables — see `apps/se
 | `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` | `false` | Whether a successful fix also sends a (low-priority) Pushover notification — see [Notifying you via Pushover](#notifying-you-via-pushover) |
 | `LOG_LEVEL` | `info` | `fatal` / `error` / `warn` / `info` / `debug` / `trace` |
 
-All of the above except `HERMANO_DATABASE_PATH`/`HERMANO_PORT`/`STATIC_WEB_DIR`/`LOG_LEVEL`/`HERMANO_WEBHOOK_SHARED_SECRET`/`HERMANO_ALERTMANAGER_URL`/`HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` (and `OIDC_*`, which requires a restart) are also editable from the in-app Settings page — an environment variable, when set, always takes priority over whatever's saved there.
+All of the above except `HERMANO_DATABASE_PATH`/`HERMANO_CONFIG_FILE`/`HERMANO_PORT`/`STATIC_WEB_DIR`/`LOG_LEVEL`/`HERMANO_WEBHOOK_SHARED_SECRET`/`HERMANO_ALERTMANAGER_URL`/`HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` (and `OIDC_*`, which requires a restart) are also editable from the in-app Settings page — an environment variable, when set, always takes priority over whatever's saved there.
 
 The Settings page has these sections: **General** (public URL), **Dispatch** (dispatch timeout, awaiting-input timeout, poll interval), **Agents**, **Single Sign-On (OIDC)**, **Pushover**, **Message template** (default template) and **MCP server** (MCP token).
 
@@ -142,6 +143,49 @@ Worth knowing:
 - A delegation that needs the default agent when none exists ends as `dispatch_failed` with the summary "no default agent configured".
 - The dispatch timeout and poll interval are shared by all agents (Settings → Dispatch); rules can override the timeouts, see [Timeouts](#timeouts).
 - A rule can override the dispatch timeout and the awaiting-input timeout (for example a longer budget for slow database investigations); leave them empty to use the global values from Settings → Dispatch. The poll interval can't be overridden. The values are frozen onto each delegation when the rule matches, so editing a rule doesn't affect delegations already running, while a global change still applies to delegations whose rule has no override.
+
+## Profiles
+
+> [!NOTE]
+> Profiles are groundwork for a built-in agent that will replace delegating over A2A. For now they are only loaded and shown: alerts still go to [agents](#agents).
+
+LLM connections, MCP servers and profiles are defined in a YAML file whose path is set in `HERMANO_CONFIG_FILE`. A **profile** combines an LLM connection and model, a system prompt, a set of MCP servers and a tool policy.
+
+```yaml
+llms:
+  gateway:
+    baseUrl: http://gateway.ai:4000/v1 # any OpenAI-compatible API
+    apiKey: ${LLM_API_KEY} # optional
+mcpServers: # Streamable HTTP only; at most one of bearerToken, headers and oauth
+  kubernetes:
+    url: http://k8s-mcp:8080/mcp
+    bearerToken: ${K8S_MCP_TOKEN}
+  grafana:
+    url: http://grafana-mcp:8000/mcp
+    headers: { X-Api-Key: "${GRAFANA_MCP_KEY}" }
+  cloud:
+    url: https://mcp.example.com/mcp
+    oauth: # OAuth2 client credentials
+      tokenUrl: https://idp.example.com/oauth2/token
+      clientId: hermano
+      clientSecret: ${CLOUD_MCP_SECRET}
+      scope: mcp # optional, as is audience
+profiles:
+  sre:
+    default: true # exactly one profile must be the default
+    llm: gateway
+    model: some-model
+    systemPrompt: You look after a homelab cluster...
+    defaultPolicy: ask # allow, ask or deny; ask when omitted
+    mcpServers:
+      kubernetes:
+        tools: { pods_list: allow, pods_exec: deny } # exceptions to defaultPolicy
+      grafana: # no exceptions
+```
+
+- `${NAME}` is replaced with that environment variable anywhere except in a `systemPrompt`, which is always taken literally. Use `${NAME}` for a secret in a URL's path too: the dashboard shows URLs as written in the file, so a secret spelled out there would be visible.
+- The file is only read at startup. Invalid YAML, an unknown key, an unset variable, a reference to an undefined LLM or MCP server, or anything other than exactly one default profile stops startup with a message naming the problem.
+- The read-only **Profiles** page shows what was loaded, whether each MCP server is reachable, and its tools with the policy that applies to each. Use it to find the exact tool names for `tools`: it also points out exceptions that match no tool. Secrets are never shown.
 
 ## Agent contract
 

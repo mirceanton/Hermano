@@ -8,7 +8,7 @@ import { cn } from "@/lib/utils"
 function TopNav() {
   const linkClass = ({ isActive }: { isActive: boolean }) =>
     cn(
-      "rounded-md px-3 py-1 text-sm font-medium transition-colors",
+      "rounded-md px-1.5 py-1 text-sm font-medium transition-colors sm:px-3",
       isActive ? "bg-background shadow-sm" : "text-muted-foreground hover:text-foreground",
     )
 
@@ -25,6 +25,9 @@ function TopNav() {
       </NavLink>
       <NavLink to="/rules" className={linkClass}>
         Rules
+      </NavLink>
+      <NavLink to="/profiles" className={linkClass}>
+        Profiles
       </NavLink>
     </nav>
   )

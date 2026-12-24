@@ -1,0 +1,193 @@
+import { createServer, type RequestListener } from "node:http";
+import type { AddressInfo } from "node:net";
+import type { Tool } from "@modelcontextprotocol/sdk/types.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { FakeTokenEndpoint } from "../a2a/fake-token-endpoint.js";
+import { parseProfilesConfig } from "../profiles/config.js";
+import { listMcpTools, McpServerError } from "./client.js";
+import { FakeMcpServer, type FakeMcpServerOptions } from "./fake-server.js";
+
+const TOOLS: Tool[] = [
+  { name: "pods_list", description: "Lists pods", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+  { name: "pods_exec", inputSchema: { type: "object" } },
+];
+
+const running: { stop(): Promise<void> }[] = [];
+afterEach(async () => {
+  await Promise.all(running.splice(0).map((server) => server.stop()));
+});
+
+async function startMcp(options: FakeMcpServerOptions = {}): Promise<FakeMcpServer> {
+  const server = await new FakeMcpServer({ tools: TOOLS, ...options }).start();
+  running.push(server);
+  return server;
+}
+
+async function startTokens(): Promise<FakeTokenEndpoint> {
+  const endpoint = await new FakeTokenEndpoint().start();
+  running.push(endpoint);
+  return endpoint;
+}
+
+/** Lists a server's tools the way the app does: from its entry in the config file. */
+function listTools(url: string, auth = "", env: Record<string, string> = {}, timeoutMs = 5000) {
+  const config = parseProfilesConfig(`mcpServers:\n  k8s: { url: "${url}", ${auth} }`, env);
+  return listMcpTools(config.mcpServers.get("k8s")!, { timeoutMs, redact: config.redact });
+}
+
+// Each test gets its own client ID, since token providers are shared per credential set.
+let clientCounter = 0;
+const oauth = (endpoint: FakeTokenEndpoint) =>
+  `oauth: { tokenUrl: "${endpoint.url}", clientId: mcp-${++clientCounter}, clientSecret: \${SECRET}, scope: mcp }`;
+
+async function errorOf(promise: Promise<unknown>): Promise<McpServerError> {
+  const error = await promise.then(() => undefined, (err: unknown) => err);
+  expect(error).toBeInstanceOf(McpServerError);
+  return error as McpServerError;
+}
+
+describe("listMcpTools", () => {
+  it("lists tools without auth", async () => {
+    const server = await startMcp();
+
+    expect((await listTools(server.url)).map((t) => [t.name, t.description, t.annotations?.readOnlyHint])).toEqual([
+      ["pods_list", "Lists pods", true],
+      ["pods_exec", undefined, undefined],
+    ]);
+    for (const { headers } of server.requests) expect(headers.authorization).toBeUndefined();
+  });
+
+  it("sends a bearer token on every request", async () => {
+    const server = await startMcp({ accept: (h) => h.authorization === "Bearer s3cret" });
+
+    expect(await listTools(server.url, "bearerToken: ${TOKEN}", { TOKEN: "s3cret" })).toHaveLength(2);
+    expect(server.requests.length).toBeGreaterThan(1);
+  });
+
+  it("sends fixed headers on every request", async () => {
+    const server = await startMcp({ accept: (h) => h["x-api-key"] === "s3cret" && h["x-team"] === "sre" });
+
+    expect(await listTools(server.url, "headers: { X-Api-Key: ${KEY}, X-Team: sre }", { KEY: "s3cret" })).toHaveLength(2);
+  });
+
+  it("fetches an access token with OAuth client credentials, once", async () => {
+    const endpoint = await startTokens();
+    const server = await startMcp({ accept: (h) => h.authorization === "Bearer token-1" });
+    const auth = oauth(endpoint);
+
+    expect(await listTools(server.url, auth, { SECRET: "s3cret" })).toHaveLength(2);
+    expect(await listTools(server.url, auth, { SECRET: "s3cret" })).toHaveLength(2);
+
+    expect(endpoint.requests).toHaveLength(1);
+    expect(Object.fromEntries(endpoint.requests[0]!.form)).toMatchObject({ grant_type: "client_credentials", client_secret: "s3cret", scope: "mcp" });
+  });
+
+  it("fetches a new access token once when the server rejects the cached one", async () => {
+    const endpoint = await startTokens();
+    let valid = "Bearer token-1";
+    const server = await startMcp({ accept: (h) => h.authorization === valid });
+    const auth = oauth(endpoint);
+    await listTools(server.url, auth, { SECRET: "s3cret" });
+
+    valid = "Bearer token-2";
+    expect(await listTools(server.url, auth, { SECRET: "s3cret" })).toHaveLength(2);
+
+    valid = "none";
+    await expect(listTools(server.url, auth, { SECRET: "s3cret" })).rejects.toThrow("HTTP 401");
+    expect(endpoint.issued).toEqual(["token-1", "token-2", "token-3"]);
+  });
+
+  it("follows pagination", async () => {
+    const server = await startMcp({ pageSize: 1 });
+    expect((await listTools(server.url)).map((t) => t.name)).toEqual(["pods_list", "pods_exec"]);
+  });
+
+  it("finds no tools on a server that doesn't offer any", async () => {
+    const server = await startMcp({ tools: undefined });
+    expect(await listTools(server.url)).toEqual([]);
+  });
+
+  it("ends the session it started", async () => {
+    const server = await startMcp();
+    await listTools(server.url);
+    await vi.waitFor(() => {
+      expect(server.requests.at(-1)!.method).toBe("DELETE");
+      expect(server.sessions.size).toBe(0);
+    });
+  });
+
+  it("explains why a server is unreachable", async () => {
+    const stopped = await startMcp();
+    await stopped.stop();
+    expect((await errorOf(listTools(stopped.url))).message).toMatch(/ECONNREFUSED/);
+
+    const rejecting = await startMcp({ accept: () => false });
+    expect((await errorOf(listTools(rejecting.url))).message).toBe("the server answered HTTP 401");
+  });
+
+  it("gives up on a server that doesn't answer in time", async () => {
+    const server = await startMcp({ hang: true });
+    expect((await errorOf(listTools(server.url, "", {}, 100))).message).toBe("the server did not answer within 0.1s");
+  });
+
+  it("surfaces a token endpoint failure", async () => {
+    const endpoint = await startTokens();
+    endpoint.failure = { status: 401, body: { error: "invalid_client" } };
+    const server = await startMcp();
+
+    expect((await errorOf(listTools(server.url, oauth(endpoint), { SECRET: "s3cret" }))).message).toMatch(/OAuth token endpoint .*HTTP 401 \(invalid_client\)/);
+    expect(server.requests).toEqual([]);
+  });
+
+  /** A plain HTTP server, for answers no MCP server would give. */
+  async function startHttp(handler: RequestListener): Promise<string> {
+    const server = createServer(handler);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    running.push({ stop: () => new Promise((resolve) => (server.closeAllConnections(), server.close(() => resolve()))) });
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+  }
+
+  it.each(["s3cret is not JSON", '{"s3cret-key":1}'])("doesn't quote an invalid response (%s)", async (body) => {
+    const url = await startHttp((_req, res) => res.setHeader("content-type", "application/json").end(body));
+    expect((await errorOf(listTools(url))).message).toBe("the server sent an invalid response");
+  });
+
+  it("follows a redirect within the server, e.g. to a trailing slash, with its credentials", async () => {
+    const server = await startMcp({ accept: (h) => h["x-api-key"] === "s3cret", redirect: (url) => (url === "/mcp" ? "/mcp/" : undefined) });
+    expect(await listTools(server.url, "headers: { X-Api-Key: s3cret }")).toHaveLength(2);
+  });
+
+  it.each(["POST", "GET", "DELETE"])("never sends credentials to another origin a %s is redirected to", async (method) => {
+    const received: unknown[] = [];
+    const other = await startHttp((req, res) => (received.push(req.headers), res.writeHead(500).end()));
+    const endpoint = await startTokens();
+    for (const auth of ["headers: { X-Api-Key: s3cret }", "bearerToken: s3cret", oauth(endpoint)]) {
+      const server = await startMcp({ redirect: (_url, m) => (m === method ? other : undefined) });
+      const listing = listTools(server.url, auth, { SECRET: "s3cret" });
+      if (method === "POST") expect((await errorOf(listing)).message).toBe("the server answered HTTP 307");
+      else await listing;
+      await vi.waitFor(() => expect(server.requests.map((r) => r.method)).toContain(method));
+    }
+    expect(received).toEqual([]);
+  });
+
+  it("keeps secrets a server echoes back out of the error", async () => {
+    const endpoint = await startTokens();
+    // Answers every request with a JSON-RPC error quoting the credentials it was sent.
+    const url = await startHttp((req, res) => {
+      let body = "";
+      req.on("data", (chunk) => (body += chunk));
+      req.on("end", () => {
+        const { id } = JSON.parse(body) as { id: number };
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: `bad credentials: ${req.headers.authorization}` } }));
+      });
+    });
+
+    const bearer = await errorOf(listTools(url, "bearerToken: ${TOKEN}", { TOKEN: "s3cret" }));
+    expect(bearer.message).toContain("bad credentials: Bearer ${TOKEN}");
+    const token = await errorOf(listTools(url, oauth(endpoint), { SECRET: "s3cret" }));
+    expect(token.message).toContain("bad credentials: Bearer [redacted]");
+    expect(token.cause).toBeUndefined();
+  });
+});

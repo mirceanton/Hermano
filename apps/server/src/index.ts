@@ -47,6 +47,11 @@ async function main(): Promise<void> {
       ? `default (env) agent enabled (agent card: ${config.envAgent.cardUrl})`
       : "no agent defined via environment (HERMANO_AGENT_URL unset) — manage agents on the Settings page",
   );
+  app.log.info(
+    config.profiles
+      ? `config file loaded: ${config.profiles.profiles.size} profile(s), ${config.profiles.mcpServers.size} MCP server(s), ${config.profiles.llms.size} LLM connection(s)`
+      : "no config file (HERMANO_CONFIG_FILE unset) — no profiles are defined",
+  );
   const agentWarning = rulesWithoutAgentWarning(db);
   if (agentWarning) app.log.warn(agentWarning);
   app.log.info(
