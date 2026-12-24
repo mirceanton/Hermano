@@ -11,7 +11,8 @@ import { reachedLimits } from "./limits.js";
 import { LIMIT_RESULT, REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
 import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
 import { isQuestion, isValidQuestion } from "./requests.js";
-import { loadRun, markCallStarted, requestInput, saveCallResult, saveDecisions, saveReport, saveTurn, saveUserMessage, type RunState } from "./store.js";
+import { loadRun, markCallStarted, requestInput, saveCallResult, saveDecisions, saveReport, saveServerStatus, saveTurn, saveUserMessage, type RunState } from "./store.js";
+import { requestTurn } from "./retry.js";
 import type { RunTools } from "./tools.js";
 
 /**
@@ -30,6 +31,8 @@ export interface RunContext {
   llm: LlmClient;
   tools: RunTools;
   limits: RunLimits;
+  /** Called with what is holding the run up, and with null once nothing is anymore. */
+  onProblem: (problem: string | null) => void;
   /** Stops the run, including a request in flight; its reason is thrown. Nothing is stored after that. */
   signal: AbortSignal;
 }
@@ -43,7 +46,7 @@ export interface RunContext {
  * No turn follows the one that reaches a limit. It is only finished if it ends with a report.
  */
 export async function runLoop(ctx: RunContext): Promise<RunEnd> {
-  const { db, delegationId, llm, tools, limits, signal } = ctx;
+  const { db, delegationId, tools, limits, signal } = ctx;
   for (;;) {
     signal.throwIfAborted();
     const run = loadRun(db, delegationId);
@@ -74,6 +77,8 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
 
     if (last?.kind === "turn") {
       const open = callsToFinish(last.calls);
+      // Comes first, as it decides what is done with them. Nobody should be asked about a call that can't be made either.
+      await tools.reach(open.map((candidate) => candidate.name));
       const call = open.find((candidate) => !mustAsk(ctx, candidate));
       if (call) {
         const report = await executeCall(ctx, call, last.calls);
@@ -91,6 +96,9 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
       }
     }
 
+    await tools.refresh();
+    if (saveServerStatus(db, delegationId, tools.status())) continue;
+
     const offered = [REPORT_TOOL, ASK_TOOL, ...tools.definitions()];
     let request = toMessages(run, offered);
     let turn: LlmTurn | undefined;
@@ -99,7 +107,7 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
       if ("tooLong" in request) return { type: "failed", summary: request.tooLong };
       const { messages, estimatedTokens } = request;
       try {
-        turn = await llm.complete({ model: run.model, messages, tools: offered }, signal);
+        turn = await requestTurn(ctx, { model: run.model, messages, tools: offered }, turns);
         underestimatedTokens = underestimate(estimatedTokens, turn.usage.input);
       } catch (err) {
         if (!(err instanceof LlmError && err.tooLong)) throw err;
@@ -109,7 +117,6 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
         console.warn(`delegate: the LLM gateway rejected a request of delegation ${delegationId} as too long; trying again with less of its tool results`);
       }
     }
-    signal.throwIfAborted();
     if (saveTurn(db, delegationId, turn, underestimatedTokens)) {
       console.warn(`delegate: the LLM gateway didn't report the token usage of a turn of delegation ${delegationId}; the token limit only counts what it does report`);
     }

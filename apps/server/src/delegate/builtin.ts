@@ -6,12 +6,14 @@ import type { DbClient } from "../db/client.js";
 import type { AlertRow, DelegationRow } from "../db/schema.js";
 import type { ProfileConfig, ProfilesConfig } from "../profiles/config.js";
 import type { OutcomeDetails } from "../pushover/notify.js";
+import { MAX_TIMER_MS } from "../lib/backoff.js";
 import { LlmClient } from "../run/llm.js";
 import { runLoop, RunTakenOverError, type RunEnd } from "../run/loop.js";
 import { buildSystemPrompt } from "../run/prompt.js";
 import { callsAwaitingInput, isQuestion } from "../run/requests.js";
-import { saveAnswers, saveDecisions, startRun } from "../run/store.js";
-import { RunTools } from "../run/tools.js";
+import { OUTAGE_NOTE_AFTER_MS } from "../run/retry.js";
+import { getUnreachableServers, saveAnswers, saveDecisions, saveServerStatus, startRun } from "../run/store.js";
+import { describeUnreachable, RunTools } from "../run/tools.js";
 import {
   delegationDeadline,
   DelegationNotFoundError,
@@ -26,9 +28,6 @@ import {
   recordDelegationOutcome,
   type DelegationTimeouts,
 } from "./queries.js";
-
-/** The longest delay a timer can have. */
-const MAX_TIMER_MS = 2 ** 31 - 1;
 
 class RunTimeoutError extends Error {}
 
@@ -119,6 +118,8 @@ export function approveAllRemainingCalls(db: DbClient, delegationId: number, aut
 export interface BuiltinRunOptions {
   /** The first message to the model: the rendered message template. */
   prompt: string;
+  /** Whether Hermano was restarted since the delegation was made. */
+  resumed?: boolean;
   timeouts: DelegationTimeouts;
   /** The default limits, which the delegation's own win over. */
   limits: RunLimits;
@@ -161,12 +162,15 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
     const current = getDelegation(db, delegation.id) ?? delegation;
     return current.dispatchedAt ? delegationDeadline(current, opts.timeouts) : connectingSince + delegationTimeouts(current, opts.timeouts).dispatchTimeoutMs;
   });
+  // What is holding the run up, which explains why it ran out of time.
+  let problem: string | null = null;
+  const onProblem = (current: string | null) => void (problem = current);
   try {
     for (;;) {
       // Comes first because a resumed run may be waiting already, which was notified when it started to.
       await untilAnswered(db, delegation.id, active);
       deadline.recheck();
-      const end = await runUntilItStops(db, config, profile, alert, delegation, signal, opts);
+      const end = await runUntilItStops(db, config, profile, alert, delegation, signal, onProblem, opts);
       if (end?.type !== "awaiting_input") {
         if (end) finish(db, alert, delegation.id, end, opts);
         return;
@@ -180,9 +184,10 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
     if (signal.aborted) {
       // Anything but the deadline means that the delegation has already been finished, or is to be resumed by the next start.
       if (!(signal.reason instanceof RunTimeoutError)) return;
-      if (!started) dispatchFailed("gave up connecting to the MCP servers: the dispatch timeout passed");
+      const lastProblem = problem ? `. Last problem: ${problem}` : "";
+      if (!started) dispatchFailed(`gave up connecting to the MCP servers: the dispatch timeout passed${lastProblem}`);
       else if (current.state === "awaiting_input") record(db, alert, delegation.id, "timed_out", "gave up waiting for input: no reply was given in time", opts);
-      else record(db, alert, delegation.id, "timed_out", "gave up waiting for the agent to finish", opts);
+      else record(db, alert, delegation.id, "timed_out", `gave up waiting for the agent to finish${lastProblem}`, opts);
       return;
     }
     const reason = describe(err, config);
@@ -203,7 +208,9 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
 /**
  * Runs the loop from what is stored, starting the run if it hasn't been, until
  * it ends or has to wait for a person. The MCP servers are only connected
- * meanwhile: a wait can take hours, which few sessions survive. Returns null if the delegation can't be started anymore.
+ * meanwhile: a wait can take hours, which few sessions survive. If none is reachable, a
+ * fresh start fails, whereas a run that continues keeps trying until it times out: what it has
+ * done so far, or a person's answer, shouldn't be lost because the servers aren't back yet. Returns null if the delegation can't be started anymore.
  */
 async function runUntilItStops(
   db: DbClient,
@@ -212,17 +219,27 @@ async function runUntilItStops(
   alert: AlertRow,
   delegation: DelegationRow,
   signal: AbortSignal,
+  onProblem: (problem: string | null) => void,
   opts: BuiltinRunOptions,
 ): Promise<RunEnd | null> {
   const delegationId = delegation.id;
-  const tools = await RunTools.connect(config, profile, signal);
+  const started = getDelegation(db, delegationId)?.dispatchedAt != null;
+  const tools = await RunTools.connect(config, profile, signal, {
+    patient: started || !!opts.resumed,
+    missing: getUnreachableServers(db, delegationId),
+    onWaiting: (servers, waitedMs) => {
+      onProblem(describeUnreachable(servers));
+      if (started && waitedMs >= OUTAGE_NOTE_AFTER_MS) saveServerStatus(db, delegationId, servers);
+    },
+  });
+  onProblem(null);
   try {
-    if (getDelegation(db, delegationId)?.dispatchedAt == null) {
+    if (!started) {
       if (!startRun(db, delegationId, { systemPrompt: buildSystemPrompt(profile.systemPrompt), model: profile.model, contextLimit: profile.contextLimit, prompt: opts.prompt })) return null;
       console.info(`delegate: running ${alert.fingerprint} with profile ${profile.name}`);
     }
     const llm = new LlmClient(config.llms.get(profile.llm)!, config.redact);
-    return await runLoop({ db, delegationId, llm, tools, limits: delegationLimits(delegation, opts.limits), signal });
+    return await runLoop({ db, delegationId, llm, tools, limits: delegationLimits(delegation, opts.limits), onProblem, signal });
   } finally {
     const closed = tools.close();
     // The process is about to end, and the servers should still be told that the call in progress and the session are over.
