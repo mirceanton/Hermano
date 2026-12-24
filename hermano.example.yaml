@@ -1,0 +1,74 @@
+# A complete example of Hermano's config file. Copy it, keep what you need, and
+# set HERMANO_CONFIG_FILE to its path. It is read once at startup, and any
+# mistake in it stops startup with a message that names the problem.
+#
+# ${NAME} is replaced with that environment variable, except in a systemPrompt.
+# Keep secrets out of this file that way.
+
+# LLM connections: any API compatible with OpenAI's Chat Completions.
+llms:
+  gateway:
+    baseUrl: http://gateway.example.internal:4000/v1
+    apiKey: ${LLM_API_KEY} # leave it out if the gateway needs no key
+  local:
+    baseUrl: http://llm.example.internal:8000/v1
+
+# MCP servers, over Streamable HTTP only. Each takes at most one of
+# bearerToken, headers and oauth.
+mcpServers:
+  kubernetes:
+    url: http://kubernetes-mcp.example.internal:8080/mcp
+    bearerToken: ${KUBERNETES_MCP_TOKEN}
+  grafana:
+    url: http://grafana-mcp.example.internal:8000/mcp
+    headers:
+      X-Api-Key: ${GRAFANA_MCP_KEY}
+  storage:
+    url: https://storage-mcp.example.com/mcp
+    oauth: # OAuth2 client credentials
+      tokenUrl: https://auth.example.com/oauth2/token
+      clientId: hermano
+      clientSecret: ${STORAGE_MCP_SECRET}
+      scope: mcp # optional
+      audience: storage-mcp # optional
+  docs:
+    url: http://docs-mcp.example.internal:8080/mcp # no authentication
+
+# Agents: an LLM and model, a prompt, MCP servers and what may be done with
+# their tools. Delegation rules pick a profile by its name.
+profiles:
+  sre:
+    default: true # exactly one profile must be the default
+    llm: gateway
+    model: some-model
+    contextLimit: 200000 # the model's context window in tokens; default 128000
+    systemPrompt: |
+      You look after a homelab Kubernetes cluster that is managed with GitOps.
+      Start with the events and logs of the affected workload.
+      Restarting a pod is fine. Never change a manifest in the cluster: report
+      the change that is needed instead.
+    defaultPolicy: ask # allow, ask or deny; default ask
+    mcpServers:
+      kubernetes:
+        tools: # exceptions to defaultPolicy, by the server's own tool names
+          pods_list: allow
+          pods_log: allow
+          events_list: allow
+          pods_exec: deny
+      grafana: # no exceptions
+      docs:
+        tools:
+          search: allow
+
+  storage:
+    llm: local
+    model: some-small-model
+    contextLimit: 32000
+    systemPrompt: You look after backups and disks. Never delete a backup.
+    defaultPolicy: deny # only what is listed below can be used
+    mcpServers:
+      storage:
+        tools:
+          backups_list: allow
+          volumes_usage: allow
+          backups_run: ask

@@ -11,4 +11,8 @@ data/
 *.sqlite3-shm
 
 .env
+
+# An operator's own config file, and the database backup from the upgrade guide.
+/hermano.yaml
+/hermano-backup/
 .playwright*
