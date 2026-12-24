@@ -12,7 +12,7 @@ import { updateSettingsRow } from "../settings/queries.js";
 import { bearerAuth, createAgent, deleteAgent, headersAuth, NO_AUTH, oauthAuth, type StoredAgentAuth } from "../agents/queries.js";
 import {
   approveAllRemaining,
-  cancelAwaitingForResolvedAlerts,
+  cancelWaitingForResolvedAlerts,
   cancelDelegation,
   cancelDelegationWithEffectiveConfig,
   dispatch,
@@ -920,7 +920,7 @@ describe("awaiting input", () => {
       const registered = createAgent(db, { name: "agent-resolve", cardUrl: agent.agentCardUrl, ...NO_AUTH });
       db.update(delegations).set({ agentId: registered.id }).where(eq(delegations.id, delegation.id)).run();
 
-      await cancelAwaitingForResolvedAlerts(db, loadConfig(BASE_ENV), [alert]);
+      await cancelWaitingForResolvedAlerts(db, loadConfig(BASE_ENV), [alert]);
 
       expect(getLatestDelegation(db, alert.id)).toMatchObject({
         state: "finished",
@@ -938,7 +938,7 @@ describe("awaiting input", () => {
       dispatch(db, clientFor(agent), [alert], FAST);
       await waitForState(db, alert.id, "running");
 
-      await cancelAwaitingForResolvedAlerts(db, loadConfig(BASE_ENV), [alert]);
+      await cancelWaitingForResolvedAlerts(db, loadConfig(BASE_ENV), [alert]);
 
       expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "running", outcome: null });
       expect(agent.canceledTaskIds).toEqual([]);
@@ -948,7 +948,7 @@ describe("awaiting input", () => {
       const { db, alert, delegation } = await dispatchUntilAsked();
       recordAgentReport(db, delegation.delegationToken!, { outcome: "needs_human", summary: "can't tell" });
 
-      await cancelAwaitingForResolvedAlerts(db, loadConfig(BASE_ENV), [alert]);
+      await cancelWaitingForResolvedAlerts(db, loadConfig(BASE_ENV), [alert]);
 
       expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "finished", outcome: "needs_human", summary: "can't tell" });
     });

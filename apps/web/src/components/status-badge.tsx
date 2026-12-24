@@ -1,13 +1,19 @@
-import type { DelegationOutcome, DelegationState } from "@hermano/shared"
+import type { DelegationOutcome, DelegationState, ParallelRunLimit } from "@hermano/shared"
 import { Badge } from "@/components/ui/badge"
 import { cn } from "@/lib/utils"
 
 type Variant = "outline" | "default" | "destructive" | "secondary"
 
 const STATE_BADGE: Record<Exclude<DelegationState, "finished">, { label: string; variant: Variant; className?: string }> = {
-  pending: { label: "pending", variant: "outline" },
+  pending: { label: "starting", variant: "outline" },
   running: { label: "running", variant: "secondary" },
   awaiting_input: { label: "awaiting input", variant: "outline", className: "ring-1 ring-primary/50" },
+}
+
+/** Why a run waits for its turn, by the limit that is reached. */
+export const SLOT_REASON: Record<ParallelRunLimit, string> = {
+  global: "The limit on parallel runs is reached.",
+  rule: "The limit on parallel runs of the same rule is reached.",
 }
 
 const OUTCOME_BADGE: Record<DelegationOutcome, { label: string; variant: Variant; className?: string }> = {
@@ -30,20 +36,22 @@ export function isRetryableOutcome(outcome: DelegationOutcome | null | undefined
   return outcome != null && RETRYABLE_OUTCOMES.includes(outcome)
 }
 
-/** A finished delegation shows its outcome; one still in flight shows its state. */
+/** A finished delegation shows its outcome; one still in flight shows its state, or that it waits for its turn: to start, or to continue after an answer. */
 export function StatusBadge({
   state,
   outcome,
+  waitingForSlot,
   className,
 }: {
   state: DelegationState
+  waitingForSlot: ParallelRunLimit | null
   outcome: DelegationOutcome | null
   className?: string
 }) {
-  const badge = outcome ? OUTCOME_BADGE[outcome] : state === "finished" ? null : STATE_BADGE[state]
+  const badge = outcome ? OUTCOME_BADGE[outcome] : state === "finished" ? null : waitingForSlot ? { ...STATE_BADGE.pending, label: state === "pending" ? "queued" : "waiting to continue" } : STATE_BADGE[state]
   if (!badge) return null
   return (
-    <Badge variant={badge.variant} className={cn(badge.className, className)}>
+    <Badge variant={badge.variant} className={cn(badge.className, className)} title={!outcome && waitingForSlot ? SLOT_REASON[waitingForSlot] : undefined}>
       {badge.label}
     </Badge>
   )

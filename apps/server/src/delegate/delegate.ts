@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { TaskNotFoundError } from "@a2a-js/sdk/errors";
-import { eq, inArray } from "drizzle-orm";
+import { asc, eq, inArray } from "drizzle-orm";
 import { A2aClient, isTerminalState, type A2aClientLike, type A2aTaskSnapshot } from "../a2a/client.js";
 import { buildHitlResponse } from "../a2a/hitl.js";
 import { withReportFooter } from "../a2a/message.js";
@@ -9,6 +9,7 @@ import type { DelegationOutcome, DelegationState, HitlDecision, HitlRequestPart 
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import { alerts, delegations, type AgentRow, type AlertRow, type DelegationRow } from "../db/schema.js";
+import { getAlertById } from "../alerts/queries.js";
 import { getAgent } from "../agents/queries.js";
 import { getRule } from "../rules/queries.js";
 import { notifyAwaitingInput, notifyDelegationOutcome, type OutcomeDetails } from "../pushover/notify.js";
@@ -49,8 +50,10 @@ const SEND_ACCEPT_TIMEOUT_MS = 15_000;
 const CANCEL_TASK_TIMEOUT_MS = 5_000;
 /** How long a delegation may wait for a human reply when nothing says otherwise (the config default is the same). */
 const DEFAULT_AWAITING_INPUT_TIMEOUT_MS = 24 * 60 * 60_000;
-/** How long a rule-matched alert may sit "pending" before the sweeper gives up on it (crash-recovery net). */
+/** How long a delegation to an A2A agent may sit "pending" before the sweeper gives up on it (crash-recovery net). */
 const PENDING_GRACE_MS = 2 * 60_000;
+/** The summary of a delegation cancelled because its alert resolved before the built-in agent's run started. */
+const UNSTARTED_SUMMARY = "alert resolved before the run started";
 /** How often the stale-delegation sweeper runs. */
 const SWEEP_INTERVAL_MS = 60_000;
 
@@ -187,13 +190,13 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
   }
 }
 
-/** Starts, or after a restart resumes, the built-in agent's run for a delegation. Returns immediately. */
+/** Starts, or after a restart resumes, the built-in agent's run for a delegation, as soon as there is a slot for it. Returns immediately. */
 function runOnProfile(db: DbClient, config: Config, alert: AlertRow, delegation: DelegationRow, opts: DispatchOptions, resumed = false): void {
-  const run = async () => {
-    const prompt = renderDelegationBody(db, alert, delegation, opts.publicUrl ?? "");
-    await runDelegation(db, config.profiles, alert, delegation, { prompt, resumed, timeouts: globalTimeouts(opts), limits: config.limits, onOutcome: opts.onOutcome, onAwaitingInput: opts.onAwaitingInput });
-  };
-  void run().catch((err) => {
+  // The prompt and the timeouts are only resolved when needed: the alert and the settings may change while the run waits for its turn.
+  const renderPrompt = () => renderDelegationBody(db, getAlertById(db, alert.id) ?? alert, delegation, effectivePublicUrl(config, getSettingsRow(db)));
+  const timeouts = () => effectiveDispatchConfig(config, getSettingsRow(db));
+  const { onOutcome, onAwaitingInput } = opts;
+  void runDelegation(db, config.profiles, alert, delegation, { renderPrompt, resumed, timeouts, limits: config.limits, parallelRuns: config.parallelRuns, onOutcome, onAwaitingInput }).catch((err) => {
     console.error(`delegate: unexpected error running alert ${alert.fingerprint}`, err);
   });
 }
@@ -236,7 +239,7 @@ export async function cancelDelegation(db: DbClient, client: A2aClientLike | nul
  * cancelDelegation() above (kept separately injectable-client for direct
  * unit testing with a fake client). A delegation to a profile has no agent to
  * tell: its run is stopped instead, with whatever request it has in flight,
- * even if it is still connecting to its MCP servers.
+ * even if it is still waiting for a slot or connecting to its MCP servers.
  */
 export async function cancelDelegationWithEffectiveConfig(db: DbClient, alertId: number): Promise<void> {
   const delegation = getLatestDelegation(db, alertId);
@@ -249,10 +252,10 @@ export async function cancelDelegationWithEffectiveConfig(db: DbClient, alertId:
   return cancelDelegation(db, client, alertId);
 }
 
-/** Renders the message body from the effective template: the matching rule's override, else the Settings-page default, else the built-in. */
+/** Renders the message body from the effective template: the matching rule's override (as it was at match time if the rule is gone), else the Settings-page default, else the built-in. */
 function renderDelegationBody(db: DbClient, alert: AlertRow, delegation: DelegationRow | null, publicUrl: string): string {
   const rule = delegation?.ruleId != null ? getRule(db, delegation.ruleId) : null;
-  const template = effectiveMessageTemplate(rule?.messageTemplate, getSettingsRow(db).messageTemplate);
+  const template = effectiveMessageTemplate(rule ? rule.messageTemplate : delegation?.ruleSnapshot.messageTemplate, getSettingsRow(db).messageTemplate);
   const vars = templateVariables(alert, {
     timesFired: countAlertTriggers(db, alert.id),
     ruleName: delegation?.ruleSnapshot.name ?? "",
@@ -414,7 +417,8 @@ async function trackTask(
  * reason; a task the agent no longer knows fails too. A delegation to an agent
  * without a task ID (still pending) is left to the sweeper. Runs of the built-in
  * agent continue from their last saved step, under the same deadlines, and
- * those that hadn't started yet do so now. Like dispatch(), it
+ * those that hadn't started yet do so now, as far as there are slots: the runs that had
+ * one when the server stopped get theirs back first, then the oldest delegations. Like dispatch(), it
  * returns immediately and the trackers and runs go on by themselves.
  */
 export function resumeRunningDelegations(db: DbClient, config: Config): void {
@@ -424,9 +428,11 @@ export function resumeRunningDelegations(db: DbClient, config: Config): void {
     .from(delegations)
     .innerJoin(alerts, eq(delegations.alertId, alerts.id))
     .where(inArray(delegations.state, ["pending", "running", "awaiting_input"]))
+    .orderBy(asc(delegations.delegatedAt), asc(delegations.id))
     .all();
+  const hadSlot = ({ delegation }: (typeof rows)[number]) => delegation.state === "running" && !delegation.queuedSince;
 
-  for (const { delegation, alert } of rows) {
+  for (const { delegation, alert } of [...rows.filter(hadSlot), ...rows.filter((row) => !hadSlot(row))]) {
     if (usesProfile(delegation)) {
       if (cancelIfResolvedMeanwhile(db, alert, delegation)) continue;
       console.info(`delegate: resuming the ${delegation.state} run for ${alert.fingerprint}`);
@@ -451,11 +457,11 @@ export function resumeRunningDelegations(db: DbClient, config: Config): void {
 /**
  * Cancels the built-in agent's delegation if its alert resolved before the run started, or
  * while it waited for input but Hermano stopped before cancelling it (see
- * cancelAwaitingForResolvedAlerts). A run that only asked after its alert resolved keeps waiting.
+ * cancelWaitingForResolvedAlerts). A run that only asked after its alert resolved keeps waiting.
  */
 function cancelIfResolvedMeanwhile(db: DbClient, alert: AlertRow, { id, state, awaitingSince }: DelegationRow): boolean {
   if (!alert.resolvedAt) return false;
-  if (state === "pending") cancelRunningDelegation(db, alert.id, "alert resolved before the run started", ["pending"]);
+  if (state === "pending") cancelRunningDelegation(db, alert.id, UNSTARTED_SUMMARY, ["pending"]);
   else if (state === "awaiting_input" && awaitingSince && alert.resolvedAt >= awaitingSince) cancelAwaitingDelegation(db, alert.id, "alert resolved before input was given", id);
   else return false;
   console.info(`delegate: cancelled delegation ${id}, its alert ${alert.fingerprint} resolved`);
@@ -590,13 +596,22 @@ export async function submitDecisionWithEffectiveConfig(db: DbClient, delegation
  * Cancels the delegations of resolved alerts that were waiting for input: with
  * the alert gone there's nothing left to act on, so the answer is moot. Each
  * becomes `cancelled` ("alert resolved before input was given") and its task
- * is cancelled on the agent, best-effort, or its run stopped. Delegations that are still running
- * are left alone — the agent keeps working on a resolved alert.
+ * is cancelled on the agent, best-effort, or its run stopped. So do those whose run of the
+ * built-in agent hasn't started, most likely because it is queued. Delegations that are still running
+ * are left alone — the agent keeps working on a resolved alert. That includes a run
+ * that waits for a slot after an answer: a person has just told it to go on.
  */
-export async function cancelAwaitingForResolvedAlerts(db: DbClient, config: Config, resolvedAlerts: AlertRow[]): Promise<void> {
+export async function cancelWaitingForResolvedAlerts(db: DbClient, config: Config, resolvedAlerts: AlertRow[]): Promise<void> {
   const opts = effectiveDispatchOptions(db, config);
   for (const alert of resolvedAlerts) {
     const delegation = getLatestDelegation(db, alert.id);
+    if (delegation?.state === "pending" && usesProfile(delegation)) {
+      cancelRunningDelegation(db, alert.id, UNSTARTED_SUMMARY, ["pending"]);
+      stopRun(delegation.id);
+      console.info(`delegate: cancelled delegation ${delegation.id} before it started, its alert ${alert.fingerprint} resolved`);
+      opts.onOutcome?.(alert, "cancelled", UNSTARTED_SUMMARY);
+      continue;
+    }
     if (delegation?.state !== "awaiting_input") continue;
 
     // Recorded before the agent is told, so the tracker seeing the task end can't record its own summary first.
@@ -662,8 +677,8 @@ async function afterSweep(db: DbClient, config: Config, row: DelegationRow, opts
 }
 
 /**
- * Periodically marks delegations stuck "pending" (past pendingGrace) as dispatch_failed,
- * and delegations stuck "running" (past dispatchTimeout, not counting time awaiting input) or "awaiting_input" (past the awaiting-input timeout) as timed_out. In
+ * Periodically marks A2A delegations stuck "pending" (past pendingGrace) as dispatch_failed,
+ * and delegations stuck "running" (past dispatchTimeout, not counting time awaiting input or a slot) or "awaiting_input" (past the awaiting-input timeout) as timed_out. In
  * normal operation the dispatch worker resolves its own row directly once
  * its task finishes; this only matters as a restart-recovery net if the
  * server itself crashes/restarts mid-poll. The timeouts are resolved

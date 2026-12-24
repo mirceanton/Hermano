@@ -3,7 +3,7 @@ import Fastify from "fastify";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import { afterEach, expect, vi } from "vitest";
-import type { ConversationPart, DelegationConversation, HitlToolDecision } from "@hermano/shared";
+import type { ConversationPart, DelegationConversation, DelegationLogEntry, HitlToolDecision, LabelMap, Paginated } from "@hermano/shared";
 import { registerAlertRoutes } from "../api/routes/alerts.js";
 import { registerDelegationRoutes } from "../api/routes/delegations.js";
 import { registerRuleRoutes } from "../api/routes/rules.js";
@@ -15,7 +15,7 @@ import { runMigrations } from "../db/migrate.js";
 import { alerts } from "../db/schema.js";
 import { FakeMcpServer, type FakeMcpServerOptions } from "../mcp/fake-server.js";
 import { parseProfilesConfig } from "../profiles/config.js";
-import { FakeLlm } from "../run/fake-llm.js";
+import { FakeLlm, type ScriptedTurn } from "../run/fake-llm.js";
 import { createRule } from "../rules/queries.js";
 import { getLatestDelegation } from "./queries.js";
 
@@ -62,6 +62,25 @@ export async function passTime(condition: () => boolean, stepMs = 500): Promise<
 }
 
 export const startLlm = (...script: ConstructorParameters<typeof FakeLlm>[0]) => started(new FakeLlm(script));
+/** An LLM that answers each request only when the test says so. The requests are told apart by the fingerprint of the alert they are about. */
+export async function startGatedLlm() {
+  const open = new Map<string, (turn: ScriptedTurn) => void>();
+  const hold = () =>
+    new Promise<ScriptedTurn>((resolve) => {
+      const prompt = llm.requests.at(-1)!.body.messages[1]!.content as string;
+      open.set(/Fingerprint: (\S+)/.exec(prompt)![1]!, resolve);
+    });
+  const llm: FakeLlm = await startLlm(...Array.from({ length: 200 }, () => hold));
+  /** Waits until the runs of exactly these alerts, given in alphabetical order, have a request open. */
+  const asking = (...fingerprints: string[]) => vi.waitFor(() => expect([...open.keys()].sort()).toEqual(fingerprints), { timeout: 4000, interval: 2 });
+  /** Answers the open request of an alert's run. Without a turn, it only forgets about it. */
+  const answer = (fingerprint: string, turn?: ScriptedTurn) => {
+    const resolve = open.get(fingerprint)!;
+    open.delete(fingerprint);
+    if (turn) resolve(turn);
+  };
+  return { llm, asking, answer };
+}
 export const startMcp = (options: FakeMcpServerOptions) => started(new FakeMcpServer(options));
 
 export const PUSHOVER_ENV = { HERMANO_PUSHOVER_API_TOKEN: "a", HERMANO_PUSHOVER_USER_KEY: "u" };
@@ -120,15 +139,25 @@ profiles:
   registerDelegationRoutes(app, db);
   registerRuleRoutes(app, db, config);
 
-  const fire = async (fingerprint = "fp", status: "firing" | "resolved" = "firing") => {
+  const fire = async (fingerprint = "fp", status: "firing" | "resolved" = "firing", alertname = "Disk") => {
     const payload = {
-      alerts: [{ status, fingerprint, labels: { alertname: "Disk" }, annotations: {}, startsAt: new Date().toISOString(), endsAt: "0001-01-01T00:00:00Z", generatorURL: "" }],
+      alerts: [{ status, fingerprint, labels: { alertname }, annotations: {}, startsAt: new Date().toISOString(), endsAt: "0001-01-01T00:00:00Z", generatorURL: "" }],
     };
     expect((await app.inject({ method: "POST", url: "/api/webhook", payload })).statusCode).toBe(200);
     return db.select().from(alerts).where(eq(alerts.fingerprint, fingerprint)).get()!.id;
   };
-  const addRule = (input: { profile?: string | null; agentId?: number | null; dispatchTimeoutMs?: number; awaitingInputTimeoutMs?: number; maxTurns?: number; maxTokens?: number; messageTemplate?: string; yolo?: boolean } = {}) =>
+  const addRule = (input: { name?: string; matchers?: LabelMap; profile?: string | null; agentId?: number | null; dispatchTimeoutMs?: number; awaitingInputTimeoutMs?: number; maxTurns?: number; maxTokens?: number; messageTemplate?: string; yolo?: boolean } = {}) =>
     createRule(db, { name: "disks", matchers: { alertname: "Disk" }, enabled: true, agentId: null, ...input });
+  /** Delegates an alert by hand. */
+  const delegate = async (alertId: number) => expect((await app.inject({ method: "POST", url: `/api/alerts/${alertId}/delegate`, payload: {} })).statusCode).toBe(200);
+  const cancel = async (alertId: number) => (await app.inject({ method: "POST", url: `/api/alerts/${alertId}/delegation/cancel` })).statusCode;
+  /** What the log says about each delegation, by fingerprint: its outcome or state, and which limit makes it wait. */
+  const statuses = async () =>
+    Object.fromEntries(
+      (await app.inject({ url: "/api/delegations" }))
+        .json<Paginated<DelegationLogEntry>>()
+        .data.map(({ fingerprint, outcome, state, waitingForSlot }) => [fingerprint, `${outcome ?? state}${waitingForSlot ? ` (waits: ${waitingForSlot})` : ""}`]),
+    );
   const latest = (alertId: number) => getLatestDelegation(db, alertId)!;
   const finished = (alertId: number) =>
     vi.waitFor(
@@ -164,7 +193,7 @@ profiles:
     const alertId = await fire();
     return { alertId, delegation: await finished(alertId) };
   };
-  return { app, db, config, fire, addRule, latest, finished, conversation, run, awaitingInput, requested, decide, pending, questions, answer, approveAll, decisions };
+  return { app, db, config, fire, addRule, delegate, cancel, statuses, latest, finished, conversation, run, awaitingInput, requested, decide, pending, questions, answer, approveAll, decisions };
 }
 
 export const toolResults = (messages: ChatCompletionMessageParam[]) => messages.filter((m) => m.role === "tool").map((m) => m.content as string);

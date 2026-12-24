@@ -1,7 +1,7 @@
 import { EventEmitter, once } from "node:events";
 import type { DelegationOutcome, HitlDecision } from "@hermano/shared";
 import { InvalidDecisionError } from "../a2a/hitl.js";
-import type { RunLimits } from "../config.js";
+import type { ParallelRunLimits, RunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AlertRow, DelegationRow } from "../db/schema.js";
 import type { ProfileConfig, ProfilesConfig } from "../profiles/config.js";
@@ -28,6 +28,7 @@ import {
   recordDelegationOutcome,
   type DelegationTimeouts,
 } from "./queries.js";
+import { acquireSlot } from "./slots.js";
 
 class RunTimeoutError extends Error {}
 
@@ -44,7 +45,7 @@ interface ActiveRun {
   events: EventEmitter;
 }
 
-/** The runs in progress, including those waiting for a person, by delegation ID. */
+/** The runs in progress, including those waiting for a person or a slot, by delegation ID. */
 const activeRuns = new Map<number, ActiveRun>();
 
 /** Stops the run of a delegation that has been finished by something else (cancelled, swept). Does nothing if there is none. */
@@ -116,13 +117,15 @@ export function approveAllRemainingCalls(db: DbClient, delegationId: number, aut
 }
 
 export interface BuiltinRunOptions {
-  /** The first message to the model: the rendered message template. */
-  prompt: string;
+  /** Renders the first message to the model from the message template. */
+  renderPrompt: () => string;
   /** Whether Hermano was restarted since the delegation was made. */
   resumed?: boolean;
-  timeouts: DelegationTimeouts;
+  /** The current global timeouts, which the delegation's own win over. Asked for whenever its deadline is checked, as they can change meanwhile. */
+  timeouts: () => DelegationTimeouts;
   /** The default limits, which the delegation's own win over. */
   limits: RunLimits;
+  parallelRuns: ParallelRunLimits;
   onOutcome?: ((alert: AlertRow, outcome: DelegationOutcome, summary: string, details?: OutcomeDetails) => void) | undefined;
   /** Called when the run starts waiting for a person, with what it asks them. */
   onAwaitingInput?: ((alert: AlertRow, delegationId: number, question: string) => void) | undefined;
@@ -134,8 +137,9 @@ function missingProfileReason(name: string): string {
 }
 
 /**
- * Handles a delegation with the built-in agent loop, from connecting to the
- * profile's MCP servers to the outcome. One that isn't pending is resumed after
+ * Handles a delegation with the built-in agent loop, from waiting for a slot and connecting to the
+ * profile's MCP servers to the outcome. The slot is held whenever the run does something, or tries to reach
+ * what it needs, but not while it waits for a person. One that isn't pending is resumed after
  * a restart: it continues, or keeps waiting for a person, from what is stored, with
  * the deadline it already had. Whatever goes wrong becomes the delegation's
  * outcome, unless the delegation was ended meanwhile or Hermano is shutting down.
@@ -157,10 +161,11 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
   const active: ActiveRun = { controller, events: new EventEmitter() };
   activeRuns.set(delegation.id, active);
   // While connecting, the dispatch timeout counts from here; once the run has started, from then (see delegationDeadline).
-  const connectingSince = Date.now();
+  let connectingSince: number | null = null;
   const deadline = abortAtDeadline(controller, () => {
     const current = getDelegation(db, delegation.id) ?? delegation;
-    return current.dispatchedAt ? delegationDeadline(current, opts.timeouts) : connectingSince + delegationTimeouts(current, opts.timeouts).dispatchTimeoutMs;
+    if (current.dispatchedAt) return delegationDeadline(current, opts.timeouts());
+    return connectingSince === null ? Infinity : connectingSince + delegationTimeouts(current, opts.timeouts()).dispatchTimeoutMs;
   });
   // What is holding the run up, which explains why it ran out of time.
   let problem: string | null = null;
@@ -169,8 +174,15 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
     for (;;) {
       // Comes first because a resumed run may be waiting already, which was notified when it started to.
       await untilAnswered(db, delegation.id, active);
-      deadline.recheck();
-      const end = await runUntilItStops(db, config, profile, alert, delegation, signal, onProblem, opts);
+      const releaseSlot = await acquireSlot(db, delegation, opts.parallelRuns, signal);
+      let end: RunEnd | null;
+      try {
+        connectingSince ??= Date.now();
+        deadline.recheck();
+        end = await runUntilItStops(db, config, profile, alert, delegation, signal, onProblem, opts);
+      } finally {
+        releaseSlot();
+      }
       if (end?.type !== "awaiting_input") {
         if (end) finish(db, alert, delegation.id, end, opts);
         return;
@@ -235,7 +247,7 @@ async function runUntilItStops(
   onProblem(null);
   try {
     if (!started) {
-      if (!startRun(db, delegationId, { systemPrompt: buildSystemPrompt(profile.systemPrompt), model: profile.model, contextLimit: profile.contextLimit, prompt: opts.prompt })) return null;
+      if (!startRun(db, delegationId, { systemPrompt: buildSystemPrompt(profile.systemPrompt), model: profile.model, contextLimit: profile.contextLimit, prompt: opts.renderPrompt() })) return null;
       console.info(`delegate: running ${alert.fingerprint} with profile ${profile.name}`);
     }
     const llm = new LlmClient(config.llms.get(profile.llm)!, config.redact);

@@ -188,6 +188,7 @@ function applyFiring(
           ruleId: rule.id,
           agentId: target.agentId,
           ruleSnapshot: {
+            id: rule.id,
             name: rule.name,
             matchers: rule.matchers,
             ...target.snapshot,
@@ -196,6 +197,7 @@ function applyFiring(
             ...(rule.awaitingInputTimeoutMs != null && { awaitingInputTimeoutMs: rule.awaitingInputTimeoutMs }),
             ...(rule.maxTurns != null && { maxTurns: rule.maxTurns }),
             ...(rule.maxTokens != null && { maxTokens: rule.maxTokens }),
+            ...(rule.messageTemplate != null && { messageTemplate: rule.messageTemplate }),
           },
           state: "pending",
           delegatedAt: now,

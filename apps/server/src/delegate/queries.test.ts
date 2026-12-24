@@ -178,6 +178,17 @@ describe("delegation state transitions", () => {
     expect(getLatestDelegation(db, pendingAlert.id)).toMatchObject({ state: "finished", outcome: "dispatch_failed" });
     expect(getLatestDelegation(db, runningAlert.id)).toMatchObject({ state: "finished", outcome: "timed_out" });
   });
+
+  it("the sweeper leaves delegations to the built-in agent alone while they are pending or wait for a slot", () => {
+    const db = createTestDb();
+    const old = new Date(Date.now() - 3_600_000);
+    const base = { ruleSnapshot: { name: "rule", profile: "sre" }, delegatedAt: old, createdAt: old };
+    db.insert(delegations).values({ ...base, alertId: createAlert(db, "fp-pending").id, state: "pending" }).run();
+    db.insert(delegations).values({ ...base, alertId: createAlert(db, "fp-queued").id, state: "running", dispatchedAt: old, queuedSince: new Date() }).run();
+    db.insert(delegations).values({ ...base, alertId: createAlert(db, "fp-running").id, state: "running", dispatchedAt: old }).run();
+
+    expect(sweepStaleDelegations(db, 60_000, TIMEOUTS)).toEqual({ failed: 0, timedOut: 1 });
+  });
 });
 
 describe("getDelegationStats", () => {

@@ -37,7 +37,7 @@ export function registerDelegationRoutes(app: FastifyInstance, db: DbClient): vo
 
     return {
       data: data.map((row) => ({
-        ...toDelegation(row.delegation),
+        ...toDelegation(db, row.delegation),
         alertName: row.alertName,
         fingerprint: row.fingerprint,
         alertActive: row.alertActive,

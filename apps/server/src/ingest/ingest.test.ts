@@ -374,7 +374,7 @@ describe("agent routing", () => {
     const delegation = getLatestDelegation(db, getActiveAlert(db, "fp1").id)!;
 
     expect(delegation.agentId).toBe(agent.id);
-    expect(delegation.ruleSnapshot).toEqual({ name: "crashloops", matchers: { alertname: "Crash" }, agent: "sre-bot" });
+    expect(delegation.ruleSnapshot).toEqual({ id: delegation.ruleId, name: "crashloops", matchers: { alertname: "Crash" }, agent: "sre-bot" });
   });
 
   it("freezes the rule's yolo setting onto the delegation, and leaves it off by default", () => {

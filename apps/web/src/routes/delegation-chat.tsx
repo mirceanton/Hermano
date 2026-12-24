@@ -1,11 +1,11 @@
-import type { HitlRequestPart } from "@hermano/shared"
+import type { Delegation, HitlRequestPart } from "@hermano/shared"
 import { ArrowLeft, CheckCheck, Send } from "lucide-react"
 import { useState, type FormEvent } from "react"
 import { Link, useParams } from "react-router"
 import { ConversationView } from "@/components/conversation-view"
 import { HitlRequestForm } from "@/components/hitl-form"
 import { DelegationReport, DelegationTokens } from "@/components/delegation-report"
-import { StatusBadge } from "@/components/status-badge"
+import { SLOT_REASON, StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Textarea } from "@/components/ui/textarea"
@@ -76,6 +76,12 @@ function requestKey(request: HitlRequestPart): string {
   return `${request.type}:${request.type === "approval_request" ? request.tools.map((tool) => tool.id).join() : request.id}`
 }
 
+/** What a delegation that isn't waiting for a person is doing. */
+function progressText({ state, waitingForSlot }: Delegation): string {
+  if (waitingForSlot) return `${state === "pending" ? "Queued: the run starts" : "Waiting to continue: the run goes on"} when it is its turn. ${SLOT_REASON[waitingForSlot]}`
+  return state === "pending" ? "Starting." : "Still running."
+}
+
 /** The chat view of one delegation: what Hermano sent, what the agent did and said, and the outcome it ended with. */
 export function DelegationChatPage() {
   const { id } = useParams()
@@ -94,7 +100,7 @@ export function DelegationChatPage() {
       </Link>
       <div className="mb-6 flex flex-wrap items-center gap-2">
         <h1 className="text-xl font-semibold">Conversation</h1>
-        <StatusBadge state={delegation.state} outcome={delegation.outcome} />
+        <StatusBadge state={delegation.state} outcome={delegation.outcome} waitingForSlot={delegation.waitingForSlot} />
         <span className="text-sm text-muted-foreground">
           via {delegation.rule.name === "manual" ? "manual delegation" : delegation.rule.name}
           {agentNameOf(delegation.rule) && ` → ${agentNameOf(delegation.rule)}`}
@@ -109,11 +115,11 @@ export function DelegationChatPage() {
       {pendingRequests.length > 1 && <p className="mt-4 text-sm text-muted-foreground">The agent continues once all of these are answered.</p>}
       {delegation.state === "awaiting_input" && pendingRequests.length === 0 && <ReplyBox delegationId={delegation.id} />}
 
-      {running && !delegation.yolo && <ApproveAllButton delegationId={delegation.id} />}
+      {running && delegation.state !== "pending" && !delegation.yolo && <ApproveAllButton delegationId={delegation.id} />}
       {running && delegation.yolo && <p className="mt-4 text-sm text-muted-foreground">Yolo mode is on: tool approvals are approved automatically.</p>}
 
       {running && delegation.state !== "awaiting_input" && (
-        <p className="mt-4 text-sm text-muted-foreground">Still running — this updates automatically.</p>
+        <p className="mt-4 text-sm text-muted-foreground">{progressText(delegation)} This updates automatically.</p>
       )}
 
       {delegation.outcome ? (
