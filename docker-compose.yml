@@ -12,7 +12,7 @@ services:
       # unset to accept any request, since Alertmanager can't do OIDC.
       # HERMANO_WEBHOOK_SHARED_SECRET: changeme
 
-      # LLM connections, MCP servers and profiles for the built-in agent
+      # LLM connections, MCP servers and profiles for the agent
       # (mount the file too, e.g. ./hermano.yaml:/config/hermano.yaml:ro).
       # Without it, delegations end as dispatch_failed.
       # HERMANO_CONFIG_FILE: /config/hermano.yaml

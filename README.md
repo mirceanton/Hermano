@@ -354,5 +354,5 @@ Hermano no longer delegates to A2A agents: it runs [profiles](#profiles) itself.
 - **Remove** every `HERMANO_AGENT_*` variable, `HERMANO_MCP_TOKEN` and `HERMANO_POLL_INTERVAL_MS`. Hermano refuses to start while one of them, or a `HERMANO_HERMES_*` variable, is set, even to an empty value.
 - **Discarded:** the agents with their credentials, the MCP token and the poll interval. Rules that picked an agent use the default profile. The `/mcp` endpoint is gone.
 - **Kept:** alerts, rules, users, the other settings, and past delegations with their conversations and the name of the agent that handled them.
-- **Delegations in progress** on an A2A agent end as `cancelled`. Hermano doesn't tell the agent, so it may still be working on them.
-- Back up the database first: the upgrade can't be undone. The first start rewrites the database file to erase the removed credentials, which temporarily needs free disk space of up to twice its size.
+- **Delegations in progress** on an A2A agent end as `cancelled`, unless the agent had already reported an outcome, which is kept. Hermano doesn't tell the agent, so it may still be working on them.
+- Back up the database first: the upgrade can't be undone. The first start also rewrites the database file to erase the removed credentials from it, which temporarily needs free disk space of up to twice its size. If that fails, Hermano starts anyway, logs a warning that they may still be in the file, and tries again at every start until it works.

@@ -20,4 +20,6 @@ ALTER TABLE `delegations` DROP COLUMN `agent_id`;--> statement-breakpoint
 ALTER TABLE `delegation_rules` DROP COLUMN `agent_id`;--> statement-breakpoint
 DROP TABLE `agents`;--> statement-breakpoint
 ALTER TABLE `settings` DROP COLUMN `poll_interval_ms`;--> statement-breakpoint
-ALTER TABLE `settings` DROP COLUMN `mcp_token`;
+ALTER TABLE `settings` DROP COLUMN `mcp_token`;--> statement-breakpoint
+-- Has the credentials deleted above erased from the database file too, see src/db/migrate.ts.
+PRAGMA user_version = 1;

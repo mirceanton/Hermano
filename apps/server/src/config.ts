@@ -13,11 +13,11 @@ const envSchema = z.object({
   HERMANO_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
   // How long a delegation may wait for a human reply before its run is given up.
   HERMANO_AWAITING_INPUT_TIMEOUT_MS: z.coerce.number().int().positive().default(24 * 60 * 60_000),
-  // When a run of the built-in agent is stopped as limit_exceeded: after this
+  // When a run of the agent is stopped as limit_exceeded: after this
   // many model responses, or input and output tokens over all of them.
   HERMANO_MAX_TURNS: z.coerce.number().int().positive().default(50),
   HERMANO_MAX_TOKENS: z.coerce.number().int().positive().default(1_000_000),
-  // How many runs of the built-in agent may be active at once: in total, and of
+  // How many runs of the agent may be active at once: in total, and of
   // the same rule. The rest wait for their turn.
   HERMANO_GLOBAL_MAX_PARALLEL_RUNS: z.coerce.number().int().positive().default(3),
   HERMANO_PER_RULE_MAX_PARALLEL_RUNS: z.coerce.number().int().positive().default(1),
@@ -70,7 +70,7 @@ export interface DispatchConfig {
   awaitingInputTimeoutMs: number;
 }
 
-/** Limits of the built-in agent's runs. */
+/** Limits of the agent's runs. */
 export interface RunLimits {
   /** Model responses. */
   maxTurns: number;
@@ -78,7 +78,7 @@ export interface RunLimits {
   maxTokens: number;
 }
 
-/** How many runs of the built-in agent may be active at once. */
+/** How many runs of the agent may be active at once. */
 export interface ParallelRunLimits {
   /** All runs. */
   global: number;

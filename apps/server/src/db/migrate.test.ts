@@ -1,11 +1,11 @@
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import { migrate } from "drizzle-orm/better-sqlite3/migrator";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDbClient } from "./client.js";
 import { runMigrations } from "./migrate.js";
 
@@ -15,6 +15,7 @@ const REMOVE_A2A_TAG = "0024_remove_a2a";
 
 const tmpDirs: string[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const dir of tmpDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
@@ -311,18 +312,68 @@ describe("removal of A2A agents migration", () => {
     expect(sqlite.prepare("SELECT rule_id FROM delegations WHERE id = 1").get()).toEqual({ rule_id: null });
   });
 
+  /** The removed secrets that are still in the database files. */
+  function secretsIn(path: string): string[] {
+    const files = [path, `${path}-wal`].filter(existsSync).map((file) => readFileSync(file, "latin1")).join();
+    return SECRETS.filter((secret) => files.includes(secret));
+  }
+
   it("leaves none of the removed secrets behind in the database files", () => {
     const { db, path } = oldDatabase();
-    const found = () => {
-      const files = [path, `${path}-wal`].map((file) => readFileSync(file, "latin1")).join();
-      return SECRETS.filter((secret) => files.includes(secret));
-    };
     // An agent that was deleted before the upgrade.
     db.$client.exec("PRAGMA wal_checkpoint(TRUNCATE); DELETE FROM agents WHERE id = 3");
-    expect(found()).toEqual(SECRETS);
+    expect(secretsIn(path)).toEqual(SECRETS);
 
     runMigrations(db);
 
-    expect(found()).toEqual([]);
+    expect(secretsIn(path)).toEqual([]);
+  });
+
+  it("still erases them at the next start if Hermano was killed right after migrating", () => {
+    const { db, path } = oldDatabase();
+    migrate(db, { migrationsFolder: drizzleDir });
+    db.$client.close();
+    expect(secretsIn(path)).not.toEqual([]);
+
+    runMigrations(createDbClient(path));
+
+    expect(secretsIn(path)).toEqual([]);
+  });
+
+  it.each([
+    ["the database can't be rewritten", "BEGIN IMMEDIATE", true],
+    ["something still reads the old contents", "BEGIN; SELECT * FROM alerts", false],
+  ])("starts anyway with a warning if %s, and tries again at the next start", (_, block, migrated) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const { db, path } = oldDatabase();
+    if (migrated) migrate(db, { migrationsFolder: drizzleDir });
+    db.$client.pragma("wal_checkpoint(TRUNCATE)");
+    db.$client.pragma("busy_timeout = 0");
+    const other = createDbClient(path).$client;
+    other.exec(block);
+
+    for (let start = 1; start <= 2; start++) {
+      runMigrations(db);
+      expect(warn).toHaveBeenCalledTimes(start);
+      expect(warn).toHaveBeenLastCalledWith(expect.stringMatching(/credentials .* may still be in the database file.* next start/), expect.any(Error));
+      expect(secretsIn(path)).not.toEqual([]);
+    }
+
+    other.exec("ROLLBACK");
+    runMigrations(db);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(secretsIn(path)).toEqual([]);
+  });
+
+  it("doesn't rewrite the database at every start", () => {
+    const { db, sqlite } = oldDatabase();
+    runMigrations(db);
+    sqlite.exec("CREATE TABLE filler AS SELECT zeroblob(100000) AS b; DROP TABLE filler");
+    const free = sqlite.pragma("freelist_count", { simple: true });
+    expect(free).toBeGreaterThan(10);
+
+    runMigrations(db);
+
+    expect(sqlite.pragma("freelist_count", { simple: true })).toBe(free);
   });
 });
