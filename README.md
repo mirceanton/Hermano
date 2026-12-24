@@ -275,7 +275,8 @@ During a run:
 - The model gets the system prompt, then the alert, rendered through the [message template](#message-template). It is offered the profile's tools as `<server>__<tool>` (with a changed name if that is too long or has special characters), and two built-in ones: `ask_user` to ask you something, and `report_outcome` to end the run with a report.
 - Tool calls are made one at a time, and each may take up to 5 minutes. If one fails or is refused, the model gets the error and can react to it.
 - A model that stops without a report is reminded once. If it stops again, the run ends as `unreported`.
-- The whole conversation is stored, and shown under **Chat** on the alert page. Tokens used are shown too, if the LLM API reports them.
+- **View** on the alert page or the Delegations page shows everything about a delegation: its details, the report, and the whole conversation, which is stored. While it runs, you see what the model writes as it writes it, without the arguments of a tool call, which appear once they are complete. Tokens used are shown too, if the LLM API reports them.
+- Turns are requested as a stream. If the LLM API doesn't support that, each appears once it is complete. The same goes for a reverse proxy that holds back server-sent events (`text/event-stream`): turn off its response buffering for `/api/delegations/`. nginx needs no setting.
 - You can cancel a delegation on its alert's page until it is finished. If the alert resolves, a delegation that is `pending` or `awaiting_input` is cancelled by itself, but one that is running goes on, and may still [ask you something](#approvals-and-questions).
 
 <details>

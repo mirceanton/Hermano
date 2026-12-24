@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { LiveTurn } from "@hermano/shared";
 import { FakeLlm, type ScriptedTurn } from "./fake-llm.js";
 import { withImpatientFetch } from "../lib/patient-fetch.test-helpers.js";
 import { LlmClient, LlmError } from "./llm.js";
@@ -255,5 +256,91 @@ describe("LlmClient", () => {
     expect(result).toBeInstanceOf(LlmError);
     expect((result as LlmError).tooLong).toBe(false);
     expect((result as LlmError).message).not.toContain("contextLimit");
+  });
+
+  describe("streaming", () => {
+    const delta = (fields: object, rest: object = {}) => ({ choices: [{ index: 0, delta: fields, ...rest }] });
+    const done = { choices: [{ index: 0, delta: {}, finish_reason: "stop" }] };
+
+    /** Requests a turn from an LLM with this script, and returns what was shown of it meanwhile. */
+    async function watch(script: ScriptedTurn[], redactPartial?: (text: string) => string, turns = 1) {
+      const llm = await new FakeLlm(script).start();
+      running.push(llm);
+      const client = new LlmClient({ name: "gateway", baseUrl: llm.baseUrl, apiKey: undefined }, (text) => text, redactPartial);
+      const seen: LiveTurn[] = [];
+      const request = { model: "m", messages: [], tools: [{ type: "function" as const, function: { name: "k8s__get" } }] };
+      let result: unknown;
+      for (let i = 0; i < turns; i++) result = await client.complete(request, new AbortController().signal, (read) => seen.push(read())).catch((err: unknown) => err);
+      return { llm, seen, result };
+    }
+
+    it("shows a turn while it is written", async () => {
+      const { llm, seen, result } = await watch([{ content: "hello", extra: { reasoning_content: "thinking" }, calls: [{ name: "k8s__get", args: { a: 1 } }, { name: "made_up" }] }], (text) => text);
+      expect(llm.requests[0]!.body).toMatchObject({ stream: true, stream_options: { include_usage: true } });
+      expect(seen.map(({ text }) => text)).toEqual(expect.arrayContaining(["", "he", "hello"]));
+      expect(seen.at(-1)).toEqual({ reasoning: "thinking", text: "hello", tools: ["k8s__get", ""] });
+      expect(result).toMatchObject({ text: "hello", reasoning: "thinking", usage: { input: 10, output: 5 } });
+    });
+
+    it("shows no text unless it can be redacted", async () => {
+      const { seen } = await watch([{ content: "secret" }]);
+      expect(seen.every(({ text }) => text === "")).toBe(true);
+    });
+
+    it("accepts an answer in one piece", async () => {
+      expect((await watch([{ content: "hello", whole: true }])).result).toMatchObject({ text: "hello", usage: { input: 10, output: 5 } });
+    });
+
+    const refusal = (message: string): ScriptedTurn => ({ failure: { status: 400, body: { error: { message } } } });
+
+    it.each([
+      ["the usage in a stream", "Unknown parameter: stream_options", { stream: true }],
+      ["streams", "Your organization must be verified to stream this model.", {}],
+    ])("does without when a gateway refuses %s, and remembers that", async (_, message, expected) => {
+      const { llm, result } = await watch([refusal(message), { content: "a" }, { content: "b" }], undefined, 2);
+      expect(result).toMatchObject({ text: "b" });
+      expect(llm.requests).toHaveLength(3);
+      for (const { body } of llm.requests.slice(1)) {
+        const { model: _model, messages: _messages, tools: _tools, ...rest } = body;
+        expect(rest).toEqual(expected);
+      }
+    });
+
+    it.each([
+      ["an overloaded provider", { error: { message: "busy", type: "overloaded_error" } }, { retryable: true, message: "the LLM request failed: busy" }],
+      ["an error in words only", { error: "overloaded" }, { retryable: true, message: "the LLM request failed: overloaded" }],
+      ["an error of a choice", delta({}, { finish_reason: "error", error: { code: 502, message: "gone" } }), { retryable: true, message: "the LLM request failed: gone" }],
+      ["a bad request", { error: { message: "bad", code: 400 } }, { retryable: false }],
+      ["a conversation that is too long", { error: { message: "x", code: "context_length_exceeded" } }, { tooLong: true }],
+      ["an end without a reason", undefined, { retryable: true, message: "the LLM request failed: the response broke off" }],
+    ])("fails when a stream has %s halfway", async (_, chunk, expected) => {
+      const { result } = await watch([{ chunks: [delta({ content: "Let me" }), chunk] }]);
+      expect(result).toBeInstanceOf(LlmError);
+      expect(result).toMatchObject(expected);
+    });
+
+    it.each([
+      ["before its first piece", []],
+      ["after pieces that report the usage so far", [{ ...delta({ content: "Let me" }), usage: { prompt_tokens: 10, completion_tokens: 2 } }]],
+    ])("can be tried again when a stream is closed %s", async (_, chunks) => {
+      const { result } = await watch([{ chunks }]);
+      expect(result).toMatchObject({ retryable: true, message: "the LLM request failed: the response broke off" });
+    });
+
+    it("takes the usage in a chunk of its own for the end of a turn", async () => {
+      const usage = { choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } };
+      const { result } = await watch([{ chunks: [delta({ content: "hello" }), usage] }]);
+      expect(result).toMatchObject({ text: "hello", usage: { input: 10, output: 2 } });
+    });
+
+    it("stops in the middle of a stream when the signal aborts", async () => {
+      const llm = await new FakeLlm([{ chunks: [delta({ content: "Let me" }), new Promise(() => {}), done] }]).start();
+      running.push(llm);
+      const controller = new AbortController();
+      const reason = new Error("enough");
+      const client = new LlmClient({ name: "gateway", baseUrl: llm.baseUrl, apiKey: undefined }, (text) => text);
+      await expect(client.complete({ model: "m", messages: [], tools: [] }, controller.signal, () => controller.abort(reason))).rejects.toBe(reason);
+      await vi.waitFor(() => expect(llm.aborted).toBe(1));
+    });
   });
 });

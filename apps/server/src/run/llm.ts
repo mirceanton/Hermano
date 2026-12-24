@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import OpenAI, { APIConnectionError, APIError } from "openai";
+import { Stream } from "openai/streaming";
 import type { ChatCompletionAssistantMessageParam, ChatCompletionMessage, ChatCompletionMessageFunctionToolCall, ChatCompletionMessageParam, ChatCompletionTool } from "openai/resources/chat/completions";
+import type { LiveTurn } from "@hermano/shared";
 import { patientFetch } from "../lib/patient-fetch.js";
 import type { LlmConfig } from "../profiles/config.js";
+import { ResponseAccumulator } from "./accumulate.js";
 
 /** Longest error text passed on: a gateway may answer with a whole page. */
 const MAX_ERROR_LENGTH = 500;
@@ -58,13 +61,20 @@ export interface LlmRequest {
   tools: ChatCompletionTool[];
 }
 
+/** Called whenever more of a turn has arrived, with a function that returns it so far, stripped of configured secrets. */
+export type OnProgress = (read: () => LiveTurn) => void;
+
 /** Talks to one LLM connection. Everything it returns or throws has been stripped of configured secrets. */
 export class LlmClient {
   private readonly client: OpenAI;
+  /** How to ask for turns: less than a stream with the usage at its end once the gateway has refused that. */
+  private mode: "stream with usage" | "stream" | "whole" = "stream with usage";
 
   constructor(
     llm: LlmConfig,
     private readonly redact: (text: string) => string,
+    /** Redacts a text that isn't complete yet, which may end in the middle of a secret. By default, none is shown. */
+    private readonly redactPartial: (text: string) => string = () => "",
   ) {
     this.client = new OpenAI({
       baseURL: llm.baseUrl,
@@ -89,14 +99,17 @@ export class LlmClient {
   }
 
   /** Requests the next turn. Throws an LlmError, or the signal's reason when that aborts. */
-  async complete(request: LlmRequest, signal: AbortSignal): Promise<LlmTurn> {
+  async complete(request: LlmRequest, signal: AbortSignal, onProgress: OnProgress = () => {}): Promise<LlmTurn> {
+    const offered = new Set(request.tools.map((tool) => (tool.type === "function" ? tool.function.name : "")));
     let response: OpenAI.ChatCompletion;
     try {
-      // Wrapped, so listeners don't pile up on a signal that lives as long as the run.
-      response = await this.client.chat.completions.create(request, { signal: AbortSignal.any([signal]) });
+      response = await this.request(request, signal, offered, onProgress);
     } catch (err) {
       signal.throwIfAborted();
-      throw this.error(describeError(err), err);
+      if (err instanceof LlmError) throw err;
+      // An error in the middle of a stream comes without a status, like one in the body of a 200.
+      if (err instanceof APIError && !(err instanceof APIConnectionError) && err.status === undefined && err.error) response = { error: err.error } as unknown as OpenAI.ChatCompletion;
+      else throw this.error(describeError(err), err);
     }
     const choice = response?.choices?.[0];
     const raw = choice?.message;
@@ -108,8 +121,49 @@ export class LlmClient {
       const message = isObject(reported) ? (typeof reported.message === "string" ? reported.message : JSON.stringify(reported)) : "the response contains no message";
       throw this.error(message, reported);
     }
-    const offered = new Set(request.tools.map((tool) => (tool.type === "function" ? tool.function.name : "")));
     return { ...toTurn(raw, this.redact, offered), usage: toUsage(response.usage) };
+  }
+
+  /** Sends the request as a stream if the gateway supports it, and returns the whole response. */
+  private async request(request: LlmRequest, signal: AbortSignal, offered: Set<string>, onProgress: OnProgress): Promise<OpenAI.ChatCompletion> {
+    for (;;) {
+      // Wrapped, so listeners don't pile up on a signal that lives as long as the run.
+      const options = { signal: AbortSignal.any([signal]) };
+      if (this.mode === "whole") return await this.client.chat.completions.create(request, options);
+      let response: Response;
+      try {
+        response = await this.client.chat.completions
+          .create({ ...request, stream: true, ...(this.mode === "stream with usage" && { stream_options: { include_usage: true } }) }, options)
+          .asResponse();
+      } catch (err) {
+        const refused = refusedStreaming(err);
+        if (!refused || (refused === "stream_options" && this.mode === "stream")) throw err;
+        this.mode = refused === "stream_options" ? "stream" : "whole";
+        continue;
+      }
+      // Some gateways ignore that a stream was asked for, and errors aren't sent as one either.
+      if (response.headers.get("content-type")?.includes("json")) return (await response.json()) as OpenAI.ChatCompletion;
+      return await this.readStream(response, signal, offered, onProgress);
+    }
+  }
+
+  private async readStream(response: Response, signal: AbortSignal, offered: Set<string>, onProgress: OnProgress): Promise<OpenAI.ChatCompletion> {
+    const turn = new ResponseAccumulator();
+    const read = (): LiveTurn => ({
+      reasoning: this.redactPartial(turn.reasoning),
+      text: this.redactPartial(turn.text),
+      // The arguments aren't shown until they can be parsed: a secret can be escaped in them in many ways.
+      tools: turn.toolNames.map((name) => (offered.has(name) ? name : "")),
+    });
+    for await (const chunk of Stream.fromSSEResponse<unknown>(response, new AbortController(), this.client)) {
+      signal.throwIfAborted();
+      turn.add(chunk);
+      onProgress(read);
+    }
+    // The SDK ends an aborted stream as if it were complete.
+    signal.throwIfAborted();
+    if (turn.incomplete) throw new LlmError("the LLM request failed: the response broke off", { retryable: true });
+    return turn.response();
   }
 
   /** `cause` is what was thrown, or the error in the body of a response. */
@@ -135,6 +189,14 @@ function describeError(err: unknown): string {
   // An APIError's message already starts with the HTTP status.
   if (err instanceof APIError && err.status !== undefined) return `HTTP ${err.message}`;
   return err instanceof Error ? err.message : String(err);
+}
+
+/** What a gateway refuses of a request for a stream, if that is what an error is about. Asking again without it is harmless when it isn't. */
+function refusedStreaming(err: unknown): "stream_options" | "stream" | null {
+  if (!(err instanceof APIError) || ![400, 422, 501].includes(err.status ?? 0) || isTooLong(err)) return null;
+  const about = `${err.param} ${err.message}`;
+  if (/stream_options|include_usage/.test(about)) return "stream_options";
+  return /\bstream(ing|ed)?\b/i.test(about) ? "stream" : null;
 }
 
 /** The error codes that say a request exceeds the context window. Some gateways only put them in the message, and most have none and just explain it. */

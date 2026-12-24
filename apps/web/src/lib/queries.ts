@@ -134,13 +134,17 @@ export function useDelegations(filters: DelegationFilters = {}) {
   })
 }
 
-/** A delegation's chat view, refreshed while the delegation is still running and left alone once it has finished. */
-export function useDelegationConversation(id: number) {
+export function conversationKey(id: number) {
+  return ["delegations", "conversation", id]
+}
+
+/** A delegation's conversation. With `refresh`, it is asked for again regularly until the delegation has finished. */
+export function useDelegationConversation(id: number, refresh: boolean) {
   return useQuery({
-    queryKey: ["delegations", "conversation", id],
+    queryKey: conversationKey(id),
     queryFn: () => fetchDelegationConversation(id),
     enabled: Number.isFinite(id),
-    refetchInterval: (query) => (query.state.data?.delegation.state === "finished" ? false : REFETCH_INTERVAL_MS),
+    refetchInterval: (query) => (!refresh || query.state.data?.delegation.state === "finished" ? false : REFETCH_INTERVAL_MS),
   })
 }
 
@@ -150,7 +154,7 @@ function useConversationMutation<T>(id: number, mutationFn: (variables: T) => Pr
   return useMutation({
     mutationFn,
     onSuccess: (conversation) => {
-      queryClient.setQueryData(["delegations", "conversation", id], conversation)
+      queryClient.setQueryData(conversationKey(id), conversation)
       void queryClient.invalidateQueries({ queryKey: ["delegations"] })
       void queryClient.invalidateQueries({ queryKey: ["alerts"] })
       void queryClient.invalidateQueries({ queryKey: ["overview"] })

@@ -218,6 +218,32 @@ mcpServers:
     expect(redact("a81fk20dk3js9, tok, s3, abc, T0ab12cd34")).toBe("[redacted], [redacted], [redacted], ${PATH_KEY}, ${WHOLE_URL}");
   });
 
+  it("leaves out the end of a partial text that may be the start of a secret", () => {
+    const { redactPartial } = parseProfilesConfig(
+      `mcpServers:
+  a: { url: "http://a.test", bearerToken: "abcd-1234" }
+  b: { url: "http://b.test", bearerToken: "abcd-1234-long" }
+  c: { url: "http://c.test", bearerToken: "xx-abcd" }
+  d: { url: "http://d.test", bearerToken: 'q"uote' }`,
+      {},
+    );
+    const cases: [string, string][] = [
+      ["see", "see"],
+      ["see a", "see "],
+      ["see abcd-12", "see "],
+      // It may still turn out to be the longer one.
+      ["see abcd-1234", "see "],
+      ["see abcd-1234-lo", "see "],
+      ["see abcd-1234-long", "see [redacted]"],
+      ["see abcd-1234, ok", "see [redacted], ok"],
+      ["see abc, ok", "see abc, ok"],
+      // Leaving out the start of one secret must not leave the start of another.
+      ["see xx-abcd", "see "],
+      ['{"k":"q\\"uo', '{"k":"'],
+    ];
+    for (const [partial, shown] of cases) expect(redactPartial(partial)).toBe(shown);
+  });
+
   it("redacts a variable that a URL's query says is a credential, however short", () => {
     const redactorOf = (url: string, env: Record<string, string>) => parseProfilesConfig(`mcpServers: { a: { url: "${url}" } }`, env).redact;
     expect(redactorOf("http://a.test/mcp?token=${X}", { X: "abc" })("abc")).toBe("${X}");

@@ -47,6 +47,8 @@ export interface ProfilesConfig {
   profiles: Map<string, ProfileConfig>;
   /** Replaces every configured value that is, or may well be, a credential in a text that came from elsewhere, e.g. an error message. */
   redact: (text: string) => string;
+  /** The same for a text that is still being written: an end that may turn out to be the start of a secret is left out. */
+  redactPartial: (text: string) => string;
   /** The same for names, which stop working when changed: only replaces values that look like a credential, not ordinary words that someone set as one. */
   redactName: (text: string) => string;
 }
@@ -231,10 +233,32 @@ function secretsOf(variable: string, value: string, path: Path, before: string):
   return [];
 }
 
-function createRedactor(replacements: Map<string, string>): (text: string) => string {
-  if (replacements.size === 0) return (value) => value;
-  // A secret can also turn up escaped, inside JSON.
-  replacements = new Map([...replacements, ...[...replacements].map(([value, replacement]) => [JSON.stringify(value).slice(1, -1), replacement] as const)]);
+/** A secret can also turn up escaped, inside JSON. */
+function withEscaped(replacements: Map<string, string>): Map<string, string> {
+  return new Map([...replacements, ...[...replacements].map(([value, replacement]) => [JSON.stringify(value).slice(1, -1), replacement] as const)]);
+}
+
+function createPartialRedactor(secrets: string[], redact: (text: string) => string): (text: string) => string {
+  /** Where a secret starts of which the text only has the first part; the text's length if there is none. */
+  const cutOff = (text: string) => {
+    let start = text.length;
+    for (const secret of secrets) {
+      for (let length = Math.min(secret.length - 1, text.length); length > text.length - start; length--) {
+        if (text.endsWith(secret.slice(0, length))) start = text.length - length;
+      }
+    }
+    return start;
+  };
+  return (text) => {
+    // Repeated, as leaving out one may cut another in two.
+    for (let end = cutOff(text); end < text.length; end = cutOff(text)) text = text.slice(0, end);
+    return redact(text);
+  };
+}
+
+function createRedactor(plain: Map<string, string>): (text: string) => string {
+  if (plain.size === 0) return (value) => value;
+  const replacements = withEscaped(plain);
   // Longest first, so a secret that contains another one is replaced as a whole.
   const pattern = new RegExp(
     [...replacements.keys()]
@@ -304,6 +328,7 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
     });
   const replacements = [...withCredentials(secrets.map((secret) => [secret, "[redacted]"])), ...withCredentials([...references])];
   const redact = createRedactor(new Map(replacements));
+  const redactPartial = createPartialRedactor([...withEscaped(new Map(replacements)).keys()], redact);
   const redactName = createRedactor(new Map(replacements.filter(([secret]) => mayBeCredential(secret))));
 
   const byName = <T, U>(entries: Record<string, T>, build: (entry: T, name: string) => U) =>
@@ -330,6 +355,7 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
       mcpServers: new Map(Object.entries(servers)),
     })),
     redact,
+    redactPartial,
     redactName,
   };
 }

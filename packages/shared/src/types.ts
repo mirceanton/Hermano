@@ -234,14 +234,31 @@ export interface ConversationEntry {
   at: number;
 }
 
-/** The chat view of one delegation: the alert it's about, its progress and what was said. */
+/** The view of one delegation: the alert it's about, its progress and what was said. */
 export interface DelegationConversation {
   delegation: Delegation;
   alertName: string;
   fingerprint: string;
+  /** Whether the alert is still firing. */
+  alertActive: boolean;
   entries: ConversationEntry[];
   /** What a person has to answer before the agent continues, each on its own. Empty unless the delegation awaits input. */
   pendingRequests: HitlRequest[];
+}
+
+/** A turn of the model while it is being written. It isn't part of the conversation until it is complete. */
+export interface LiveTurn {
+  reasoning: string;
+  text: string;
+  /** The names of the tools it calls; empty for one that isn't known. */
+  tools: string[];
+}
+
+/** One message of a delegation's event stream. The first has everything there is, later ones only what changed. */
+export interface DelegationStreamUpdate {
+  conversation?: DelegationConversation;
+  /** The turn being written; null when there is none (anymore). With `append`, the texts continue those sent before. */
+  live?: (LiveTurn & { append: boolean }) | null;
 }
 
 /** The Delegations-log-page projection: a Delegation joined against its parent alert. */

@@ -2,12 +2,10 @@ import type { DelegationLogEntry, DelegationOutcome, DelegationState } from "@he
 import { useState } from "react"
 import { Link, useSearchParams } from "react-router"
 import { StatusBadge } from "@/components/status-badge"
-import { DelegationReport } from "@/components/delegation-report"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
-import { agentNameOf, formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
+import { agentNameOf, formatExactTime, formatRelativeTime } from "@/lib/format"
 import { useDelegations } from "@/lib/queries"
 
 type StatusFilter = "all" | DelegationState | DelegationOutcome
@@ -37,70 +35,6 @@ function matchesFilter(entry: DelegationLogEntry, filter: StatusFilter): boolean
   return filter === "all" || entry.state === filter || entry.outcome === filter
 }
 
-function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; onClose: () => void }) {
-  const duration = formatDuration(entry.delegatedAt, entry.dispatchedAt, entry.completedAt)
-  const matchers = Object.entries(entry.rule.matchers ?? {})
-
-  return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{entry.alertName}</DialogTitle>
-        </DialogHeader>
-        <div className="flex flex-wrap items-center gap-2">
-          <StatusBadge state={entry.state} outcome={entry.outcome} waitingForSlot={entry.waitingForSlot} />
-          <Link to={`/alerts/${entry.alertId}`} className="text-sm text-muted-foreground underline-offset-2 hover:underline">
-            View alert {entry.alertActive ? "(active)" : "(resolved)"}
-          </Link>
-        </div>
-
-        <div>
-          <div className="mb-1 text-xs text-muted-foreground uppercase">Rule</div>
-          <div className="text-sm font-medium">
-            {entry.rule.name === "manual" ? "Manual delegation" : entry.rule.name}
-          </div>
-          {matchers.length > 0 && (
-            <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {matchers.map(([k, v]) => (
-                <span key={k} className="rounded-full bg-muted px-2 py-0.5 text-xs text-muted-foreground">
-                  {k}={v}
-                </span>
-              ))}
-            </div>
-          )}
-          {agentNameOf(entry.rule) && <p className="mt-1.5 text-sm text-muted-foreground">Agent: {agentNameOf(entry.rule)}</p>}
-          {entry.rule.name !== "manual" && (
-            <p className="mt-1 text-xs text-muted-foreground">
-              Snapshotted at the time this delegation was created — the rule may have since been renamed, edited, or deleted.
-            </p>
-          )}
-        </div>
-
-        <div className="grid grid-cols-2 gap-3 text-sm">
-          <div>
-            <div className="text-xs text-muted-foreground">Delegated</div>
-            <div title={formatExactTime(entry.delegatedAt)}>{formatRelativeTime(entry.delegatedAt)}</div>
-          </div>
-          {duration && (
-            <div>
-              <div className="text-xs text-muted-foreground">Duration</div>
-              <div>{duration}</div>
-            </div>
-          )}
-          {entry.runId && (
-            <div>
-              <div className="text-xs text-muted-foreground">Task ID</div>
-              <code className="text-xs">{entry.runId}</code>
-            </div>
-          )}
-        </div>
-
-        <DelegationReport delegation={entry} />
-      </DialogContent>
-    </Dialog>
-  )
-}
-
 export function DelegationsPage() {
   const [page, setPage] = useState(1)
   const [searchParams, setSearchParams] = useSearchParams()
@@ -108,7 +42,6 @@ export function DelegationsPage() {
   const setStatus = (value: StatusFilter) =>
     setSearchParams(value === "all" ? {} : { status: value }, { replace: true })
   const [search, setSearch] = useState("")
-  const [openEntry, setOpenEntry] = useState<DelegationLogEntry | null>(null)
 
   const { data, isPending } = useDelegations({ page })
   const rows = data?.data ?? []
@@ -190,11 +123,8 @@ export function DelegationsPage() {
                     {formatRelativeTime(entry.delegatedAt)}
                   </td>
                   <td className="px-3 py-2 text-right whitespace-nowrap">
-                    <Button variant="ghost" size="sm" onClick={() => setOpenEntry(entry)}>
-                      View
-                    </Button>
                     <Button variant="ghost" size="sm" nativeButton={false} render={<Link to={`/delegations/${entry.id}`} />}>
-                      Chat
+                      View
                     </Button>
                   </td>
                 </tr>
@@ -219,8 +149,6 @@ export function DelegationsPage() {
           </div>
         </div>
       )}
-
-      {openEntry && <DelegationLogDialog entry={openEntry} onClose={() => setOpenEntry(null)} />}
     </div>
   )
 }
