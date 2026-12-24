@@ -263,6 +263,8 @@ export const agentRuns = sqliteTable("agent_runs", {
   model: text("model").notNull(),
   // The size of the model's context window in tokens, which goes with the model.
   contextLimit: integer("context_limit").notNull().default(128_000),
+  // The names of the profile's MCP servers that the model was last told are unreachable.
+  unreachableServers: text("unreachable_servers", { mode: "json" }).$type<string[]>().notNull().default([]),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 

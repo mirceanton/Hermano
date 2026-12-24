@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { ChatCompletionAssistantMessageParam, ChatCompletionUserMessageParam } from "openai/resources/chat/completions";
 import type { ConversationPart, HitlToolDecision } from "@hermano/shared";
@@ -11,6 +12,7 @@ import { answersResult } from "./ask.js";
 import { capResult } from "./context.js";
 import { parseArguments, type LlmTurn } from "./llm.js";
 import { approvalRequest, callsAwaitingInput, questionRequest, toRequests } from "./requests.js";
+import type { ServerStatus } from "./tools.js";
 
 /**
  * Storage of the built-in agent's runs. Each function saves one step, in the
@@ -33,6 +35,8 @@ export interface RunState {
   model: string;
   /** The size of the model's context window, in tokens. */
   contextLimit: number;
+  /** The MCP servers the model is told are unreachable. */
+  unreachableServers: string[];
   /** Oldest first; the first is always the prompt. */
   steps: RunStep[];
 }
@@ -57,6 +61,7 @@ export function loadRun(db: DbClient, delegationId: number): RunState {
     systemPrompt: run.systemPrompt,
     model: run.model,
     contextLimit: run.contextLimit,
+    unreachableServers: run.unreachableServers,
     steps: messages.map(({ id, kind, message, underestimatedTokens }): RunStep =>
       kind === "turn"
         ? { kind, message: message as ChatCompletionAssistantMessageParam, calls: calls.filter((call) => call.messageId === id), underestimatedTokens }
@@ -75,6 +80,32 @@ export function saveUserMessage(db: DbClient, delegationId: number, kind: "promp
       .get();
     appendConversationEntries(db, delegationId, [{ key: `run-message:${id}`, kind: "message", role: "user", parts: [{ type: "text", text }] }]);
   });
+}
+
+/** Adds a note from Hermano to the conversation shown to people. The model doesn't get to see it. A key that was used before stores nothing. */
+export function saveNote(db: DbClient, delegationId: number, key: string, text: string): void {
+  appendConversationEntries(db, delegationId, [{ key: `run-note:${key}`, kind: "note", role: "system", parts: [{ type: "text", text }] }]);
+}
+
+/** The MCP servers the model of a run was last told are unreachable; none if the run hasn't started. */
+export function getUnreachableServers(db: DbClient, delegationId: number): string[] {
+  return db.select().from(agentRuns).where(eq(agentRuns.delegationId, delegationId)).get()?.unreachableServers ?? [];
+}
+
+/** Stores which of the profile's MCP servers are unreachable, for the model, with a note about each that changed. Returns false, storing nothing, if none did. */
+export function saveServerStatus(db: DbClient, delegationId: number, servers: ServerStatus[]): boolean {
+  const before = getUnreachableServers(db, delegationId);
+  const after = servers.filter((server) => server.error !== null).map((server) => server.name);
+  if (after.length === before.length && after.every((name) => before.includes(name))) return false;
+  db.transaction(() => {
+    db.update(agentRuns).set({ unreachableServers: after }).where(eq(agentRuns.delegationId, delegationId)).run();
+    for (const { name, error } of servers) {
+      if ((error !== null) === before.includes(name)) continue;
+      const text = error !== null ? `MCP server "${name}" is unreachable, so the agent can't use its tools for now. Hermano keeps trying to reach it. Error: ${error}` : `MCP server "${name}" is reachable again.`;
+      saveNote(db, delegationId, randomUUID(), text);
+    }
+  });
+  return true;
 }
 
 /** Stores a turn of the model, with its tool calls still to be executed, and counts its tokens. `underestimatedTokens` is about the request for it (see RunStep). Returns whether the count became incomplete with it (see addTokenUsage). */

@@ -26,6 +26,12 @@ export const UNKNOWN_RESULT =
 /** The result of a tool call requested in the turn with which the run reached a limit, unless that turn also ends the run with a report. */
 export const LIMIT_RESULT = "Error: the run reached its limit with this turn, so this call was not made.";
 
+/** Added to the system prompt while MCP servers are unreachable. It has only their names: an error message could contain anything. */
+export function unreachableServersNotice(servers: string[]): string {
+  if (servers.length === 0) return "";
+  return `\n\n---\n\nThese of your MCP servers are unreachable at the moment: ${servers.map((server) => `"${server}"`).join(", ")}. Their tools may be missing, and calls of them fail. Hermano keeps trying to reach them, so they can come back during your run. The outage may have to do with the alert. Do what you can without them, and if they stay unreachable, say in your report what you could not do or verify because of that.`;
+}
+
 /** The complete system prompt of a run. A single message, as some models accept only one. */
 export function buildSystemPrompt(profilePrompt: string): string {
   return `${BASE_PROMPT}\n\n---\n\n${profilePrompt}`;

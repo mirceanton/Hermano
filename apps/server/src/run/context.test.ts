@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { capResult, MAX_RESULT_LENGTH } from "./context.js";
+import { capResult, MAX_RESULT_LENGTH, toMessages } from "./context.js";
 
 describe("capResult", () => {
   it("leaves a result of up to the maximum length as it is", () => {
@@ -28,5 +28,18 @@ describe("capResult", () => {
     for (const shift of ["", "x"]) {
       for (const tail of ["", "x"]) expect(capResult(shift + "🚨".repeat(20_000) + tail)).not.toMatch(/\p{Surrogate}/u);
     }
+  });
+});
+
+describe("toMessages", () => {
+  it("counts what it adds to the system prompt while MCP servers are unreachable", () => {
+    const estimate = (unreachableServers: string[]) => {
+      const request = toMessages({ systemPrompt: "Look.", model: "m", contextLimit: 20_000, unreachableServers, steps: [{ kind: "prompt", message: { role: "user", content: "Disk full" } }] }, []);
+      if ("tooLong" in request) throw new Error(request.tooLong);
+      return { tokens: request.estimatedTokens, bytes: JSON.stringify(request.messages).length };
+    };
+    const [without, one] = [estimate([]), estimate(["grafana"])];
+    expect(one.bytes).toBeGreaterThan(without.bytes + 100);
+    expect(one.tokens - without.tokens).toBeCloseTo((one.bytes - without.bytes) / 3, -1);
   });
 });

@@ -9,7 +9,7 @@ import { alerts, delegations } from "../db/schema.js";
 import { createTestDb } from "../db/test-helpers.js";
 import type { FakeLlm, ScriptedTurn } from "../run/fake-llm.js";
 import { REPORT_REMINDER, UNKNOWN_RESULT } from "../run/prompt.js";
-import { partsOf, PUSHOVER_ENV, report, running, setup, startLlm, startMcp, stubPushover, text, tool, toolResults, type SetupOptions } from "./builtin.test-helpers.js";
+import { partsOf, passTime, PUSHOVER_ENV, report, running, setup, startLlm, startMcp, stopTime, stubPushover, text, tool, toolResults, type SetupOptions } from "./builtin.test-helpers.js";
 import { suspendRuns } from "./builtin.js";
 import { resumeRunningDelegations } from "./delegate.js";
 
@@ -569,6 +569,126 @@ describe("the dispatch timeout after a restart", () => {
     expect(await app.finished(alertId)).toMatchObject({ outcome: "timed_out", summary: "gave up waiting for the agent to finish" });
     expect(llm.requests).toHaveLength(remaining > 0 ? 2 : 1);
     await vi.waitFor(() => expect(pushes).toHaveLength(1));
+  });
+});
+
+describe("a run whose MCP servers are slow to come back after a restart", () => {
+  const LIST = { calls: [{ name: "k8s__list" }] };
+  const status = (app: App) => JSON.parse(app.db.$client.prepare("SELECT unreachable_servers FROM agent_runs").pluck().get() as string) as string[];
+  const outcome = (app: App) => app.latest(1).state === "finished" && app.latest(1).outcome;
+
+  /** A run with servers k8s and grafana that was interrupted while it requested its second turn, and now has neither. */
+  async function interrupted() {
+    const [k8s, grafana] = [await startMcp({ tools: [tool("list")], onCall: () => text("pods") }), await startMcp({ tools: [tool("get")] })];
+    const llm = await startLlm(LIST, hang, LIST, report());
+    const { first, start, kill } = restartable(llm, { servers: { k8s: { url: k8s.url }, grafana: { url: grafana.url } } });
+    first.addRule();
+    await first.fire();
+    await vi.waitFor(() => expect(llm.requests).toHaveLength(2));
+    kill();
+    await k8s.stop();
+    await grafana.stop();
+    stopTime();
+    return { k8s, grafana, llm, start };
+  }
+  const tools = (llm: FakeLlm) => llm.requests[2]!.body.tools!.map((t) => (t.type === "function" ? t.function.name : ""));
+
+  it("waits for them, and doesn't go on with only the first one that is back", async () => {
+    const { k8s, grafana, llm, start } = await interrupted();
+    const app = start();
+    const begin = Date.now();
+    await passTime(() => Date.now() > begin + 20_000);
+    await grafana.start();
+    await passTime(() => Date.now() > begin + 45_000);
+    expect(llm.requests).toHaveLength(2);
+    await k8s.start();
+    await passTime(() => !!outcome(app));
+
+    expect(outcome(app)).toBe("resolved");
+    expect(tools(llm)).toEqual(["report_outcome", "ask_user", "k8s__list", "grafana__get"]);
+    expect(k8s.calls).toHaveLength(2);
+    expect((await app.conversation(1)).filter((entry) => entry.kind === "note")).toEqual([]);
+  });
+
+  it("goes on without the ones that aren't back after a minute, but only then", async () => {
+    const { k8s, llm, start } = await interrupted();
+    await k8s.start();
+    const app = start();
+
+    expect(await passTime(() => llm.requests.length === 3)).toBeGreaterThanOrEqual(60_000);
+    await passTime(() => !!outcome(app));
+
+    expect(outcome(app)).toBe("resolved");
+    expect(status(app)).toEqual(["grafana"]);
+    expect(tools(llm)).toEqual(["report_outcome", "ask_user", "k8s__list"]);
+  });
+
+  it("doesn't wait for one that it was already doing without", async () => {
+    const { k8s, llm, start } = await interrupted();
+    await k8s.start();
+    const app = start();
+    app.db.$client.prepare("UPDATE agent_runs SET unreachable_servers = '[\"grafana\"]'").run();
+    // The run has begun to wait by now, with what was saved before.
+    await suspendRuns(app.db);
+    app.db.$client.close();
+
+    const next = start();
+    expect(await passTime(() => llm.requests.length === 3)).toBeLessThan(30_000);
+    await passTime(() => !!outcome(next));
+    expect((await next.conversation(1)).filter((entry) => entry.kind === "note")).toEqual([]);
+  });
+
+  it("keeps trying when none is back until the run's time is up, and says so once", async () => {
+    const { llm, start } = await interrupted();
+    const app = start({ env: { HERMANO_DISPATCH_TIMEOUT_MS: "600000" } });
+    expect(await passTime(() => !!outcome(app), 2000)).toBeGreaterThan(590_000);
+
+    expect(app.latest(1)).toMatchObject({ outcome: "timed_out", summary: expect.stringMatching(/Last problem: MCP server "k8s" is unreachable: .*; MCP server "grafana" is unreachable: /) });
+    expect(llm.requests).toHaveLength(2);
+    expect((await app.conversation(1)).filter((entry) => entry.kind === "note")).toHaveLength(2);
+  });
+
+  it("stops waiting for them the moment Hermano shuts down again", async () => {
+    const { start } = await interrupted();
+    const app = start();
+    const begin = Date.now();
+    await passTime(() => Date.now() > begin + 10_000);
+    await suspendRuns(app.db);
+    expect(app.latest(1).state).toBe("running");
+  });
+
+  it("starts a delegation that hadn't started yet as soon as they are back", async () => {
+    const k8s = await startMcp({ hang: true });
+    const llm = await startLlm(report());
+    const { first, start, kill } = restartable(llm, { servers: { k8s: { url: k8s.url } } });
+    first.addRule();
+    await first.fire();
+    kill();
+    const back = await startMcp({ tools: [tool("list")] });
+    await back.stop();
+    stopTime();
+
+    const app = start({ servers: { k8s: { url: back.url } } });
+    const begin = Date.now();
+    await passTime(() => Date.now() > begin + 10_000);
+    expect(app.latest(1).state).toBe("pending");
+    await back.start();
+    await passTime(() => !!outcome(app));
+    expect(outcome(app)).toBe("resolved");
+  });
+
+  it("times out as timed_out naming the LLM's last error when it is the gateway that isn't back", async () => {
+    const llm = await startLlm(hang, ...Array.from({ length: 100 }, () => ({ failure: { status: 502, body: { error: { message: "no upstream" } } } })));
+    const { first, start, kill } = restartable(llm, { env: { HERMANO_DISPATCH_TIMEOUT_MS: "300000" } });
+    first.addRule();
+    await first.fire();
+    await vi.waitFor(() => expect(llm.requests).toHaveLength(1));
+    kill();
+    stopTime();
+
+    const app = start();
+    await passTime(() => !!outcome(app), 2000);
+    expect(app.latest(1)).toMatchObject({ outcome: "timed_out", summary: expect.stringContaining("HTTP 502 no upstream") });
   });
 });
 

@@ -12,13 +12,23 @@ const TERMINATE_TIMEOUT_MS = 2_000;
 const MAX_ERROR_LENGTH = 300;
 /** Longer for a tool call, whose errors tell the model what to change. */
 const MAX_TOOL_ERROR_LENGTH = 2_000;
-/** Bounds one tool call: when a server's connection drops before the result, the SDK would otherwise wait forever. */
+/** Bounds one tool call. */
 const TOOL_CALL_TIMEOUT_MS = 5 * 60_000;
+/** How long after the end of a response its result, if it had one, has been handled for sure. */
+const RESPONSE_ENDED_GRACE_MS = 1_000;
+const MAY_HAVE_TAKEN_EFFECT = "the call may still have taken effect";
 
 /** A failure to talk to an MCP server. The message is safe to show: it never contains credentials. */
 export class McpServerError extends Error {
-  constructor(message: string) {
+  /** Whether it is certain that the server never got the tool call, so that making it again can't repeat anything. */
+  readonly notSent: boolean;
+  /** Whether the session can't be relied on anymore: calls should be made in a new one. */
+  readonly connectionLost: boolean;
+
+  constructor(message: string, { notSent = false, connectionLost = false } = {}) {
     super(message);
+    this.notSent = notSent;
+    this.connectionLost = connectionLost;
     this.name = "McpServerError";
   }
 }
@@ -63,10 +73,18 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
   const transport = new StreamableHTTPClientTransport(new URL(server.url), {
     ...(server.auth.type === "bearer" && { requestInit: { headers: { Authorization: `Bearer ${server.auth.token}` } } }),
     ...(server.auth.type === "headers" && { requestInit: { headers: server.auth.headers } }),
-    fetch: cancellableFetch(server.auth.type === "oauth" ? oauthFetch(server.auth, sentTokens) : patientFetch),
+    fetch: cancellableFetch(server.auth.type === "oauth" ? oauthFetch(server.auth, sentTokens) : trackedFetch),
   });
   const clean = (text: string) => [...sentTokens].reduce((result, token) => result.replaceAll(token, "[redacted]"), redact(text));
   const toError = (err: unknown, maxLength: number) => new McpServerError(clean(describeError(err)).slice(0, maxLength));
+  const toCallError = (err: unknown, { mayHaveArrived }: CallInProgress) => {
+    const { message } = toError(err, MAX_TOOL_ERROR_LENGTH);
+    // An answer of the server to the call itself. Anything else went wrong underneath.
+    if (err instanceof McpError) return new McpServerError(message);
+    if (!mayHaveArrived) return new McpServerError(message, { notSent: true, connectionLost: true });
+    const refused = err instanceof StreamableHTTPError && err.code !== undefined && err.code >= 400 && err.code < 500;
+    return new McpServerError(refused ? message : `${message}; ${MAY_HAVE_TAKEN_EFFECT}`, { connectionLost: true });
+  };
 
   let timer: NodeJS.Timeout | undefined;
   let abandon = () => {};
@@ -85,6 +103,10 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
     clearTimeout(timer);
     connectSignal?.removeEventListener("abort", abandon);
   }
+  // The SDK only says like this that it has given up on resuming a response.
+  client.onerror = (err) => {
+    if (err.message.startsWith("Maximum reconnection attempts")) callInProgress.getStore()?.onResponseEnded();
+  };
 
   return {
     tools,
@@ -97,19 +119,30 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
       const cancelled = new AbortController();
       const cancel = () => cancelled.abort(signal.reason);
       signal.addEventListener("abort", cancel);
+      let endedTimer: NodeJS.Timeout | undefined;
+      let onResponseEnded = () => {};
+      const responseEnded = new Promise<never>((_resolve, reject) => {
+        onResponseEnded = () => {
+          endedTimer ??= setTimeout(() => reject(new Error("the connection was closed before the result arrived")), RESPONSE_ENDED_GRACE_MS);
+        };
+      });
+      const call: CallInProgress = { signal: callSignal, mayHaveArrived: false, onResponseEnded };
       let result: CallToolResult;
       try {
         // Not client.callTool(), for the same reason as in connectAndList().
-        result = await requestSignal.run(callSignal, () =>
+        const request = callInProgress.run(call, () =>
           client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { signal: cancelled.signal, timeout: TOOL_CALL_TIMEOUT_MS }),
         );
+        result = await Promise.race([request, responseEnded]);
       } catch (err) {
         signal.throwIfAborted();
         if (err instanceof McpError && err.code === ErrorCode.RequestTimeout) {
-          throw new McpServerError(`no result within ${TOOL_CALL_TIMEOUT_MS / 60_000} minutes; the call may still have taken effect`);
+          throw new McpServerError(`no result within ${TOOL_CALL_TIMEOUT_MS / 60_000} minutes; ${MAY_HAVE_TAKEN_EFFECT}`, { connectionLost: true });
         }
-        throw toError(err, MAX_TOOL_ERROR_LENGTH);
+        throw toCallError(err, call);
       } finally {
+        call.onResponseEnded = () => {};
+        clearTimeout(endedTimer);
         signal.removeEventListener("abort", cancel);
         ended.abort();
       }
@@ -121,19 +154,91 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
   };
 }
 
-/**
- * The signal of the tool call being made. The SDK stops waiting for a cancelled
- * request but doesn't abort sending it, so the signal is handed to `fetch` this way.
- */
-const requestSignal = new AsyncLocalStorage<AbortSignal>();
+interface CallInProgress {
+  /** Aborted when the call is given up on. The SDK stops waiting then but doesn't abort sending the request, so `fetch` gets the signal this way. */
+  signal: AbortSignal;
+  /** Whether the server may have got the call. Once true, making it again could repeat what it does. */
+  mayHaveArrived: boolean;
+  /** Called when the connection for the response has ended for good, with or without a result. The SDK would go on waiting for one. */
+  onResponseEnded: () => void;
+}
+
+/** The tool call being made, for the `fetch` that the SDK makes for it. */
+const callInProgress = new AsyncLocalStorage<CallInProgress>();
 
 /** A `fetch` that stops along with the tool call it is for. Telling the server that a call is cancelled still goes through. */
 function cancellableFetch(send: Fetch): Fetch {
-  return (url, init) => {
-    const signal = requestSignal.getStore();
-    if (!signal || isCancellation(init?.body)) return send(url, init);
-    return send(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
+  return async (url, init) => {
+    const call = callInProgress.getStore();
+    if (!call || isCancellation(init?.body)) return send(url, init);
+    const response = await send(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, call.signal]) : call.signal });
+    // Other methods only resume an earlier response, and the SDK retries those.
+    if (init?.method === "POST" && response.body && response.headers.get("content-type")?.startsWith("text/event-stream")) {
+      Object.defineProperty(response, "body", { value: watchEnd(response.body, () => call.onResponseEnded()) });
+    }
+    return response;
   };
+}
+
+/** Passes an event stream on, and calls `onEnd` when it ends or breaks, unless it can be resumed: its events have IDs then. */
+function watchEnd(stream: ReadableStream<Uint8Array>, onEnd: () => void): ReadableStream<Uint8Array> {
+  const reader = stream.getReader();
+  const decoder = new TextDecoder();
+  let resumable = false;
+  let line = "";
+  const ended = () => {
+    if (!resumable) onEnd();
+  };
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          ended();
+          controller.close();
+          return;
+        }
+        if (!resumable) {
+          line += decoder.decode(value, { stream: true });
+          resumable = /(^|[\r\n])id:/.test(line);
+          // Only the start of the last line can still turn out to be an ID.
+          line = line.slice(Math.max(line.lastIndexOf("\n"), line.lastIndexOf("\r"), 0)).slice(0, 10);
+        }
+        controller.enqueue(value);
+      } catch (err) {
+        ended();
+        controller.error(err);
+      }
+    },
+    cancel: (reason) => reader.cancel(reason),
+  });
+}
+
+/** A `fetch` that records whether the tool call it is for may have reached the server. */
+const trackedFetch: Fetch = async (url, init) => {
+  const call = callInProgress.getStore();
+  try {
+    const response = await patientFetch(url, init);
+    if (call) call.mayHaveArrived = true;
+    return response;
+  } catch (err) {
+    if (call && !failedToConnect(err)) call.mayHaveArrived = true;
+    throw err;
+  }
+};
+
+/** Whether a request failed before there was a connection to send it on. When in doubt, it didn't. */
+function failedToConnect(err: unknown): boolean {
+  const cause = err instanceof Error ? err.cause : undefined;
+  // With several addresses for a name, all of them have to have failed.
+  const failures: unknown[] = cause instanceof AggregateError ? cause.errors : [cause];
+  return (
+    failures.length > 0 &&
+    failures.every((failure) => {
+      const { syscall, code } = (failure ?? {}) as NodeJS.ErrnoException;
+      return syscall === "connect" || syscall === "getaddrinfo" || code === "UND_ERR_CONNECT_TIMEOUT";
+    })
+  );
 }
 
 function isCancellation(body: RequestInit["body"]): boolean {
@@ -192,7 +297,7 @@ function oauthFetch(auth: Extract<McpServerAuth, { type: "oauth" }>, sentTokens:
     sentTokens.add(token);
     const headers = new Headers(init?.headers);
     headers.set("Authorization", `Bearer ${token}`);
-    return { token, response: await patientFetch(url, { ...init, headers }) };
+    return { token, response: await trackedFetch(url, { ...init, headers }) };
   };
   return async (url, init) => {
     const { token, response } = await send(url, init);

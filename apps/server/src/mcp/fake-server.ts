@@ -35,7 +35,9 @@ export class FakeMcpServer {
 
   constructor(private readonly options: FakeMcpServerOptions = {}) {}
 
+  /** Also starts it again after stop(): at the same URL, but like a restarted process it has forgotten its sessions. */
   async start(): Promise<this> {
+    this.sessions.clear();
     this.server = createServer(async (req, res) => {
       this.requests.push({ method: req.method ?? "", headers: req.headers });
       res.on("close", () => {
@@ -54,7 +56,7 @@ export class FakeMcpServer {
       const transport = this.sessions.get(String(req.headers["mcp-session-id"])) ?? (await this.openSession());
       await transport.handleRequest(req, res);
     });
-    await new Promise<void>((resolve) => this.server!.listen(0, "127.0.0.1", resolve));
+    await new Promise<void>((resolve) => this.server!.listen(this.url ? Number(new URL(this.url).port) : 0, "127.0.0.1", resolve));
     this.url = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}/mcp`;
     return this;
   }

@@ -11,13 +11,19 @@ const NO_TIMEOUT_MS = 2 ** 31 - 1;
 
 /** A failure to get a turn from the LLM. The message is safe to show: it never contains credentials. */
 export class LlmError extends Error {
-  constructor(
-    message: string,
-    /** Whether a shorter conversation could be accepted. */
-    readonly tooLong = false,
-  ) {
+  /** Whether a shorter conversation could be accepted. */
+  readonly tooLong: boolean;
+  /** Whether the same request may well succeed later. */
+  readonly retryable: boolean;
+  /** How long the gateway asked to wait before that; null if it didn't say. */
+  readonly retryAfterMs: number | null;
+
+  constructor(message: string, { tooLong = false, retryable = false, retryAfterMs = null }: { tooLong?: boolean; retryable?: boolean; retryAfterMs?: number | null } = {}) {
     super(message);
     this.name = "LlmError";
+    this.tooLong = tooLong;
+    this.retryable = retryable;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 
@@ -72,6 +78,8 @@ export class LlmClient {
       logLevel: "off",
       fetch: patientFetch,
       timeout: NO_TIMEOUT_MS,
+      // Failed requests are only retried by requestTurn(), which knows what the run can afford.
+      maxRetries: 0,
     });
   }
 
@@ -88,26 +96,32 @@ export class LlmClient {
       response = await this.client.chat.completions.create(request, { signal: AbortSignal.any([signal]) });
     } catch (err) {
       signal.throwIfAborted();
-      throw this.error(describeError(err), isTooLong(err));
+      throw this.error(describeError(err), err);
     }
     const raw = response?.choices?.[0]?.message;
     if (!raw) {
       // Some gateways report an upstream failure in the body of a 200.
       const reported = (response as { error?: { message?: unknown } } | undefined)?.error;
-      throw this.error(typeof reported?.message === "string" ? reported.message : "the response contains no message", isTooLong(reported));
+      throw this.error(typeof reported?.message === "string" ? reported.message : "the response contains no message", reported);
     }
     const offered = new Set(request.tools.map((tool) => (tool.type === "function" ? tool.function.name : "")));
     return { ...toTurn(raw, this.redact, offered), usage: toUsage(response.usage) };
   }
 
-  private error(message: string, tooLong: boolean): LlmError {
+  /** `cause` is what was thrown, or the error in the body of a response. */
+  private error(message: string, cause: unknown): LlmError {
+    const tooLong = isTooLong(cause);
     const reason = tooLong ? "the conversation is too long for the model; if its context window is smaller than the profile's contextLimit, lower that: " : "";
-    return new LlmError(`the LLM request failed: ${reason}${this.redact(message).slice(0, MAX_ERROR_LENGTH)}`, tooLong);
+    return new LlmError(`the LLM request failed: ${reason}${this.redact(message).slice(0, MAX_ERROR_LENGTH)}`, {
+      tooLong,
+      retryable: !tooLong && isRetryable(cause),
+      retryAfterMs: cause instanceof APIError ? retryAfterMs(cause.headers) : null,
+    });
   }
 }
 
 function describeError(err: unknown): string {
-  if (err instanceof APIConnectionError) {
+  if (err instanceof Error && isConnectionProblem(err)) {
     // What went wrong is in the innermost cause ("fetch failed" in between says nothing).
     let cause: unknown = err;
     while (cause instanceof Error && cause.cause) cause = cause.cause;
@@ -151,6 +165,46 @@ function isTooLong(error: unknown): boolean {
   // The text of a server's own failure says too little: it may be about loading the model.
   if (statuses.some((status) => status >= 500) || [code, type, message].some((value) => OTHER_PROBLEM.test(String(value)))) return false;
   return statuses.includes(413) || [TOO_LONG_CODE, TOO_LONG_MESSAGE].some((pattern) => pattern.test(String(message)));
+}
+
+/** Codes and types with which a gateway says that an account has used up its money or quota, which waiting doesn't bring back. */
+const QUOTA_EXHAUSTED = /insufficient_quota|billing_|budget_exceeded|payment_required/i;
+/** A single request over the limit per minute: it won't fit in any other minute either. */
+const EXCEEDS_RATE_LIMIT = /request too large/i;
+const TRANSIENT = /rate_limit|overloaded|server_error|unavailable/i;
+
+/** Whether an error, thrown or in the body of a response, is one that can pass by itself. */
+function isRetryable(error: unknown): boolean {
+  if (isConnectionProblem(error)) return true;
+  if (!isObject(error)) return false;
+  const { code, type, message } = error;
+  if ([code, type].some((value) => QUOTA_EXHAUSTED.test(String(value))) || EXCEEDS_RATE_LIMIT.test(String(message))) return false;
+  if (error instanceof APIError) return error.headers?.get("x-should-retry") !== "false" && isTransientStatus(error.status);
+  // In the body of a 200, only the error itself can say what the status should have been.
+  return [code, error.status].some((value) => isTransientStatus(Number(value))) || [code, type].some((value) => TRANSIENT.test(String(value)));
+}
+
+/** The same ones as the SDK's own retries. */
+function isTransientStatus(status: number | undefined): boolean {
+  return status !== undefined && (status === 408 || status === 409 || status === 429 || (status >= 500 && status < 600));
+}
+
+/** Whether there was no connection, or it broke before the whole response had arrived. */
+function isConnectionProblem(error: unknown): boolean {
+  if (error instanceof APIConnectionError) return true;
+  // The SDK doesn't wrap what goes wrong while it reads the body, which fetch reports like this.
+  return error instanceof TypeError && error.cause instanceof Error;
+}
+
+/** What a gateway's headers say about when to try again: a number of seconds or a date, or OpenAI's variant in milliseconds. */
+function retryAfterMs(headers: Headers | undefined): number | null {
+  const millis = headers?.get("retry-after-ms")?.trim();
+  if (millis && /^\d+(\.\d+)?$/.test(millis)) return Number(millis);
+  const value = headers?.get("retry-after")?.trim();
+  if (!value) return null;
+  if (/^\d+(\.\d+)?$/.test(value)) return Number(value) * 1000;
+  const at = Date.parse(value);
+  return Number.isNaN(at) ? null : Math.max(at - Date.now(), 0);
 }
 
 /** Response-only fields, which mean nothing (or are refused) in a request. */

@@ -12,7 +12,9 @@ export interface ScriptedTurn {
   /** The usage to report as is, or null to report none. By default 10 input and 5 output tokens. */
   usage?: unknown;
   /** Answer with this status and body instead of a turn. */
-  failure?: { status: number; body: unknown };
+  failure?: { status: number; body: unknown; headers?: Record<string, string> };
+  /** Close the connection instead of answering, or after the first part of the answer. */
+  drop?: "before" | "during";
   /** Never answer. */
   hang?: boolean;
 }
@@ -41,7 +43,9 @@ export class FakeLlm {
         this.requests.push({ headers: req.headers, body: JSON.parse(raw) as ChatCompletionCreateParamsNonStreaming });
         const turn = (typeof next === "function" ? await next() : next) ?? { failure: { status: 400, body: { error: { message: "the script has no more turns" } } } };
         if (turn.hang) return;
-        res.writeHead(turn.failure?.status ?? 200, { "content-type": "application/json" });
+        if (turn.drop === "before") return void req.socket.destroy();
+        res.writeHead(turn.failure?.status ?? 200, { "content-type": "application/json", ...turn.failure?.headers });
+        if (turn.drop === "during") return void res.write('{"id":', () => req.socket.destroy());
         res.end(JSON.stringify(turn.failure ? turn.failure.body : this.completion(turn)));
       });
     });

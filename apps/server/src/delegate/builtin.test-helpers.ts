@@ -25,6 +25,7 @@ export const report = (args: object = {}) => ({ calls: [{ name: "report_outcome"
 
 export const running: { stop(): Promise<void> | void }[] = [];
 afterEach(async () => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   await Promise.all(running.splice(0).map((server) => server.stop()));
 });
@@ -33,6 +34,31 @@ export async function started<T extends { start(): Promise<unknown>; stop(): Pro
   await server.start();
   running.push(server);
   return server;
+}
+
+/** From here on, time only passes with passTime(), and by the few milliseconds that vi.waitFor() lets pass. Requests to the fakes still take as long as they take. */
+export const stopTime = () => void vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+
+/** Waits for something that doesn't depend on time passing. */
+export async function until(condition: () => boolean): Promise<void> {
+  const giveUp = performance.now() + 4000;
+  while (!condition()) {
+    if (performance.now() > giveUp) throw new Error(`still waiting for ${condition}`);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+/** Lets time pass in small steps, with a moment after each for what it sets off, until the condition holds. Returns how much has passed. */
+export async function passTime(condition: () => boolean, stepMs = 500): Promise<number> {
+  const start = Date.now();
+  const giveUp = performance.now() + 4000;
+  while (!condition()) {
+    if (performance.now() > giveUp) throw new Error(`still waiting for ${condition}`);
+    vi.advanceTimersByTime(stepMs);
+    const settled = performance.now() + 2;
+    while (performance.now() < settled) await new Promise((resolve) => setImmediate(resolve));
+  }
+  return Date.now() - start;
 }
 
 export const startLlm = (...script: ConstructorParameters<typeof FakeLlm>[0]) => started(new FakeLlm(script));

@@ -1,13 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AlertDetail, ConversationPart, DelegationConversation, DelegationRule } from "@hermano/shared";
+import type { AlertDetail, ConversationEntry, ConversationPart, DelegationConversation, DelegationRule } from "@hermano/shared";
 import { createAgent, NO_AUTH } from "../agents/queries.js";
 import { FakeA2aServer } from "../a2a/fake-server.js";
+import { FakeTokenEndpoint } from "../a2a/fake-token-endpoint.js";
 import { delegations } from "../db/schema.js";
 import { updateRule } from "../rules/queries.js";
-import type { FakeLlm } from "../run/fake-llm.js";
+import type { FakeLlm, ScriptedTurn } from "../run/fake-llm.js";
 import { LIMIT_RESULT, REPORT_REMINDER } from "../run/prompt.js";
-import { partsOf, PUSHOVER_ENV, report, running, setup, started, startLlm, startMcp, stubPushover, text, tool, toolResults } from "./builtin.test-helpers.js";
+import { partsOf, passTime, PUSHOVER_ENV, report, running, setup, started, startLlm, startMcp, stopTime, stubPushover, text, tool, toolResults, until } from "./builtin.test-helpers.js";
+import { suspendRuns } from "./builtin.js";
 import { startSweeper } from "./delegate.js";
+
+/** What Hermano noted in a conversation. */
+const notes = (entries: ConversationEntry[]) => partsOf(entries.filter((entry) => entry.kind === "note" && entry.role === "system"), "text").map((part) => part.type === "text" && part.text);
+const noteCount = ({ db }: ReturnType<typeof setup>) => db.$client.prepare("SELECT count(*) FROM delegation_entries WHERE kind = 'note'").pluck().get();
+const systemPrompt = (llm: FakeLlm, request: number) => llm.requests[request]!.body.messages[0]!.content as string;
+const offered = (llm: FakeLlm, request: number) => llm.requests[request]!.body.tools!.map((t) => (t.type === "function" ? t.function.name : t.type));
 
 describe("a delegation to a profile", () => {
   it("lets the model call tools until it reports, and stores the report and the whole conversation", async () => {
@@ -202,15 +210,6 @@ describe("a delegation to a profile", () => {
     expect(delegation).toMatchObject({ outcome: "failed", summary: "the LLM request failed: HTTP 401 bad key ${LLM_KEY}" });
   });
 
-  it("ends as dispatch_failed when an MCP server is unreachable", async () => {
-    const mcp = await startMcp({ tools: [tool("list")] });
-    await mcp.stop();
-    const llm = await startLlm();
-    const { delegation } = await setup(llm, { servers: { k8s: { url: mcp.url } } }).run();
-    expect(delegation).toMatchObject({ outcome: "dispatch_failed", summary: expect.stringMatching(/^MCP server "k8s" is unreachable: /) });
-    expect(llm.requests).toEqual([]);
-  });
-
   it("removes secrets from tool results and model output before storing or sending them", async () => {
     const mcp = await startMcp({ tools: [tool("env")], onCall: () => text("TOKEN=mcp-secret KEY=llm-secret") });
     const llm = await startLlm({ content: "using mcp-secret", extra: { reasoning: "llm-secret?" }, calls: [{ name: "k8s__env", args: { ns: "mcp-secret" } }] }, report({ summary: "leaked mcp-secret" }));
@@ -376,17 +375,41 @@ describe("tool approvals", () => {
     expect(toolResults(llm.requests[1]!.body.messages)).toEqual([expect.stringContaining("not allowed by policy")]);
   });
 
-  it("fails the run when an MCP server is gone by the time of the decision", async () => {
+  it("keeps the decision when an MCP server is gone by then, and makes the call once it is back", async () => {
     const mcp = await startK8s();
-    const s = setup(await startLlm({ calls: [{ name: "k8s__delete" }] }), { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    const llm = await startLlm({ calls: [{ name: "k8s__delete" }] }, report());
+    const s = setup(llm, { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
     s.addRule();
     const alertId = await s.fire();
     await s.awaitingInput(alertId);
     await mcp.stop();
+    stopTime();
 
     await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }]);
+    await passTime(() => noteCount(s) === 1);
+    expect(s.latest(alertId).state).toBe("running");
+    await mcp.start();
+    await passTime(() => s.latest(alertId).state === "finished");
 
-    expect(await s.finished(alertId)).toMatchObject({ outcome: "failed", summary: expect.stringContaining("unreachable") });
+    expect(s.latest(alertId).outcome).toBe("resolved");
+    expect(mcp.calls.map((call) => call.name)).toEqual(["delete"]);
+    expect(notes(await s.conversation(alertId))).toEqual([expect.stringMatching(/^MCP server "k8s" is unreachable, .*ECONNREFUSED/), 'MCP server "k8s" is reachable again.']);
+    expect(systemPrompt(llm, 1)).not.toContain("unreachable at the moment");
+  });
+
+  it("times out, naming the MCP servers, when none comes back after the decision", async () => {
+    const mcp = await startK8s();
+    const s = setup(await startLlm({ calls: [{ name: "k8s__delete" }] }), { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    s.addRule({ dispatchTimeoutMs: 60_000 });
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    await mcp.stop();
+    stopTime();
+
+    await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }]);
+    await passTime(() => s.latest(alertId).state === "finished");
+
+    expect(s.latest(alertId)).toMatchObject({ outcome: "timed_out", summary: expect.stringMatching(/^gave up waiting for the agent to finish\. Last problem: MCP server "k8s" is unreachable: .*ECONNREFUSED/) });
   });
 
   it("doesn't count the wait towards the dispatch timeout", async () => {
@@ -879,6 +902,233 @@ describe("stopping a run", () => {
   });
 });
 
+describe("MCP servers that are unreachable", () => {
+  const down = async (options: Parameters<typeof startMcp>[0] = { tools: [tool("get")], onCall: () => text("back") }) => {
+    const server = await startMcp(options);
+    await server.stop();
+    return server;
+  };
+
+  it("end the delegation as dispatch_failed, naming them, when none is reachable at the start", async () => {
+    const [k8s, grafana, llm] = [await down(), await down(), await startLlm()];
+    const s = setup(llm, { servers: { k8s: { url: k8s.url }, grafana: { url: grafana.url } } });
+    const { alertId, delegation } = await s.run();
+    expect(delegation).toMatchObject({ outcome: "dispatch_failed", summary: expect.stringMatching(/^MCP server "k8s" is unreachable: .*; MCP server "grafana" is unreachable: /) });
+    expect(llm.requests).toEqual([]);
+    expect(await s.conversation(alertId)).toEqual([]);
+  });
+
+  it("don't keep a run from starting with the rest, which the model and the conversation are told", async () => {
+    const [grafana, k8s] = [await down(), await startMcp({ tools: [tool("list")], onCall: () => text("pods") })];
+    const llm = await startLlm({ calls: [{ name: "k8s__list" }] }, report());
+    const s = setup(llm, { servers: { grafana: { url: grafana.url }, k8s: { url: k8s.url } } });
+
+    const { alertId, delegation } = await s.run();
+
+    expect(delegation.outcome).toBe("resolved");
+    for (const request of [0, 1]) {
+      expect(systemPrompt(llm, request)).toMatch(/^You are an agent run by Hermano[^]*You look after a homelab\.[^]*unreachable at the moment: "grafana"\./);
+      expect(offered(llm, request)).toEqual(["report_outcome", "ask_user", "k8s__list"]);
+    }
+    const entries = await s.conversation(alertId);
+    expect(notes(entries)).toEqual([expect.stringMatching(/^MCP server "grafana" is unreachable, .* Error: .*ECONNREFUSED/)]);
+    expect(entries.map((entry) => entry.kind).slice(0, 3)).toEqual(["message", "note", "message"]);
+  });
+
+  it("give the model a useful error for their tools, without asking anyone to approve the call, and still under the policy", async () => {
+    const [grafana, k8s] = [await down(), await startMcp({ tools: [tool("list")] })];
+    const llm = await startLlm({ calls: [{ name: "grafana__get" }, { name: "grafana__delete" }, { name: "other__get" }] }, report());
+    const s = setup(llm, { servers: { grafana: { url: grafana.url, tools: "delete: deny" }, k8s: { url: k8s.url } }, defaultPolicy: "ask" });
+
+    expect((await s.run()).delegation.outcome).toBe("resolved");
+
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual([
+      expect.stringMatching(/^Error: MCP server "grafana" is unreachable, so this call was not made: .*ECONNREFUSED/),
+      "Error: this tool is not allowed by policy; it was not called",
+      'Error: there is no tool named "other__get"',
+    ]);
+  });
+
+  it("are used once they are back, whether a call needs them or not", async () => {
+    const [grafana, k8s] = [await down(), await startMcp({ tools: [tool("list")] })];
+    const back = (n: number, call: string) => async () => {
+      if (n === 1) await grafana.start();
+      vi.setSystemTime(Date.now() + 11_000);
+      return { calls: [{ name: call }] };
+    };
+    stopTime();
+    const llm = await startLlm(back(1, "grafana__get"), report());
+    const s = setup(llm, { servers: { grafana: { url: grafana.url }, k8s: { url: k8s.url } } });
+
+    const { alertId } = await s.run();
+
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual(["back"]);
+    expect(systemPrompt(llm, 1)).not.toContain("unreachable at the moment");
+    expect(offered(llm, 1)).toEqual(["report_outcome", "ask_user", "grafana__get", "k8s__list"]);
+    expect(notes(await s.conversation(alertId)).at(-1)).toBe('MCP server "grafana" is reachable again.');
+  });
+
+  it("are tried again in the background, without holding up the run", async () => {
+    const [grafana, k8s] = [await down(), await startMcp({ tools: [tool("list")] })];
+    stopTime();
+    const llm = await startLlm(
+      async () => {
+        await grafana.start();
+        vi.setSystemTime(Date.now() + 31_000);
+        return { calls: [{ name: "k8s__list" }] };
+      },
+      async () => {
+        await until(() => grafana.messages.includes("tools/list"));
+        await new Promise((resolve) => setImmediate(resolve));
+        return { calls: [{ name: "k8s__list" }] };
+      },
+      report(),
+    );
+    const s = setup(llm, { servers: { grafana: { url: grafana.url }, k8s: { url: k8s.url } } });
+    await s.run();
+    expect(offered(llm, 2)).toContain("grafana__get");
+  });
+
+  it("return an error for the call during which they fail, which is never made again", async () => {
+    const mcp = await startMcp({
+      tools: [tool("delete"), tool("list")],
+      onCall: async (name) => {
+        if (name === "list") return text("pods");
+        await mcp.stop();
+        await mcp.start();
+        return text("too late");
+      },
+    });
+    const llm = await startLlm({ calls: [{ name: "k8s__delete" }, { name: "k8s__list" }] }, report());
+
+    expect((await setup(llm, { servers: { k8s: { url: mcp.url } } }).run()).delegation.outcome).toBe("resolved");
+
+    expect(mcp.calls.map((call) => call.name)).toEqual(["delete", "list"]);
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual([expect.stringMatching(/^Error: .*; the call may still have taken effect$/), "pods"]);
+  });
+
+  it("are named to the model when they fail during the run and stay away", async () => {
+    const [mcp, other] = [await startMcp({ tools: [tool("list")] }), await startMcp({ tools: [tool("get")] })];
+    const llm = await startLlm(
+      async () => {
+        await mcp.stop();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return { calls: [{ name: "k8s__list" }] };
+      },
+      report(),
+    );
+    const s = setup(llm, { servers: { k8s: { url: mcp.url }, other: { url: other.url } } });
+
+    const { alertId } = await s.run();
+
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual([expect.stringMatching(/^Error: MCP server "k8s" is unreachable, so this call was not made: .*ECONNREFUSED/)]);
+    expect(systemPrompt(llm, 1)).toContain('unreachable at the moment: "k8s".');
+    expect(notes(await s.conversation(alertId))).toHaveLength(1);
+  });
+
+  it("get a call after all that certainly didn't reach them the first time", async () => {
+    const tokens = await started(new FakeTokenEndpoint());
+    tokens.expiresIn = 0.001;
+    const mcp = await startMcp({ tools: [tool("delete")], onCall: () => text("deleted") });
+    const llm = await startLlm(() => {
+      tokens.failure = { status: 503, body: {} };
+      const failed = tokens.requests.length;
+      void until(() => tokens.requests.length > failed).then(() => (tokens.failure = undefined));
+      return { calls: [{ name: "k8s__delete" }] };
+    }, report());
+    const auth = `oauth: { tokenUrl: "${tokens.url}", clientId: lost-call, clientSecret: "\${SECRET}" }`;
+
+    await setup(llm, { servers: { k8s: { url: mcp.url, auth } }, secrets: { SECRET: "s3cret" } }).run();
+
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual(["deleted"]);
+    expect(mcp.calls).toHaveLength(1);
+  });
+});
+
+describe("an LLM gateway with a temporary problem", () => {
+  const busy = (headers?: Record<string, string>) => ({ failure: { status: 503, body: { error: { message: "overloaded, llm-secret" } }, ...(headers && { headers }) } });
+
+  it("is asked again, ever less often, until it answers; the failures count as neither turns nor tokens", async () => {
+    stopTime();
+    const at: number[] = [];
+    const attempt = (turn: ScriptedTurn) => () => (at.push(Date.now()), turn);
+    const llm = await startLlm(...[busy(), { drop: "before" as const }, busy(), { failure: { status: 200, body: { error: { message: "slow down", code: 429 } } } }, report()].map(attempt));
+    const s = setup(llm);
+    s.addRule({ maxTurns: 1 });
+    const alertId = await s.fire();
+    await passTime(() => s.latest(alertId).state === "finished", 100);
+
+    expect(s.latest(alertId)).toMatchObject({ outcome: "resolved", totalTokens: 15 });
+    at.slice(1).forEach((time, i) => {
+      expect(time - at[i]!).toBeGreaterThanOrEqual(500 * 2 ** i);
+      expect(time - at[i]!).toBeLessThanOrEqual(1000 * 2 ** i + 300);
+    });
+    expect(llm.requests.at(-1)!.body).toEqual(llm.requests[0]!.body);
+    // Too short to bother anyone with.
+    expect(notes(await s.conversation(alertId))).toEqual([]);
+  });
+
+  it("isn't asked before the time it gave, however long that is, and the conversation says so once", async () => {
+    stopTime();
+    const llm = await startLlm(busy({ "retry-after": "600" }), busy({ "retry-after": new Date(Date.now() + 1_000_000).toUTCString() }), report());
+    const s = setup(llm);
+    s.addRule();
+    const start = Date.now();
+    const alertId = await s.fire();
+
+    expect(await passTime(() => llm.requests.length === 2, 1000)).toBeGreaterThanOrEqual(600_000);
+    await passTime(() => s.latest(alertId).state === "finished", 1000);
+
+    expect(Date.now() - start).toBeGreaterThanOrEqual(999_000);
+    expect(s.latest(alertId).outcome).toBe("resolved");
+    expect(notes(await s.conversation(alertId))).toEqual([
+      "The agent is waiting for the LLM gateway. Hermano keeps trying until the run times out. Error: the LLM request failed: HTTP 503 overloaded, ${LLM_KEY}",
+      "The LLM gateway answered again after 17 minutes.",
+    ]);
+  });
+
+  it("makes the run time out, naming the last error, when it lasts", async () => {
+    stopTime();
+    const llm = await startLlm(...Array.from({ length: 100 }, () => busy()));
+    const s = setup(llm);
+    s.addRule({ dispatchTimeoutMs: 600_000 });
+    const alertId = await s.fire();
+    await passTime(() => s.latest(alertId).state === "finished", 2000);
+
+    expect(s.latest(alertId)).toMatchObject({ outcome: "timed_out", summary: "gave up waiting for the agent to finish. Last problem: the LLM request failed: HTTP 503 overloaded, ${LLM_KEY}" });
+    expect(llm.requests.length).toBeGreaterThan(10);
+    expect(llm.requests.length).toBeLessThan(30);
+    expect(notes(await s.conversation(alertId))).toHaveLength(1);
+  });
+
+  it("doesn't hold up a cancel", async () => {
+    stopTime();
+    const llm = await startLlm(busy({ "retry-after": "600" }), report());
+    const s = setup(llm);
+    s.addRule();
+    const alertId = await s.fire();
+    await until(() => noteCount(s) === 1);
+
+    await s.app.inject({ method: "POST", url: `/api/alerts/${alertId}/delegation/cancel` });
+    // The run has stopped, so there is nothing for this to wait for.
+    await suspendRuns(s.db);
+    await passTime(() => Date.now() > s.latest(alertId).completedAt!.getTime() + 700_000, 100_000);
+
+    expect(s.latest(alertId).outcome).toBe("cancelled");
+    expect(llm.requests).toHaveLength(1);
+  });
+
+  it.each([
+    ["a bad key", { status: 401, body: { error: { message: "bad key llm-secret" } } }, "HTTP 401 bad key ${LLM_KEY}"],
+    ["an unknown model", { status: 404, body: { error: { message: "no such model" } } }, "HTTP 404 no such model"],
+    ["a used up quota", { status: 429, body: { error: { message: "no quota left", code: "insufficient_quota" } } }, "HTTP 429 no quota left"],
+  ])("isn't what %s is, which ends the run at once with the gateway's message", async (_name, failure, message) => {
+    const llm = await startLlm({ failure });
+    expect((await setup(llm).run()).delegation).toMatchObject({ outcome: "failed", summary: `the LLM request failed: ${message}` });
+    expect(llm.requests).toHaveLength(1);
+  });
+});
+
 describe("the limits of a run", () => {
   const list = { calls: [{ name: "k8s__list" }] };
   const listServer = () => startMcp({ tools: [tool("list")], onCall: () => text("ok") });
@@ -1226,6 +1476,29 @@ describe("the context window", () => {
       expect(smallest).toBeGreaterThan(rejected! * 0.75);
     }
     warn.mockRestore();
+  });
+
+  it("only shrinks a request that is too long, and sends it again unchanged after a temporary problem", async () => {
+    const mcp = await readServer();
+    const busy: ScriptedTurn = { failure: { status: 503, body: { error: { message: "overloaded" } }, headers: { "retry-after": "120" } } };
+    stopTime();
+    const llm = await startLlm(...[1, 2, 3].map((n) => ({ calls: [read(n)] })), busy, TOO_LONG, busy, report());
+    const s = setup(llm, { servers: { k8s: { url: mcp.url } } });
+    s.addRule({ maxTurns: 4 });
+    const alertId = await s.fire();
+    const waited = await passTime(() => s.latest(alertId).state === "finished", 1000);
+
+    expect(s.latest(alertId)).toMatchObject({ outcome: "resolved", totalTokens: 60 });
+    expect(waited).toBeGreaterThanOrEqual(240_000);
+    // Request 4 repeats 3, is rejected as too long, and 5 leaves something out; 6 repeats that.
+    const bodies = [3, 4, 5, 6].map((request) => JSON.stringify(llm.requests[request]!.body));
+    expect(llm.requests).toHaveLength(7);
+    expect(bodies[1]).toBe(bodies[0]);
+    expect(bodies[2]!.length).toBeLessThan(bodies[1]!.length);
+    expect(bodies[3]).toBe(bodies[2]);
+    expect(shown(llm, 6).at(-1)).toBe("3");
+    // The rejection was an answer, too.
+    expect(notes(await s.conversation(alertId))).toEqual([expect.stringMatching(/^The agent is waiting for the LLM gateway/), "The LLM gateway answered again after 2 minutes."]);
   });
 
   it("ends the run as failed when the gateway finds the request too long whatever is left out", async () => {

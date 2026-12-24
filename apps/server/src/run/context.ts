@@ -1,6 +1,6 @@
 import type { ChatCompletionMessageParam, ChatCompletionTool } from "openai/resources/chat/completions";
 import type { AgentRunToolCallRow } from "../db/schema.js";
-import { UNKNOWN_RESULT } from "./prompt.js";
+import { UNKNOWN_RESULT, unreachableServersNotice } from "./prompt.js";
 import { isQuestion } from "./requests.js";
 import type { RunState } from "./store.js";
 
@@ -70,7 +70,7 @@ function resultMessage(call: AgentRunToolCallRow, content: string): ChatCompleti
 /** The conversation, with the results in `replaced` (by the ID of the call's row) instead of the stored ones. */
 function buildMessages(run: RunState, replaced: Map<number, string>): ChatCompletionMessageParam[] {
   return [
-    { role: "system", content: run.systemPrompt },
+    { role: "system", content: run.systemPrompt + unreachableServersNotice(run.unreachableServers) },
     ...run.steps.flatMap((step) => [step.message, ...(step.kind === "turn" ? step.calls.map((call) => resultMessage(call, replaced.get(call.id) ?? call.result ?? "")) : [])]),
   ];
 }

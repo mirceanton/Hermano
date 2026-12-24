@@ -122,6 +122,63 @@ describe("LlmClient", () => {
     expect((await complete({ content: "hi", usage })).result).toMatchObject({ usage: expected });
   });
 
+  const failure = (status: number, error: unknown, headers?: Record<string, string>): ScriptedTurn => ({ failure: { status, body: { error }, ...(headers && { headers }) } });
+
+  it.each<[string, ScriptedTurn, boolean]>([
+    ["a connection that is closed without a response", { drop: "before" }, true],
+    ["a connection that breaks during the response", { drop: "during" }, true],
+    ["a timeout", failure(408, { message: "timeout" }), true],
+    ["a conflict", failure(409, { message: "lock timeout" }), true],
+    ["a rate limit", failure(429, { message: "You exceeded your current quota, retry in 20s", code: 429, status: "RESOURCE_EXHAUSTED" }), true],
+    ["a server error", failure(500, { message: "oops" }), true],
+    ["an overloaded provider", failure(529, { message: "Overloaded" }), true],
+    ["a proxy's error page", { failure: { status: 502, body: "<html>Bad Gateway</html>" } }, true],
+    ["a rate limit in a 200", failure(200, { message: "slow down", code: 429 }), true],
+    ["a server error in a 200", failure(200, { message: "upstream", code: "503" }), true],
+    ["an overloaded provider in a 200", failure(200, { message: "busy", type: "overloaded_error" }), true],
+    ["a used up quota", failure(429, { message: "You exceeded your current quota", type: "insufficient_quota", code: "insufficient_quota" }), false],
+    ["a used up budget", failure(429, { message: "Budget has been exceeded!", type: "budget_exceeded", code: "429" }), false],
+    ["a request that never fits the rate limit", failure(429, { message: "Request too large for m on tokens per min (TPM): Limit 10000, Requested 12000", code: "rate_limit_exceeded" }), false],
+    ["an error the gateway says not to retry", failure(500, { message: "no" }, { "x-should-retry": "false" }), false],
+    ["a bad key", failure(401, { message: "bad key" }), false],
+    ["a lack of credit", failure(402, { message: "no credit" }), false],
+    ["a missing permission", failure(403, { message: "no" }), false],
+    ["an unknown model", failure(404, { message: "no such model" }), false],
+    ["an invalid request", failure(400, { message: "bad request" }), false],
+    ["an invalid request in a 200", failure(200, { message: "bad request", code: 400 }), false],
+    ["a request that is too long", failure(400, { message: "x", code: "context_length_exceeded" }), false],
+    ["a 200 without a message", { failure: { status: 200, body: { choices: [] } } }, false],
+  ])("knows whether trying again can help after %s, without doing so itself", async (_name, turn, retryable) => {
+    const { llm, result } = await complete(turn);
+    expect(result).toBeInstanceOf(LlmError);
+    expect((result as LlmError).retryable).toBe(retryable);
+    expect(llm.requests).toHaveLength(1);
+  });
+
+  it("can be tried again when there is no connection", async () => {
+    const llm = await new FakeLlm([]).start();
+    await llm.stop();
+    const client = new LlmClient({ name: "gateway", baseUrl: llm.baseUrl, apiKey: undefined }, (text) => text);
+    const error = await client.complete({ model: "m", messages: [], tools: [] }, new AbortController().signal).catch((err: unknown) => err);
+    expect(error).toMatchObject({ retryable: true, retryAfterMs: null, message: expect.stringContaining("ECONNREFUSED") });
+  });
+
+  it.each([
+    ["seconds", { "retry-after": "120" }, 120_000],
+    ["a date", { "retry-after": "Thu, 24 Dec 2026 12:10:00 GMT" }, 600_000],
+    ["a date in the past", { "retry-after": "Thu, 24 Dec 2026 11:00:00 GMT" }, 0],
+    ["milliseconds", { "retry-after-ms": "1500", "retry-after": "2" }, 1500],
+    ["nonsense", { "retry-after": "soon" }, null],
+    ["nothing", {}, null],
+  ])("passes on when to try again, given as %s", async (_name, headers, expected) => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-24T12:00:00Z") });
+    try {
+      expect((await complete(failure(503, { message: "busy" }, headers))).result).toMatchObject({ retryable: true, retryAfterMs: expected });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("isn't subject to fetch's own timeouts", async () => {
     const slow = async () => {
       await new Promise((resolve) => setTimeout(resolve, 60));

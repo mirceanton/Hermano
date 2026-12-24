@@ -320,9 +320,56 @@ describe("McpConnection", () => {
     expect(server.messages.filter((method) => method === "notifications/cancelled")).toHaveLength(1);
   });
 
-  it("reports a server that has gone away as a failed call", async () => {
-    const { server, connection } = await connect(undefined);
+  /** Stops a server, and waits until this side has noticed that its connections are closed. */
+  const stopped = async (server: FakeMcpServer) => {
     await server.stop();
-    expect((await errorOf(connection.callTool("pods_list", {}, signal))).message).toMatch(/ECONNREFUSED|ECONNRESET|other side closed/);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  };
+
+  it("is certain that a call never reached a server that has gone away", async () => {
+    const { server, connection } = await connect(undefined);
+    await stopped(server);
+    const error = await errorOf(connection.callTool("pods_list", {}, signal));
+    expect(error).toMatchObject({ message: expect.stringContaining("ECONNREFUSED"), notSent: true, connectionLost: true });
+    expect(error.message).not.toContain("taken effect");
+  });
+
+  it("is certain that a call was never sent when there is no access token for it", async () => {
+    const endpoint = await startTokens();
+    endpoint.expiresIn = 0.001;
+    const { server, connection } = await connect(undefined, oauth(endpoint), { SECRET: "s3cret" });
+    endpoint.failure = { status: 503, body: {} };
+    expect(await errorOf(connection.callTool("pods_list", {}, signal))).toMatchObject({ notSent: true, connectionLost: true });
+    expect(server.calls).toEqual([]);
+  });
+
+  it.each(["the server stops", "only its response ends"])("fails a call whose connection breaks before the result, saying that it may have taken effect, when %s", async (how) => {
+    const { server, connection } = await connect(async () => {
+      if (how === "the server stops") void server.stop();
+      else for (const session of server.sessions.values()) void session.close();
+      return new Promise(() => {});
+    });
+    const started = performance.now();
+    const error = await errorOf(connection.callTool("pods_delete", {}, signal));
+    expect(error).toMatchObject({ message: expect.stringMatching(/; the call may still have taken effect$/), notSent: false, connectionLost: true });
+    expect(performance.now() - started).toBeLessThan(3000);
+    expect(server.calls).toHaveLength(1);
+  });
+
+  it("needs a new session when the server doesn't know the current one anymore, and doesn't take the refused call for one that wasn't sent", async () => {
+    const { server, connection } = await connect(undefined);
+    await stopped(server);
+    await server.start();
+    expect(await errorOf(connection.callTool("pods_list", {}, signal))).toMatchObject({ message: "the server answered HTTP 400", notSent: false, connectionLost: true });
+    expect(server.calls).toEqual([]);
+  });
+
+  it("keeps the session after an error of the tool or the protocol", async () => {
+    const { connection } = await connect((name) => {
+      if (name === "throws") throw new Error("bad arguments");
+      return { content: [{ type: "text", text: "not found" }], isError: true };
+    });
+    expect(await errorOf(connection.callTool("throws", {}, signal))).toMatchObject({ message: expect.stringContaining("bad arguments"), notSent: false, connectionLost: false });
+    expect(await errorOf(connection.callTool("fails", {}, signal))).toMatchObject({ message: "not found", notSent: false, connectionLost: false });
   });
 });
