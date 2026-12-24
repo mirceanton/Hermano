@@ -8,9 +8,10 @@ const SPA_FALLBACK_EXEMPT_PREFIXES = ["/api/", "/auth/", "/healthz"];
  * routing fallback: any unmatched GET that isn't an API/auth/health route
  * gets index.html instead of a 404, so refreshing e.g. /alerts/3 works.
  * Only registered when STATIC_WEB_DIR is set (production/Docker) — dev
- * relies on the Vite dev server instead.
+ * relies on the Vite dev server instead. Other websites can't show the pages
+ * in a frame, where they could trick someone into clicking, unless they are among `frameAncestors`.
  */
-export function registerStaticSpa(app: FastifyInstance, staticWebDir: string): void {
+export function registerStaticSpa(app: FastifyInstance, staticWebDir: string, frameAncestors: string[]): void {
   // In a scope of its own, so that the hook marks only the static files' routes.
   app.register(async (scope) => {
     scope.addHook("onRoute", (route) => {
@@ -20,6 +21,9 @@ export function registerStaticSpa(app: FastifyInstance, staticWebDir: string): v
     await scope.register(fastifyStatic, {
       root: staticWebDir,
       wildcard: false,
+      setHeaders: (reply, path) => {
+        if (path.endsWith(".html")) reply.header("content-security-policy", ["frame-ancestors 'self'", ...frameAncestors].join(" "));
+      },
     });
 
     scope.setNotFoundHandler((request, reply) => {

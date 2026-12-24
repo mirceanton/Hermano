@@ -55,6 +55,16 @@ describe("loadConfig", () => {
     expect(config.staticWebDir).toBe("/app/web-dist");
   });
 
+  it("takes a list of origins that may frame the dashboard, and nothing else", () => {
+    const parse = (value: string) => loadConfig({ ...BASE_ENV, HERMANO_FRAME_ANCESTORS: value }).frameAncestors;
+    expect(loadConfig(BASE_ENV).frameAncestors).toEqual([]);
+    expect(parse("https://home.example.com http://nas.lan:3000/")).toEqual(["https://home.example.com", "http://nas.lan:3000"]);
+    expect(parse("https://a.example, https://b.example")).toEqual(["https://a.example", "https://b.example"]);
+    for (const value of ["", " ", "*", "https://*", "https:", "home.example.com", "https://a.example/path", "https://a.example;script-src", "https://a.example; script-src *", "'none'", "https://a.example:99999", "https://u:p@a.example"]) {
+      expect(() => parse(value), value).toThrow(/HERMANO_FRAME_ANCESTORS: must be a list of origins/);
+    }
+  });
+
   it("coerces and honors overrides", () => {
     const config = loadConfig({
       ...BASE_ENV,

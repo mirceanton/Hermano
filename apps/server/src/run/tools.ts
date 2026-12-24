@@ -146,8 +146,8 @@ export class RunTools {
 
   /** Makes one attempt to connect to a server, or joins the one in progress. Never throws: the result is in `server`. */
   private connectTo(server: Server): Promise<void> {
-    const { redact } = this.config;
-    server.attempt ??= connectMcpServer(this.config.mcpServers.get(server.name)!, { timeoutMs: CONNECT_TIMEOUT_MS, redact, signal: this.signal })
+    const { redact, redactName } = this.config;
+    server.attempt ??= connectMcpServer(this.config.mcpServers.get(server.name)!, { timeoutMs: CONNECT_TIMEOUT_MS, redact, redactName, signal: this.signal })
       .then(
         (connection) => {
           if (this.signal.aborted) return void connection.close();

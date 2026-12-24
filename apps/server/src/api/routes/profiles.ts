@@ -31,7 +31,7 @@ function toProfilesResponse(config: ProfilesConfig | null): ProfilesResponse {
 async function checkServer(config: ProfilesConfig, name: string, timeoutMs: number, log: FastifyBaseLogger): Promise<McpServerStatus> {
   const users = [...config.profiles.values()].filter((profile) => profile.mcpServers.has(name));
   try {
-    const tools = await listMcpTools(config.mcpServers.get(name)!, { timeoutMs, redact: config.redact });
+    const { tools, omittedTools } = await listMcpTools(config.mcpServers.get(name)!, { timeoutMs, redact: config.redact, redactName: config.redactName });
     return {
       status: "reachable",
       tools: tools.map((tool) => ({
@@ -40,6 +40,7 @@ async function checkServer(config: ProfilesConfig, name: string, timeoutMs: numb
         readOnly: tool.annotations?.readOnlyHint === true,
         policies: Object.fromEntries(users.map((profile) => [profile.name, toolPolicy(profile, name, tool.name)])),
       })),
+      omittedTools,
     };
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);

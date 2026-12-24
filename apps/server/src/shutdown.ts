@@ -14,7 +14,7 @@ export interface ShutdownOptions {
 }
 
 /**
- * Prepares for the process to exit. Runs of the built-in agent stop right away, whatever clients
+ * Prepares for the process to exit. Runs of the agent stop right away, whatever clients
  * do meanwhile, for the next start to resume. Then the server closes, and notifications on
  * their way are waited for. Resolves when all is done or the time is up; never throws.
  */

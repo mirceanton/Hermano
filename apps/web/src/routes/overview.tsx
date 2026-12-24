@@ -124,6 +124,11 @@ function AlertCard({ alert, onForwardKind }: { alert: AlertListItem; onForwardKi
           </Button>
         )}
       </div>
+      {delegateNow.isError && (
+        <p role="alert" className="text-sm text-destructive">
+          {delegateNow.error.message}
+        </p>
+      )}
     </div>
   )
 }

@@ -192,7 +192,7 @@ export const delegationEntries = sqliteTable(
 );
 
 /**
- * A run of the built-in agent loop (see run/): one per delegation to a
+ * A run of the agent loop (see run/): one per delegation to a
  * profile. Together with its messages and tool calls it holds everything
  * needed to rebuild the conversation with the model, so every step is saved
  * before the next one starts. The system prompt and model are frozen here;

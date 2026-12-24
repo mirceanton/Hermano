@@ -219,7 +219,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
               A run that reaches a limit is stopped. Leave empty to use the defaults.
             </p>
           </div>
-          {error && <p className="text-sm text-destructive">{error}</p>}
+          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <DialogFooter>
             <DialogClose render={<Button type="button" variant="outline" />}>Cancel</DialogClose>
             <Button type="submit" disabled={pending}>

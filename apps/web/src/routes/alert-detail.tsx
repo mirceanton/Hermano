@@ -67,9 +67,13 @@ function DelegationDialog({ delegation, alertName, onClose }: { delegation: Dele
   )
 }
 
+/** Keyed by the alert, as a link to a related one would otherwise take what was entered here, and the error of a failed action, along. */
 export function AlertDetailPage() {
   const { id } = useParams<{ id: string }>()
-  const alertId = Number(id)
+  return <AlertDetail key={id} alertId={Number(id)} />
+}
+
+function AlertDetail({ alertId }: { alertId: number }) {
   const { data: alert, isPending } = useAlert(alertId)
   const delegateNow = useDelegateAlert(alertId)
   const cancelDelegation = useCancelDelegation(alertId)
@@ -95,6 +99,7 @@ export function AlertDetailPage() {
   const awaitingInput = latest?.state === "awaiting_input"
   // It is queued, or connects to its MCP servers.
   const unstarted = latest?.state === "pending"
+  const error = cancelDelegation.error ?? delegateNow.error
   const inFlight = latest?.state === "running" || awaitingInput || unstarted
 
   return (
@@ -116,16 +121,17 @@ export function AlertDetailPage() {
           </div>
         </div>
 
-        {canDelegate && latest && awaitingInput && (
+        {latest && awaitingInput && (
           <Button nativeButton={false} render={<Link to={`/delegations/${latest.id}`} />}>Reply to the agent</Button>
         )}
 
-        {canDelegate && inFlight && (
+        {inFlight && (
           <Button
             variant="destructive"
             disabled={cancelDelegation.isPending}
             onClick={() => {
               if (window.confirm(unstarted ? "Cancel this delegation before it starts?" : "Cancel this in-progress delegation?")) {
+                delegateNow.reset()
                 cancelDelegation.mutate()
               }
             }}
@@ -146,12 +152,24 @@ export function AlertDetailPage() {
                 <span className="block text-xs text-muted-foreground">{YOLO_WARNING}</span>
               </span>
             </label>
-            <Button disabled={delegateNow.isPending} onClick={() => delegateNow.mutate(yolo)}>
+            <Button
+              disabled={delegateNow.isPending}
+              onClick={() => {
+                cancelDelegation.reset()
+                delegateNow.mutate(yolo)
+              }}
+            >
               {isRetryableOutcome(latest?.outcome) ? "Retry" : latest ? "Delegate again" : "Delegate now"}
             </Button>
           </div>
         )}
       </div>
+
+      {error && (
+        <p role="alert" className="mb-4 text-sm text-destructive">
+          {error.message}
+        </p>
+      )}
 
       {Object.keys(alert.labels).length > 0 && (
         <div className="mb-4 flex flex-wrap gap-1.5">
