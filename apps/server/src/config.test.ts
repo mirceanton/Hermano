@@ -16,6 +16,7 @@ describe("loadConfig", () => {
       awaitingInputTimeoutMs: 24 * 60 * 60_000,
       pollIntervalMs: 3_000,
     });
+    expect(config.limits).toEqual({ maxTurns: 50, maxTokens: 1_000_000 });
     expect(config.pushover).toEqual({
       apiToken: undefined,
       userKey: undefined,
@@ -42,6 +43,11 @@ describe("loadConfig", () => {
     expect(config.mcpToken).toBeNull();
   });
 
+  it.each(["0", "-1", "1.5", "many", ""])("refuses %j as a limit", (value) => {
+    expect(() => loadConfig({ ...BASE_ENV, HERMANO_MAX_TURNS: value })).toThrow("HERMANO_MAX_TURNS");
+    expect(() => loadConfig({ ...BASE_ENV, HERMANO_MAX_TOKENS: value })).toThrow("HERMANO_MAX_TOKENS");
+  });
+
   it("honors STATIC_WEB_DIR when set", () => {
     const config = loadConfig({ ...BASE_ENV, STATIC_WEB_DIR: "/app/web-dist" });
     expect(config.staticWebDir).toBe("/app/web-dist");
@@ -58,6 +64,8 @@ describe("loadConfig", () => {
       HERMANO_DISPATCH_TIMEOUT_MS: "60000",
       HERMANO_AWAITING_INPUT_TIMEOUT_MS: "90000",
       HERMANO_POLL_INTERVAL_MS: "1000",
+      HERMANO_MAX_TURNS: "7",
+      HERMANO_MAX_TOKENS: "5000",
       HERMANO_PUSHOVER_API_TOKEN: "app-token",
       HERMANO_PUSHOVER_USER_KEY: "user-key",
       HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED: "true",
@@ -74,6 +82,7 @@ describe("loadConfig", () => {
       awaitingInputTimeoutMs: 90_000,
       pollIntervalMs: 1_000,
     });
+    expect(config.limits).toEqual({ maxTurns: 7, maxTokens: 5000 });
     expect(config.pushover).toEqual({
       apiToken: "app-token",
       userKey: "user-key",

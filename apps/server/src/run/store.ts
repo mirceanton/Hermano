@@ -5,7 +5,7 @@ import { buildHitlResponse, InvalidDecisionError } from "../a2a/hitl.js";
 import type { DbClient } from "../db/client.js";
 import { agentRunMessages, agentRuns, agentRunToolCalls, type AgentRunToolCallRow } from "../db/schema.js";
 import { appendConversationEntries } from "../delegate/conversation.js";
-import { finishWithReport, markAwaitingInput, markResumed, markRunStarted, type OutcomeReport } from "../delegate/queries.js";
+import { addTokenUsage, finishWithReport, markAwaitingInput, markResumed, markRunStarted, type OutcomeReport } from "../delegate/queries.js";
 import { answersText, decisionText } from "./approval.js";
 import { answersResult } from "./ask.js";
 import { parseArguments, type LlmTurn } from "./llm.js";
@@ -78,9 +78,9 @@ export function saveUserMessage(db: DbClient, delegationId: number, kind: "promp
   });
 }
 
-/** Stores a turn of the model, with its tool calls still to be executed. */
-export function saveTurn(db: DbClient, delegationId: number, turn: LlmTurn): void {
-  db.transaction(() => {
+/** Stores a turn of the model, with its tool calls still to be executed, and counts its tokens. Returns whether the count became incomplete with it (see addTokenUsage). */
+export function saveTurn(db: DbClient, delegationId: number, turn: LlmTurn): boolean {
+  return db.transaction(() => {
     const { id } = db.insert(agentRunMessages).values({ delegationId, kind: "turn", message: turn.message, createdAt: new Date() }).returning().get();
     if (turn.toolCalls.length > 0) {
       db.insert(agentRunToolCalls)
@@ -93,6 +93,7 @@ export function saveTurn(db: DbClient, delegationId: number, turn: LlmTurn): voi
       ...turn.toolCalls.map((call) => ({ type: "tool_call" as const, id: call.callId, name: call.name, args: parseArguments(call.arguments) ?? call.arguments })),
     ];
     if (parts.length > 0) appendConversationEntries(db, delegationId, [{ key: `run-message:${id}`, kind: "message", role: "agent", parts }]);
+    return addTokenUsage(db, delegationId, turn.usage);
   });
 }
 

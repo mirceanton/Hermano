@@ -127,6 +127,9 @@ export const delegationRules = sqliteTable("delegation_rules", {
   // Per-rule overrides of the global dispatch / awaiting-input timeouts (ms); null = use the global value.
   dispatchTimeoutMs: integer("dispatch_timeout_ms"),
   awaitingInputTimeoutMs: integer("awaiting_input_timeout_ms"),
+  // Per-rule overrides of the limits of the built-in agent's runs; null = use the default.
+  maxTurns: integer("max_turns"),
+  maxTokens: integer("max_tokens"),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" }).notNull(),
 });
@@ -173,6 +176,7 @@ export const delegations = sqliteTable(
         "needs_human",
         "failed",
         "timed_out",
+        "limit_exceeded",
         "cancelled",
         "dispatch_failed",
         "unreported",
@@ -195,12 +199,14 @@ export const delegations = sqliteTable(
     rootCause: text("root_cause"),
     actionsTaken: text("actions_taken", { mode: "json" }).$type<string[]>(),
     followUp: text("follow_up"),
-    // Nullable, not 0-defaulted: null means the agent never reported usage for
-    // this attempt, which is a different fact than "used zero tokens." Token
-    // usage is no longer recorded; the columns are kept for a later tracing integration.
+    // What the LLM gateway reported for the built-in agent's run so far, added up as each turn is saved.
+    // Nullable, not 0-defaulted: null means no usage was reported for
+    // this attempt, which is a different fact than "used zero tokens."
     inputTokens: integer("input_tokens"),
     outputTokens: integer("output_tokens"),
     totalTokens: integer("total_tokens"),
+    // Whether some turn came without (complete) usage, so that the counts above are too low or unknown.
+    tokensIncomplete: integer("tokens_incomplete", { mode: "boolean" }).notNull().default(false),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   },
   (table) => ({

@@ -23,6 +23,9 @@ export const REPORT_REMINDER =
 export const UNKNOWN_RESULT =
   "The result of this call is unknown: Hermano was restarted while it was in progress. It was not repeated, and it may or may not have taken effect. Check the current state before you decide how to continue, and before you make the same call again.";
 
+/** The result of a tool call requested in the turn with which the run reached a limit, unless that turn also ends the run with a report. */
+export const LIMIT_RESULT = "Error: the run reached its limit with this turn, so this call was not made.";
+
 /** The complete system prompt of a run. A single message, as some models accept only one. */
 export function buildSystemPrompt(profilePrompt: string): string {
   return `${BASE_PROMPT}\n\n---\n\n${profilePrompt}`;

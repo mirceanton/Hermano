@@ -42,6 +42,8 @@ function rule(overrides: Partial<DelegationRuleRow>): DelegationRuleRow {
     yolo: false,
     dispatchTimeoutMs: null,
     awaitingInputTimeoutMs: null,
+    maxTurns: null,
+    maxTokens: null,
     createdAt: now,
     updatedAt: now,
     ...overrides,

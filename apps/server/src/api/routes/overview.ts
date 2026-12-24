@@ -6,7 +6,7 @@ import { alerts, delegationRules, delegations } from "../../db/schema.js";
 import { getDelegationStats, getLatestDelegation } from "../../delegate/queries.js";
 
 /** Outcomes that count as the delegation not having worked out (previously the failed / timed_out / cancelled statuses). */
-const UNSUCCESSFUL_OUTCOMES: DelegationOutcome[] = ["failed", "timed_out", "cancelled", "dispatch_failed"];
+const UNSUCCESSFUL_OUTCOMES: DelegationOutcome[] = ["failed", "timed_out", "limit_exceeded", "cancelled", "dispatch_failed"];
 
 function getOverviewStats(db: DbClient): OverviewStats {
   const openAlerts = db.select({ value: count() }).from(alerts).where(isNull(alerts.resolvedAt)).get()!.value;
