@@ -1,5 +1,6 @@
 import { backoffDelay, sleep } from "../lib/backoff.js";
 import { LlmError, type LlmRequest, type LlmTurn } from "./llm.js";
+import { setLiveTurn } from "./live.js";
 import type { RunContext } from "./loop.js";
 import { getNoteTime, saveNote } from "./store.js";
 
@@ -30,7 +31,7 @@ export async function requestTurn({ db, delegationId, llm, signal, onProblem }: 
   for (let attempt = 1; ; attempt++) {
     let error: LlmError;
     try {
-      const turn = await llm.complete(request, signal);
+      const turn = await llm.complete(request, signal, (read) => setLiveTurn(delegationId, read));
       signal.throwIfAborted();
       answered();
       return turn;
@@ -43,6 +44,9 @@ export async function requestTurn({ db, delegationId, llm, signal, onProblem }: 
         throw err;
       }
       error = err;
+    } finally {
+      // A complete turn is stored right away, before anyone gets to see that it isn't live anymore.
+      setLiveTurn(delegationId, null);
     }
     onProblem(error.message);
     const now = Date.now();

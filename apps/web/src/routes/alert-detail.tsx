@@ -1,71 +1,13 @@
-import type { Delegation } from "@hermano/shared"
 import { ArrowLeft } from "lucide-react"
 import { useState } from "react"
 import { Link, useParams } from "react-router"
 import { isRetryableOutcome, StatusBadge } from "@/components/status-badge"
-import { DelegationReport } from "@/components/delegation-report"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Skeleton } from "@/components/ui/skeleton"
 import { agentNameOf, formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
 import { useAlert, useCancelDelegation, useDelegateAlert } from "@/lib/queries"
 import { severityTextClass } from "@/lib/severity"
 import { YOLO_WARNING } from "@/lib/yolo"
-
-function DelegationDialog({ delegation, alertName, onClose }: { delegation: Delegation; alertName: string; onClose: () => void }) {
-  const duration = formatDuration(delegation.delegatedAt, delegation.dispatchedAt, delegation.completedAt)
-
-  return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{alertName}</DialogTitle>
-        </DialogHeader>
-        <div className="flex items-center gap-2">
-          <StatusBadge state={delegation.state} outcome={delegation.outcome} waitingForSlot={delegation.waitingForSlot} />
-          <span className="text-sm text-muted-foreground">
-            via {delegation.rule.name}
-            {agentNameOf(delegation.rule) && ` → ${agentNameOf(delegation.rule)}`}
-          </span>
-        </div>
-
-        <div className="grid grid-cols-2 gap-3 text-sm">
-          <div>
-            <div className="text-xs text-muted-foreground">Delegated</div>
-            <div title={formatExactTime(delegation.delegatedAt)}>{formatRelativeTime(delegation.delegatedAt)}</div>
-          </div>
-          {delegation.dispatchedAt && (
-            <div>
-              <div className="text-xs text-muted-foreground">Dispatched</div>
-              <div title={formatExactTime(delegation.dispatchedAt)}>{formatRelativeTime(delegation.dispatchedAt)}</div>
-            </div>
-          )}
-          {delegation.completedAt && (
-            <div>
-              <div className="text-xs text-muted-foreground">Completed</div>
-              <div title={formatExactTime(delegation.completedAt)}>{formatRelativeTime(delegation.completedAt)}</div>
-            </div>
-          )}
-          {duration && (
-            <div>
-              <div className="text-xs text-muted-foreground">Duration</div>
-              <div>{duration}</div>
-            </div>
-          )}
-        </div>
-
-        {delegation.runId && (
-          <div className="text-sm">
-            <div className="text-xs text-muted-foreground">Task ID</div>
-            <code className="text-xs">{delegation.runId}</code>
-          </div>
-        )}
-
-        <DelegationReport delegation={delegation} />
-      </DialogContent>
-    </Dialog>
-  )
-}
 
 /** Keyed by the alert, as a link to a related one would otherwise take what was entered here, and the error of a failed action, along. */
 export function AlertDetailPage() {
@@ -77,7 +19,6 @@ function AlertDetail({ alertId }: { alertId: number }) {
   const { data: alert, isPending } = useAlert(alertId)
   const delegateNow = useDelegateAlert(alertId)
   const cancelDelegation = useCancelDelegation(alertId)
-  const [openDelegation, setOpenDelegation] = useState<Delegation | null>(null)
   const [yolo, setYolo] = useState(false)
 
   if (isPending) {
@@ -291,11 +232,8 @@ function AlertDetail({ alertId }: { alertId: number }) {
                       {formatDuration(d.delegatedAt, d.dispatchedAt, d.completedAt) || "—"}
                     </td>
                     <td className="px-3 py-2 text-right whitespace-nowrap">
-                      <Button variant="ghost" size="sm" onClick={() => setOpenDelegation(d)}>
-                        View
-                      </Button>
                       <Button variant="ghost" size="sm" nativeButton={false} render={<Link to={`/delegations/${d.id}`} />}>
-                        Chat
+                        View
                       </Button>
                     </td>
                   </tr>
@@ -303,10 +241,6 @@ function AlertDetail({ alertId }: { alertId: number }) {
             </tbody>
           </table>
         </div>
-      )}
-
-      {openDelegation && (
-        <DelegationDialog delegation={openDelegation} alertName={alert.alertName} onClose={() => setOpenDelegation(null)} />
       )}
     </div>
   )

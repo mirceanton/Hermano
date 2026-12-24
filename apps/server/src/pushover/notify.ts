@@ -161,7 +161,7 @@ export const AWAITING_INPUT_MAX_LENGTH = 500;
 
 /**
  * The agent paused a delegation to ask a question. Always pushed at high priority,
- * linking to the delegation's chat view, which has the reply box. Called when a delegation
+ * linking to the delegation's page, where it can be answered. Called when a delegation
  * moves into the `awaiting_input` state.
  */
 export async function notifyAwaitingInput(db: DbClient, config: Config, alert: AlertRow, delegationId: number, question: string): Promise<void> {

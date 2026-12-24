@@ -1,3 +1,4 @@
+import { PassThrough } from "node:stream";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { DelegationConversation, DelegationLogEntry, Paginated } from "@hermano/shared";
@@ -6,7 +7,8 @@ import type { DbClient } from "../../db/client.js";
 import type { UserRow } from "../../db/schema.js";
 import { getDelegationConversation } from "../../delegate/conversation.js";
 import { approveAllRemainingCalls, submitRunDecision } from "../../delegate/builtin.js";
-import { DELEGATIONS_PAGE_SIZE, DelegationNotFoundError, DelegationNotRunningError, listDelegations, NoPendingRequestError, NotAwaitingInputError } from "../../delegate/queries.js";
+import { DELEGATIONS_PAGE_SIZE, DelegationNotFoundError, DelegationNotRunningError, getDelegation, listDelegations, NoPendingRequestError, NotAwaitingInputError } from "../../delegate/queries.js";
+import { streamDelegation } from "../../delegate/stream.js";
 import { InvalidDecisionError } from "../../run/decisions.js";
 
 const decisionBodySchema = z.discriminatedUnion("type", [
@@ -52,6 +54,26 @@ export function registerDelegationRoutes(app: FastifyInstance, db: DbClient): vo
       return;
     }
     return conversation satisfies DelegationConversation;
+  });
+
+  const streams = new Set<PassThrough>();
+  // They would otherwise keep the server open.
+  app.addHook("preClose", async () => streams.forEach((stream) => stream.end()));
+
+  // The conversation as server-sent events: a DelegationStreamUpdate whenever something changes, until the delegation has finished.
+  app.get<{ Params: { id: string } }>("/api/delegations/:id/events", async (request, reply) => {
+    const id = Number.parseInt(request.params.id, 10);
+    if (!getDelegation(db, id)) return reply.code(404).send({ error: "delegation not found" });
+    const stream = new PassThrough();
+    streams.add(stream);
+    stream.once("close", () => streams.delete(stream));
+    streamDelegation(db, id, stream);
+    return reply
+      .header("content-type", "text/event-stream")
+      .header("cache-control", "no-cache, no-transform")
+      // nginx would otherwise hold the events back.
+      .header("x-accel-buffering", "no")
+      .send(stream);
   });
 
   app.post<{ Params: { id: string } }>("/api/delegations/:id/decision", async (request, reply) => {

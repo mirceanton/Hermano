@@ -1,5 +1,5 @@
-import type { ConversationEntry, ConversationPart } from "@hermano/shared"
-import { Brain, Wrench } from "lucide-react"
+import type { ConversationEntry, ConversationPart, LiveTurn } from "@hermano/shared"
+import { Brain, LoaderCircle, Wrench } from "lucide-react"
 import { HitlRequestSummary } from "@/components/hitl-request"
 import { Json } from "@/components/json"
 import { SummaryMarkdown } from "@/components/summary-markdown"
@@ -74,13 +74,36 @@ function Entry({ entry }: { entry: ConversationEntry }) {
   )
 }
 
-export function ConversationView({ entries }: { entries: ConversationEntry[] }) {
-  if (entries.length === 0) return <p className="text-sm text-muted-foreground">Nothing has been said yet.</p>
+/** The turn the model is writing. Looks like the entry it becomes, so that nothing jumps then. */
+function LiveEntry({ turn }: { turn: LiveTurn }) {
+  return (
+    <div className="flex flex-col gap-1">
+      <div className="flex items-center gap-1 text-xs text-muted-foreground">
+        Agent · <LoaderCircle className="size-3 animate-spin" /> {turn.text || turn.tools.length > 0 ? "writing" : "thinking"}
+      </div>
+      {(turn.reasoning || turn.text || turn.tools.length > 0) && (
+        <div className="flex max-w-[85%] flex-col gap-2 rounded-xl border px-3 py-2">
+          {turn.reasoning && <Part part={{ type: "reasoning", text: turn.reasoning }} />}
+          {turn.text && <Part part={{ type: "text", text: turn.text }} />}
+          {turn.tools.map((name, i) => (
+            <div key={i} className="flex items-center gap-1 text-xs font-medium text-muted-foreground uppercase">
+              <Wrench className="size-3" /> Tool call: <code className="normal-case">{name || "…"}</code>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export function ConversationView({ entries, live }: { entries: ConversationEntry[]; live: LiveTurn | null }) {
+  if (entries.length === 0 && !live) return <p className="text-sm text-muted-foreground">Nothing has been said yet.</p>
   return (
     <div className="flex flex-col gap-4">
       {entries.map((entry) => (
         <Entry key={entry.id} entry={entry} />
       ))}
+      {live && <LiveEntry turn={live} />}
     </div>
   )
 }

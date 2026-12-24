@@ -12,6 +12,7 @@ import {
 } from "../db/schema.js";
 import type { AgentDelegationOutcome, DelegationOutcome, DelegationOutcomeStats, DelegationState } from "@hermano/shared";
 import { matchRule } from "../rules/matcher.js";
+import { delegationChanged } from "../run/live.js";
 import type { TokenUsage } from "../run/llm.js";
 
 export class AlertNotFoundError extends Error {
@@ -196,6 +197,7 @@ export function markQueued(db: DbClient, delegationId: number): void {
     .set({ queuedSince: new Date() })
     .where(and(eq(delegations.id, delegationId), inArray(delegations.state, ["pending", "running"]), isNull(delegations.queuedSince)))
     .run();
+  delegationChanged(delegationId);
 }
 
 /** Records that a delegation has the slot it was waiting for, if it was. For a run that had started already, the wait is added to dispatchPausedMs: the dispatch timeout doesn't count it. */
@@ -207,6 +209,7 @@ export function markSlotAcquired(db: DbClient, delegationId: number): void {
     })
     .where(and(eq(delegations.id, delegationId), isNotNull(delegations.queuedSince)))
     .run();
+  delegationChanged(delegationId);
 }
 
 /**
@@ -220,6 +223,7 @@ export function enableYolo(db: DbClient, delegationId: number, by: string): bool
     .where(and(eq(delegations.id, delegationId), inArray(delegations.state, ["running", "awaiting_input"])))
     .returning()
     .all();
+  delegationChanged(delegationId);
   return rows.length > 0;
 }
 
@@ -288,6 +292,7 @@ function finishDelegation(db: DbClient, delegationId: number, from: readonly Del
     .set({ state: "finished", outcome, summary, ...details, completedAt: new Date() })
     .where(and(eq(delegations.id, delegationId), inArray(delegations.state, from)))
     .run();
+  delegationChanged(delegationId);
   return changes > 0;
 }
 

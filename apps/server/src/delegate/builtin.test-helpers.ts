@@ -185,7 +185,7 @@ profiles:
       .at(-1)!;
   const decide = (alertId: number, decisions: HitlToolDecision[]) =>
     app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/decision`, payload: { type: "tool_approval", decisions } });
-  /** What the chat view offers to answer. */
+  /** What the page of the delegation offers to answer. */
   const pending = async (alertId: number) => (await app.inject({ url: `/api/delegations/${latest(alertId).id}/conversation` })).json<DelegationConversation>().pendingRequests;
   /** The question requests waiting for an answer. */
   const questions = async (alertId: number) => (await pending(alertId)).filter((request) => request.type === "question_request");

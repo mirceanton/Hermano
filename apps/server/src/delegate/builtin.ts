@@ -245,7 +245,7 @@ async function runUntilItStops(
       if (!startRun(db, delegationId, { systemPrompt: buildSystemPrompt(profile.systemPrompt), model: profile.model, contextLimit: profile.contextLimit, prompt: opts.renderPrompt() })) return null;
       console.info(`delegate: running ${alert.fingerprint} with profile ${profile.name}`);
     }
-    const llm = new LlmClient(config.llms.get(profile.llm)!, config.redact);
+    const llm = new LlmClient(config.llms.get(profile.llm)!, config.redact, config.redactPartial);
     return await runLoop({ db, delegationId, llm, tools, limits: delegationLimits(delegation, opts.limits), onProblem, signal });
   } finally {
     const closed = tools.close();
