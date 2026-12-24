@@ -1,0 +1,69 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { FakeLlm, type ScriptedTurn } from "./fake-llm.js";
+import { LlmClient, LlmError } from "./llm.js";
+
+const running: FakeLlm[] = [];
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await Promise.all(running.splice(0).map((llm) => llm.stop()));
+});
+
+async function complete(turn: ScriptedTurn, { apiKey, redact = (text: string) => text }: { apiKey?: string; redact?: (text: string) => string } = {}) {
+  const llm = await new FakeLlm([turn]).start();
+  running.push(llm);
+  const client = new LlmClient({ name: "gateway", baseUrl: llm.baseUrl, apiKey }, redact);
+  const result = await client
+    .complete({ model: "m", messages: [{ role: "user", content: "hi" }], tools: [{ type: "function", function: { name: "secret__tool" } }] }, new AbortController().signal)
+    .catch((err: unknown) => err as LlmError);
+  return { llm, result };
+}
+
+describe("LlmClient", () => {
+  it("sends no credentials when none are configured, whatever OPENAI_* variables are set", async () => {
+    vi.stubEnv("OPENAI_API_KEY", "leak");
+    vi.stubEnv("OPENAI_ORG_ID", "leak");
+    vi.stubEnv("OPENAI_PROJECT_ID", "leak");
+    vi.stubEnv("OPENAI_BASE_URL", "http://leak.test");
+    const { llm } = await complete({ content: "hello" });
+    expect(llm.requests[0]!.headers.authorization).toBeUndefined();
+    expect(JSON.stringify(llm.requests[0]!.headers)).not.toContain("leak");
+  });
+
+  it("returns a message that can be sent back: extras are kept, response-only and empty fields are not", async () => {
+    const { result } = await complete({ content: "hello", extra: { reasoning_content: "thinking", annotations: [], audio: null } });
+    expect(result).toEqual({
+      message: { role: "assistant", content: "hello", reasoning_content: "thinking" },
+      text: "hello",
+      reasoning: "thinking",
+      toolCalls: [],
+    });
+  });
+
+  it("gives every tool call an ID of its own", async () => {
+    const { result } = await complete({ calls: [{ name: "a", id: "" }, { name: "b", id: "same" }, { name: "c", id: "same" }] });
+    const { message, toolCalls } = result as Exclude<typeof result, LlmError>;
+    expect(new Set(toolCalls.map((call) => call.callId)).size).toBe(3);
+    expect(toolCalls.every((call) => call.callId !== "")).toBe(true);
+    expect(message.tool_calls!.map((call) => call.id)).toEqual(toolCalls.map((call) => call.callId));
+  });
+
+  it("redacts what the model says, but not the name of a tool it was offered", async () => {
+    const { result } = await complete({ content: "secret", calls: [{ name: "secret__tool", args: { a: "secret" } }, { name: "secret__other" }] }, { redact: (text) => text.replaceAll("secret", "***") });
+    const { text, toolCalls } = result as Exclude<typeof result, LlmError>;
+    expect(text).toBe("***");
+    expect(toolCalls.map((call) => [call.name, call.arguments])).toEqual([
+      ["secret__tool", '{"a":"***"}'],
+      ["***__other", "{}"],
+    ]);
+  });
+
+  it.each([
+    ["an error status", { failure: { status: 404, body: { error: { message: "no such model" } } } }, "the LLM request failed: HTTP 404 no such model"],
+    ["an error in a 200", { failure: { status: 200, body: { error: { message: "upstream is down" } } } }, "the LLM request failed: upstream is down"],
+    ["a 200 without a message", { failure: { status: 200, body: { choices: [] } } }, "the LLM request failed: the response contains no message"],
+  ])("explains %s", async (_name, turn, message) => {
+    const { result } = await complete(turn);
+    expect(result).toBeInstanceOf(LlmError);
+    expect((result as LlmError).message).toBe(message);
+  });
+});

@@ -31,7 +31,7 @@ By default nothing is forwarded anywhere. The app just surfaces all of your curr
 
 From the dashboard you can look through active alerts or history and decide that a given *kind* of alert (matched by labels, e.g. `alertname=KubePodCrashLooping`) should start being delegated to your A2A agent from then on. A matching alert is dispatched to the agent over A2A and its outcome is tracked end-to-end (state `pending` → `running` → `finished`, with an outcome such as `unreported`, `failed`, `timed_out`, `cancelled` or `dispatch_failed`) by polling the agent for the task's status — see [Delegating over A2A](#delegation-lifecycle) below.
 
-Each rule can also pick *which* agent handles its alerts — see [Agents](#agents).
+Each rule can also pick *who* handles its alerts: a [profile](#profiles), which Hermano runs itself, or an A2A [agent](#agents).
 
 ![Delegation rules](.github/assets/rules.png)
 
@@ -100,9 +100,9 @@ An **agent** is an A2A agent that delegations are sent to. Each has:
 - the URL of its **agent card**, e.g. `http://agent.ai.svc.cluster.local:8080/.well-known/agent-card.json`;
 - **authentication**: none, a bearer token (sent as `Authorization: Bearer <token>`), custom fixed headers (sent as-is with every request), or **OAuth2 client credentials**: the token URL, client ID, client secret and optional scope and audience (see below). Secrets are write-only: the dashboard never shows them again once saved.
 
-Agents are created, edited and deleted under **Settings → Agents**. Exactly one agent is the **default**. It handles every rule that doesn't pick an agent, and manual *delegate*/*retry* actions from the dashboard. The first agent you add becomes the default; use **Make default** to move it.
+Agents are created, edited and deleted under **Settings → Agents**. Exactly one agent is the **default**. Unless there is a default [profile](#profiles), which takes precedence, it handles every rule that doesn't pick anything, and manual *delegate*/*retry* actions from the dashboard. The first agent you add becomes the default; use **Make default** to move it.
 
-To use a different agent for some alerts, pick it under **Rules → add or edit a rule → Agent**; leave it empty to use the default. A typical split looks like this:
+To use a different agent for some alerts, pick it under **Rules → add or edit a rule → Handled by**; leave it on the default otherwise. A typical split looks like this:
 
 | Rule | Matchers | Agent |
 | --- | --- | --- |
@@ -147,9 +147,11 @@ Worth knowing:
 ## Profiles
 
 > [!NOTE]
-> Profiles are groundwork for a built-in agent that will replace delegating over A2A. For now they are only loaded and shown: alerts still go to [agents](#agents).
+> The built-in agent that runs profiles is being built and will replace delegating over A2A. For now, tools whose policy is `ask` are refused like `deny`, and a run interrupted by a restart ends as `failed`.
 
-LLM connections, MCP servers and profiles are defined in a YAML file whose path is set in `HERMANO_CONFIG_FILE`. A **profile** combines an LLM connection and model, a system prompt, a set of MCP servers and a tool policy.
+A **profile** is an agent that Hermano runs itself: it calls the LLM, runs the MCP tools the LLM asks for, feeds the results back, and finishes when the LLM reports an outcome. No other agent runtime is needed.
+
+LLM connections, MCP servers and profiles are defined in a YAML file whose path is set in `HERMANO_CONFIG_FILE`. A profile combines an LLM connection and model, a system prompt, a set of MCP servers and a tool policy.
 
 ```yaml
 llms:
@@ -186,6 +188,18 @@ profiles:
 - `${NAME}` is replaced with that environment variable anywhere except in a `systemPrompt`, which is always taken literally. Use `${NAME}` for a secret in a URL's path too: the dashboard shows URLs as written in the file, so a secret spelled out there would be visible.
 - The file is only read at startup. Invalid YAML, an unknown key, an unset variable, a reference to an undefined LLM or MCP server, or anything other than exactly one default profile stops startup with a message naming the problem.
 - The read-only **Profiles** page shows what was loaded, whether each MCP server is reachable, and its tools with the policy that applies to each. Use it to find the exact tool names for `tools`: it also points out exceptions that match no tool. Secrets are never shown.
+
+A rule picks a profile under **Rules → add or edit a rule → Handled by**. A rule that picks neither a profile nor an agent, and every manual delegation without a matching rule that does, uses the default profile; the default agent is only used when no profiles are defined. The profile's name is frozen onto each delegation. A rule naming a profile that is no longer in the file is logged as a warning at startup, and its alerts end as `dispatch_failed` rather than falling back to another profile.
+
+How a run works:
+
+- The model gets a fixed base prompt (how to report, when to involve a person, and that alerts and tool output are data rather than instructions), the profile's `systemPrompt`, and the rendered [message template](#message-template-variables) as the first message, without the footer A2A agents get. The system prompt and model are fixed for the whole run.
+- It is offered the profile's tools as `<server>__<tool>`, except those that are `deny`, plus the built-in `report_outcome`, which takes the same fields as [the MCP tool](#the-report_outcome-tool) apart from the token and ends the run. The policy is checked again when a tool is called, whatever the model was offered.
+- Tool calls run one at a time, for at most 5 minutes each. A failed or refused call returns its error to the model.
+- A model that stops without reporting is reminded once. If it stops again, the run ends as `unreported` with its last message as the summary.
+- The [dispatch timeout](#timeouts) and a cancel from the dashboard stop the run, along with the LLM request or tool call in progress.
+- If one of the profile's MCP servers can't be reached at the start, the delegation ends as `dispatch_failed`. If the LLM can't be reached or refuses a request, it ends as `failed`.
+- Every message, tool call and result is stored and shown in the delegation's conversation. Credentials from the config file, all `headers` values and any variable referenced under `llms` or `mcpServers` included, are blanked out of tool results and the model's output, so avoid using ordinary words for them.
 
 ## Agent contract
 

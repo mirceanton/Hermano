@@ -246,4 +246,13 @@ describe("rulesWithoutAgentWarning", () => {
     newAgent(db, "sre-bot");
     expect(rulesWithoutAgentWarning(db)).toBeNull();
   });
+
+  it("doesn't count rules that a profile handles", () => {
+    const db = createTestDb();
+    createRule(db, { name: "disks", matchers: {}, enabled: true, agentId: null, profile: "sre" });
+    expect(rulesWithoutAgentWarning(db)).toBeNull();
+    rule(db, "restarts");
+    expect(rulesWithoutAgentWarning(db)).toContain("1 delegation rule(s)");
+    expect(rulesWithoutAgentWarning(db, "sre")).toBeNull();
+  });
 });

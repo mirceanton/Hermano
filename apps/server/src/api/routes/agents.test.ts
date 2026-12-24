@@ -11,7 +11,7 @@ function buildTestApp() {
   const db = createTestDb();
   const app = Fastify();
   registerAgentRoutes(app, db);
-  registerRuleRoutes(app, db);
+  registerRuleRoutes(app, db, { profiles: null });
   return { app, db };
 }
 

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { sqliteTable, integer, text, uniqueIndex, index } from "drizzle-orm/sqlite-core";
+import type { ChatCompletionAssistantMessageParam, ChatCompletionUserMessageParam } from "openai/resources/chat/completions";
 import type {
   AgentAuthType,
   ConversationEntryKind,
@@ -106,8 +107,8 @@ export const agents = sqliteTable(
  * rejected at the application layer (see rules/queries.ts), not via a DB
  * constraint — matchers is a JSON blob, so there's no natural column-level
  * uniqueness to express. `enabled` has no `.default()`: always pass it
- * explicitly from the route handler. A null agentId means "the default
- * agent"; an agent still referenced by a rule can't be deleted (restrict),
+ * explicitly from the route handler. Neither an agentId nor a profile means
+ * "the default" (see delegate/target.ts); an agent still referenced by a rule can't be deleted (restrict),
  * so a rule can never silently fall back to a different bot.
  */
 export const delegationRules = sqliteTable("delegation_rules", {
@@ -116,6 +117,9 @@ export const delegationRules = sqliteTable("delegation_rules", {
   matchers: text("matchers", { mode: "json" }).$type<LabelMap>().notNull(),
   enabled: integer("enabled", { mode: "boolean" }).notNull(),
   agentId: integer("agent_id").references(() => agents.id, { onDelete: "restrict" }),
+  // Name of the config-file profile that handles matching alerts, instead of an agent. It may no longer exist:
+  // its delegations then fail rather than fall back to another profile. At most one of agentId and profile is set.
+  profile: text("profile"),
   // Overrides the default message template (see a2a/template.ts); null = use the default.
   messageTemplate: text("message_template"),
   // Yolo mode: delegations from this rule auto-approve tool approvals.
@@ -238,6 +242,68 @@ export const delegationEntries = sqliteTable(
   }),
 );
 
+/**
+ * A run of the built-in agent loop (see run/): one per delegation to a
+ * profile. Together with its messages and tool calls it holds everything
+ * needed to rebuild the conversation with the model, so every step is saved
+ * before the next one starts. The system prompt and model are frozen here;
+ * credentials and the tool policy always come from the current config file.
+ */
+export const agentRuns = sqliteTable("agent_runs", {
+  delegationId: integer("delegation_id")
+    .primaryKey()
+    .references(() => delegations.id, { onDelete: "cascade" }),
+  systemPrompt: text("system_prompt").notNull(),
+  model: text("model").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+});
+
+/** The messages of a run, ordered by id. Tool results aren't messages here: they are kept with their call. */
+export const agentRunMessages = sqliteTable(
+  "agent_run_messages",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    delegationId: integer("delegation_id")
+      .notNull()
+      .references(() => agentRuns.delegationId, { onDelete: "cascade" }),
+    // The rendered message template, a model turn, or Hermano's reminder to report an outcome.
+    kind: text("kind", { enum: ["prompt", "turn", "reminder"] }).notNull(),
+    // The Chat Completions message exactly as it is sent to the model.
+    message: text("message", { mode: "json" }).$type<ChatCompletionUserMessageParam | ChatCompletionAssistantMessageParam>().notNull(),
+    createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
+  },
+  (table) => ({
+    delegationIdIdx: index("agent_run_messages_delegation_id_idx").on(table.delegationId),
+  }),
+);
+
+/** The tool calls of a model turn, executed one at a time in id order. */
+export const agentRunToolCalls = sqliteTable(
+  "agent_run_tool_calls",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    messageId: integer("message_id")
+      .notNull()
+      .references(() => agentRunMessages.id, { onDelete: "cascade" }),
+    // The ID that pairs the call with its result in the conversation, unique within its turn.
+    callId: text("call_id").notNull(),
+    // The tool name and arguments (JSON, not necessarily valid) as the model gave them.
+    name: text("name").notNull(),
+    arguments: text("arguments").notNull(),
+    // "started" is saved before the call is sent to its MCP server, so a call that may have run is never taken for one that hasn't.
+    state: text("state", { enum: ["pending", "started", "done"] })
+      .notNull()
+      .default("pending"),
+    // What the model is told, once the call is done.
+    result: text("result"),
+    startedAt: integer("started_at", { mode: "timestamp_ms" }),
+    finishedAt: integer("finished_at", { mode: "timestamp_ms" }),
+  },
+  (table) => ({
+    messageIdIdx: index("agent_run_tool_calls_message_id_idx").on(table.messageId),
+  }),
+);
+
 export const users = sqliteTable("users", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   // Null for the synthetic single-user-mode "local owner" row.
@@ -305,6 +371,7 @@ export type DelegationRow = typeof delegations.$inferSelect;
 export type NewDelegationRow = typeof delegations.$inferInsert;
 export type DelegationEntryRow = typeof delegationEntries.$inferSelect;
 export type NewDelegationEntryRow = typeof delegationEntries.$inferInsert;
+export type AgentRunToolCallRow = typeof agentRunToolCalls.$inferSelect;
 export type UserRow = typeof users.$inferSelect;
 export type SessionRow = typeof sessions.$inferSelect;
 export type SettingsRow = typeof settings.$inferSelect;

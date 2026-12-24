@@ -14,7 +14,7 @@ function buildTestApp() {
   const config = loadConfig({ HERMANO_DATABASE_PATH: "/data/hermano.sqlite3", HERMANO_PUBLIC_URL: "https://hermano.test" });
   const app = Fastify();
   registerSettingsRoutes(app, db, config);
-  registerRuleRoutes(app, db);
+  registerRuleRoutes(app, db, { profiles: null });
   registerMessageTemplateRoutes(app, db, config);
   return { app, db };
 }

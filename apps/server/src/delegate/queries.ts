@@ -10,8 +10,8 @@ import {
   type DelegationRow,
 } from "../db/schema.js";
 import type { AgentDelegationOutcome, DelegationOutcome, DelegationOutcomeStats } from "@hermano/shared";
-import { resolveAgent } from "../agents/queries.js";
 import { matchRule } from "../rules/matcher.js";
+import { resolveTarget } from "./target.js";
 
 export class AlertNotFoundError extends Error {
   constructor() {
@@ -121,13 +121,13 @@ function hasInFlightDelegation(db: DbClient, alertId: number): boolean {
  * the previous one, so history survives. The caller is responsible for
  * actually dispatching the returned alert.
  *
- * It's not *caused* by a rule, but it is still *routed* by them: the agent
- * comes from whichever enabled rule currently matches the alert, else the
- * default agent. That keeps a retry of, say, an alert pinned to a specialist
+ * It's not *caused* by a rule, but it is still *routed* by them: the profile
+ * or agent comes from whichever enabled rule currently matches the alert, else the
+ * default profile or agent. That keeps a retry of, say, an alert pinned to a specialist
  * agent from quietly landing on the default bot, and makes a retry after
- * fixing a rule's agent follow the fix. `yolo` turns on auto-approval of tool approvals.
+ * fixing a rule's agent follow the fix. `yolo` turns on auto-approval of tool approvals. `defaultProfile` names the config file's default profile, if any.
  */
-export function markManualDelegation(db: DbClient, alertId: number, opts: { yolo?: boolean } = {}): AlertRow {
+export function markManualDelegation(db: DbClient, alertId: number, opts: { yolo?: boolean; defaultProfile?: string | null } = {}): AlertRow {
   const alert = db
     .select()
     .from(alerts)
@@ -137,14 +137,14 @@ export function markManualDelegation(db: DbClient, alertId: number, opts: { yolo
   if (hasInFlightDelegation(db, alertId)) throw new DelegationInFlightError();
 
   const rule = matchRule(alert.labels, db.select().from(delegationRules).where(eq(delegationRules.enabled, true)).all());
-  const agent = resolveAgent(db, rule?.agentId);
+  const target = resolveTarget(db, rule, opts.defaultProfile ?? null);
 
   const now = new Date();
   db.insert(delegations)
     .values({
       alertId,
-      agentId: agent?.id ?? null,
-      ruleSnapshot: { name: "manual", ...(agent && { agent: agent.name }), ...(opts.yolo && { yolo: true }) },
+      agentId: target.agentId,
+      ruleSnapshot: { name: "manual", ...target.snapshot, ...(opts.yolo && { yolo: true }) },
       state: "pending",
       delegatedAt: now,
       createdAt: now,
@@ -159,6 +159,17 @@ export function markDispatched(db: DbClient, alertId: number, taskId: string | n
     .set({ state: "running", runId: taskId, dispatchedAt: new Date() })
     .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "pending")))
     .run();
+}
+
+/** Moves a pending delegation to `running` as its run with the built-in agent starts. Returns false if it isn't pending anymore. */
+export function markRunStarted(db: DbClient, delegationId: number): boolean {
+  const rows = db
+    .update(delegations)
+    .set({ state: "running", dispatchedAt: new Date() })
+    .where(and(eq(delegations.id, delegationId), eq(delegations.state, "pending")))
+    .returning()
+    .all();
+  return rows.length > 0;
 }
 
 /** Records that sending the message to the agent failed — a terminal outcome reached immediately, no dispatch ever happening. */
@@ -305,6 +316,17 @@ export function finishReportedDelegation(db: DbClient, alertId: number, delegati
   return rows.length > 0;
 }
 
+/** Finishes a live delegation with the outcome the built-in agent reported, which ends its run. Returns false if it had ended already. */
+export function finishWithReport(db: DbClient, delegationId: number, report: OutcomeReport): boolean {
+  const rows = db
+    .update(delegations)
+    .set({ state: "finished", ...reportColumns(report), completedAt: new Date() })
+    .where(and(eq(delegations.id, delegationId), inArray(delegations.state, LIVE_STATES)))
+    .returning()
+    .all();
+  return rows.length > 0;
+}
+
 /** Hermano's own outcome and summary for a delegation ending, unless the agent already reported one: a report stands whatever happens to the task afterwards. */
 function unlessReported(outcome: DelegationOutcome, summary: string | null) {
   return {
@@ -321,6 +343,16 @@ export interface OutcomeReport {
   followUp?: string | undefined;
 }
 
+function reportColumns(report: OutcomeReport) {
+  return {
+    outcome: report.outcome,
+    summary: report.summary,
+    rootCause: report.rootCause ?? null,
+    actionsTaken: report.actionsTaken?.length ? report.actionsTaken : null,
+    followUp: report.followUp ?? null,
+  };
+}
+
 /**
  * Records the outcome an agent reported for the delegation holding
  * `token`, straight away — the delegation stays in its state (the task may
@@ -331,13 +363,7 @@ export interface OutcomeReport {
 export function recordAgentReport(db: DbClient, token: string, report: OutcomeReport): DelegationRow {
   const row = db
     .update(delegations)
-    .set({
-      outcome: report.outcome,
-      summary: report.summary,
-      rootCause: report.rootCause ?? null,
-      actionsTaken: report.actionsTaken?.length ? report.actionsTaken : null,
-      followUp: report.followUp ?? null,
-    })
+    .set(reportColumns(report))
     .where(
       and(
         eq(delegations.delegationToken, token),

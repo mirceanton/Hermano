@@ -43,8 +43,13 @@ export interface ProfilesConfig {
   llms: Map<string, LlmConfig>;
   mcpServers: Map<string, McpServerConfig>;
   profiles: Map<string, ProfileConfig>;
-  /** Replaces every secret (and every other value taken from the environment) in a text that came from elsewhere, e.g. an error message. */
+  /** Replaces every secret (and every other value the llms and mcpServers sections take from the environment) in a text that came from elsewhere, e.g. an error message. */
   redact: (text: string) => string;
+}
+
+/** The name of the default profile; null when no profiles are defined. */
+export function defaultProfileName(config: ProfilesConfig | null): string | null {
+  return [...(config?.profiles.values() ?? [])].find((profile) => profile.isDefault)?.name ?? null;
 }
 
 const policySchema = z.enum(["allow", "ask", "deny"]);
@@ -213,7 +218,8 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
         problems.push(`${describePath(path)}: environment variable ${name} is not set`);
         return "";
       }
-      references.set(variable, `\${${name}}`);
+      // A profile only holds names and prompts, which are no secrets and could be ordinary words in a tool's output.
+      if (path[0] !== "profiles") references.set(variable, `\${${name}}`);
       return variable;
     });
   });

@@ -16,9 +16,9 @@ export interface RuleSnapshot {
   name: string;
   /** Absent for "manual" delegations (operator-triggered, not caused by any rule). */
   matchers?: LabelMap;
-  /** Name of the agent this delegation was routed to, frozen at match time. Absent when no default agent existed then, and on delegations from before agents replaced profiles. */
+  /** Name of the agent this delegation was routed to, frozen at match time. Absent when it was routed to a profile, or nothing could handle it. */
   agent?: string;
-  /** Name of the legacy profile this delegation was routed to before agents replaced profiles. Only ever present on old history; kept so it still displays. */
+  /** Name of the profile this delegation was routed to, frozen at match time. Old history also carries it, for the Hermes profiles that came before agents. */
   profile?: string;
   /** Whether the rule (or the manual delegation) had yolo mode on: tool approvals are approved automatically. */
   yolo?: boolean;
@@ -147,8 +147,10 @@ export interface DelegationRule {
   name: string;
   matchers: LabelMap;
   enabled: boolean;
-  /** The agent matching alerts are routed to; null = the default agent. */
+  /** The agent matching alerts are routed to. With no profile either: the default profile, else the default agent. */
   agentId: number | null;
+  /** Name of the profile that handles matching alerts, instead of an agent. It may be missing from the config file. */
+  profile: string | null;
   /** Overrides the default message template; null = use the default. */
   messageTemplate: string | null;
   /** Yolo mode: delegations from this rule have their tool approvals approved automatically. */

@@ -1,6 +1,6 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { ListToolsResultSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolResultSchema, ErrorCode, ListToolsResultSchema, McpError, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { oauthProviderFor } from "../a2a/oauth.js";
 import type { McpServerAuth, McpServerConfig } from "../profiles/config.js";
 
@@ -8,6 +8,10 @@ import type { McpServerAuth, McpServerConfig } from "../profiles/config.js";
 const TERMINATE_TIMEOUT_MS = 2_000;
 /** Longest error text passed on: a server may answer with a whole page. */
 const MAX_ERROR_LENGTH = 300;
+/** Longer for a tool call, whose errors tell the model what to change. */
+const MAX_TOOL_ERROR_LENGTH = 2_000;
+/** Bounds one tool call: when a server's connection drops before the result, the SDK would otherwise wait forever. */
+const TOOL_CALL_TIMEOUT_MS = 5 * 60_000;
 
 /** A failure to talk to an MCP server. The message is safe to show: it never contains credentials. */
 export class McpServerError extends Error {
@@ -18,14 +22,34 @@ export class McpServerError extends Error {
 }
 
 export interface McpClientOptions {
-  /** Bounds the whole operation, including fetching an access token. */
+  /** Bounds connecting and listing the tools, including fetching an access token. */
   timeoutMs: number;
-  /** Removes configured secrets from an error message (ProfilesConfig.redact). */
+  /** Removes configured secrets from any text the server sends (ProfilesConfig.redact). */
   redact: (text: string) => string;
 }
 
+/** A session with an MCP server. Everything it returns or throws has been stripped of credentials. */
+export interface McpConnection {
+  /** The tools the server offered when the session started. */
+  tools: Tool[];
+  /**
+   * Calls a tool and returns its result as text. A failure, whether reported by the tool or in
+   * reaching it, is thrown as an McpServerError; when `signal` aborts, its reason is thrown and the server is told to stop.
+   */
+  callTool(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<string>;
+  /** Ends the session, along with any call in progress. Never throws. */
+  close(): Promise<void>;
+}
+
 /** Connects to an MCP server, lists its tools and disconnects. Throws an McpServerError if any of that fails. */
-export async function listMcpTools(server: McpServerConfig, { timeoutMs, redact }: McpClientOptions): Promise<Tool[]> {
+export async function listMcpTools(server: McpServerConfig, options: McpClientOptions): Promise<Tool[]> {
+  const connection = await connectMcpServer(server, options);
+  void connection.close();
+  return connection.tools;
+}
+
+/** Starts a session with an MCP server and lists its tools. Throws an McpServerError if that fails. */
+export async function connectMcpServer(server: McpServerConfig, { timeoutMs, redact }: McpClientOptions): Promise<McpConnection> {
   const sentTokens = new Set<string>();
   const client = new Client({ name: "hermano", version: "1.0.0" });
   // Credentials can't leave the server's origin: the SDK refuses to follow any redirect that does. One within it is fine (e.g. to a trailing slash).
@@ -34,21 +58,46 @@ export async function listMcpTools(server: McpServerConfig, { timeoutMs, redact 
     ...(server.auth.type === "headers" && { requestInit: { headers: server.auth.headers } }),
     ...(server.auth.type === "oauth" && { fetch: oauthFetch(server.auth, sentTokens) }),
   });
+  const clean = (text: string) => [...sentTokens].reduce((result, token) => result.replaceAll(token, "[redacted]"), redact(text));
+  const toError = (err: unknown, maxLength: number) => new McpServerError(clean(describeError(err)).slice(0, maxLength));
 
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => reject(new McpServerError(`the server did not answer within ${timeoutMs / 1000}s`)), timeoutMs);
   });
+  let tools: Tool[];
   try {
-    return await Promise.race([connectAndList(client, transport), deadline]);
+    tools = await Promise.race([connectAndList(client, transport), deadline]);
   } catch (err) {
-    let message = redact(describeError(err));
-    for (const token of sentTokens) message = message.replaceAll(token, "[redacted]");
-    throw new McpServerError(message.slice(0, MAX_ERROR_LENGTH));
+    void disconnect(client, transport);
+    throw toError(err, MAX_ERROR_LENGTH);
   } finally {
     clearTimeout(timer);
-    void disconnect(client, transport);
   }
+
+  return {
+    tools,
+    async callTool(name, args, signal) {
+      let result: CallToolResult;
+      try {
+        // Not client.callTool(), for the same reason as in connectAndList(). The signal is wrapped because the SDK never removes its listener.
+        result = await client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, {
+          signal: AbortSignal.any([signal]),
+          timeout: TOOL_CALL_TIMEOUT_MS,
+        });
+      } catch (err) {
+        signal.throwIfAborted();
+        if (err instanceof McpError && err.code === ErrorCode.RequestTimeout) {
+          throw new McpServerError(`no result within ${TOOL_CALL_TIMEOUT_MS / 60_000} minutes; the call may still have taken effect`);
+        }
+        throw toError(err, MAX_TOOL_ERROR_LENGTH);
+      }
+      const text = clean(resultText(result));
+      if (result.isError) throw new McpServerError(text || "the tool failed without saying why");
+      return text;
+    },
+    close: () => disconnect(client, transport),
+  };
 }
 
 async function connectAndList(client: Client, transport: StreamableHTTPClientTransport): Promise<Tool[]> {
@@ -64,6 +113,25 @@ async function connectAndList(client: Client, transport: StreamableHTTPClientTra
     cursor = page.nextCursor;
   } while (cursor);
   return tools;
+}
+
+/** A tool result as text. Content a model can't read as text is only named. */
+function resultText({ content, structuredContent }: CallToolResult): string {
+  if (content.length === 0) return structuredContent ? JSON.stringify(structuredContent) : "";
+  return content
+    .map((item) => {
+      switch (item.type) {
+        case "text":
+          return item.text;
+        case "resource":
+          return "text" in item.resource ? item.resource.text : `[binary content omitted: ${item.resource.uri}]`;
+        case "resource_link":
+          return `[resource: ${item.uri}]`;
+        default:
+          return `[${item.type} omitted: ${item.mimeType}]`;
+      }
+    })
+    .join("\n");
 }
 
 /** Ends the session, so servers don't pile up abandoned ones, and closes the connection. */

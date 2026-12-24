@@ -189,6 +189,9 @@ describe("parseProfilesConfig", () => {
     const headers = parseProfilesConfig(server('headers: { Authorization: "Bearer inline-secret", X-Auth: "${AUTH}" }'), { AUTH: "Token env-secret" });
     expect(headers.redact("bad tokens inline-secret and env-secret")).toBe("bad tokens [redacted] and ${AUTH}");
     expect(config.redact("nothing here")).toBe("nothing here");
+    // A model name is no secret, and could be an ordinary word in a tool's output.
+    const model = parseProfilesConfig('llms: { a: { baseUrl: "http://a.test" } }\nprofiles: { p: { default: true, llm: a, model: "${MODEL}", systemPrompt: p } }', { MODEL: "large" });
+    expect(model.redact("a large file")).toBe("a large file");
   });
 });
 

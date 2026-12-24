@@ -4,7 +4,7 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FakeTokenEndpoint } from "../a2a/fake-token-endpoint.js";
 import { parseProfilesConfig } from "../profiles/config.js";
-import { listMcpTools, McpServerError } from "./client.js";
+import { connectMcpServer, listMcpTools, McpServerError } from "./client.js";
 import { FakeMcpServer, type FakeMcpServerOptions } from "./fake-server.js";
 
 const TOOLS: Tool[] = [
@@ -189,5 +189,53 @@ describe("listMcpTools", () => {
     const token = await errorOf(listTools(url, oauth(endpoint), { SECRET: "s3cret" }));
     expect(token.message).toContain("bad credentials: Bearer [redacted]");
     expect(token.cause).toBeUndefined();
+  });
+});
+
+describe("McpConnection", () => {
+  async function connect(onCall: FakeMcpServerOptions["onCall"], auth = "", env: Record<string, string> = {}) {
+    const server = await startMcp({ onCall });
+    const config = parseProfilesConfig(`mcpServers:\n  k8s: { url: "${server.url}", ${auth} }`, env);
+    const connection = await connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact });
+    running.push({ stop: () => connection.close() });
+    return { server, connection };
+  }
+  const signal = new AbortController().signal;
+
+  it("returns a result as text, naming content that isn't", async () => {
+    const { server, connection } = await connect((name) =>
+      name === "structured"
+        ? { content: [], structuredContent: { pods: 2 } }
+        : {
+            content: [
+              { type: "text", text: "two pods" },
+              { type: "image", data: "AAAA", mimeType: "image/png" },
+              { type: "resource", resource: { uri: "file:///a", text: "a file" } },
+              { type: "resource", resource: { uri: "file:///b", blob: "AAAA" } },
+              { type: "resource_link", uri: "file:///c", name: "c" },
+            ],
+          },
+    );
+
+    expect(await connection.callTool("mixed", { a: 1 }, signal)).toBe("two pods\n[image omitted: image/png]\na file\n[binary content omitted: file:///b]\n[resource: file:///c]");
+    expect(await connection.callTool("structured", {}, signal)).toBe('{"pods":2}');
+    expect(server.calls).toEqual([
+      { name: "mixed", args: { a: 1 } },
+      { name: "structured", args: {} },
+    ]);
+  });
+
+  it("removes access tokens and secrets from results and errors", async () => {
+    const endpoint = await startTokens();
+    const { connection } = await connect((name) => ({ content: [{ type: "text", text: "sent token-1 for s3cret" }], isError: name === "fail" }), oauth(endpoint), { SECRET: "s3cret" });
+
+    expect(await connection.callTool("env", {}, signal)).toBe("sent [redacted] for ${SECRET}");
+    expect((await errorOf(connection.callTool("fail", {}, signal))).message).toBe("sent [redacted] for ${SECRET}");
+  });
+
+  it("reports a server that has gone away as a failed call", async () => {
+    const { server, connection } = await connect(undefined);
+    await server.stop();
+    expect((await errorOf(connection.callTool("pods_list", {}, signal))).message).toMatch(/ECONNREFUSED|ECONNRESET|other side closed/);
   });
 });
