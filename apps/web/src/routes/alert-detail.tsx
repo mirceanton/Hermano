@@ -116,11 +116,11 @@ export function AlertDetailPage() {
           </div>
         </div>
 
-        {canDelegate && latest && awaitingInput && (
+        {latest && awaitingInput && (
           <Button nativeButton={false} render={<Link to={`/delegations/${latest.id}`} />}>Reply to the agent</Button>
         )}
 
-        {canDelegate && inFlight && (
+        {inFlight && (
           <Button
             variant="destructive"
             disabled={cancelDelegation.isPending}

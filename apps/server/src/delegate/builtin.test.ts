@@ -5,7 +5,7 @@ import { delegations } from "../db/schema.js";
 import { updateRule } from "../rules/queries.js";
 import type { FakeLlm, ScriptedTurn } from "../run/fake-llm.js";
 import { LIMIT_RESULT, REPORT_REMINDER } from "../run/prompt.js";
-import { partsOf, passTime, PUSHOVER_ENV, report, running, setup, started, startLlm, startMcp, stopTime, stubPushover, text, tool, toolResults, until } from "./builtin.test-helpers.js";
+import { partsOf, passTime, PUSHOVER_ENV, report, running, setup, started, startGatedLlm, startLlm, startMcp, stopTime, stubPushover, text, tool, toolResults, until } from "./builtin.test-helpers.js";
 import { suspendRuns } from "./builtin.js";
 import { startSweeper } from "./delegate.js";
 
@@ -432,6 +432,33 @@ describe("tool approvals", () => {
 
     expect(await s.finished(alertId)).toMatchObject({ outcome: "timed_out", summary: "gave up waiting for input: no reply was given in time" });
     expect((await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }])).statusCode).toBe(409);
+    expect(mcp.calls).toEqual([]);
+  });
+
+  it.each(["running", "awaiting_input", "queued"])("can still be answered and cancelled after its alert resolved: %s", async (state) => {
+    const mcp = await startK8s();
+    const { llm, asking, answer } = await startGatedLlm();
+    const s = setup(llm, { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    s.addRule();
+    const alertId = await s.fire("a");
+    await asking("a");
+    await s.fire("a", "resolved");
+    if (state !== "running") {
+      answer("a", { calls: [{ name: "k8s__delete" }] });
+      await s.awaitingInput(alertId);
+    }
+    if (state === "queued") {
+      // Another run takes the rule's only slot, so this one waits for it after its answer.
+      await s.fire("b");
+      await asking("b");
+      expect((await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }])).statusCode).toBe(200);
+      await vi.waitFor(async () => expect((await s.statuses()).a).toBe("running (waits: rule)"));
+    } else {
+      expect((await s.statuses()).a).toBe(state);
+    }
+
+    expect(await s.cancel(alertId)).toBe(200);
+    expect(s.latest(alertId)).toMatchObject({ state: "finished", outcome: "cancelled", summary: "cancelled by user" });
     expect(mcp.calls).toEqual([]);
   });
 
