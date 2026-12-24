@@ -20,9 +20,13 @@ const decisionBodySchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("sign_in"), action: z.enum(["continue", "decline"]) }),
 ]);
 
-/** Who to record a reply as: the logged-in user's name (else email), or the local owner in single-user mode. */
+/**
+ * Who to record a reply as: the logged-in user's name (else email), or the
+ * local owner in single-user mode. The auth guard always sets one of them;
+ * should it ever not, nothing may be done in nobody's name.
+ */
 function replyAuthor(user: UserRow | undefined): string {
-  if (!user) return "unknown user";
+  if (!user) throw Object.assign(new Error("authentication required"), { statusCode: 401 });
   return user.name || user.email || (user.isLocalOwner ? "Local Owner" : `user ${user.id}`);
 }
 

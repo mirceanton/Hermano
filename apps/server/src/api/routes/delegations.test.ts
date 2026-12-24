@@ -109,6 +109,19 @@ describe("POST /api/delegations/:id/reply", () => {
   });
 });
 
+describe("a request the auth guard let through without a user", () => {
+  it.each([
+    ["reply", { text: "hi" }],
+    ["decision", { type: "tool_approval", decisions: [] }],
+    ["approve-all", {}],
+  ])("can't %s, whatever the delegation", async (action, payload) => {
+    const app = Fastify();
+    registerDelegationRoutes(app, createTestDb());
+    const response = await app.inject({ method: "POST", url: `/api/delegations/1/${action}`, payload });
+    expect(response.statusCode).toBe(401);
+  });
+});
+
 describe("POST /api/delegations/:id/decision", () => {
   const post = (app: FastifyInstance, id: number, payload: unknown) => app.inject({ method: "POST", url: `/api/delegations/${id}/decision`, payload: payload as object });
 
