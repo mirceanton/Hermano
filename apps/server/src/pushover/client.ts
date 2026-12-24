@@ -24,7 +24,7 @@ export async function pushesSent(): Promise<void> {
 
 /**
  * Thin client for Pushover's message API (https://pushover.net/api). Unlike
- * A2aClient, send() never throws — a notification failure must never
+ * the other clients, send() never throws — a notification failure must never
  * break ingest or the dispatch worker, so every error is caught and logged
  * here rather than propagated.
  */

@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CallToolResultSchema, ErrorCode, ListToolsResultSchema, McpError, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { oauthProviderFor } from "../a2a/oauth.js";
+import { oauthProviderFor } from "./oauth.js";
 import { patientFetch } from "../lib/patient-fetch.js";
 import type { McpServerAuth, McpServerConfig } from "../profiles/config.js";
 

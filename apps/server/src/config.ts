@@ -7,26 +7,11 @@ const envSchema = z.object({
     .min(1, "HERMANO_DATABASE_PATH must be set to the path of the SQLite database file"),
   HERMANO_PORT: z.coerce.number().int().positive().default(8080),
   HERMANO_WEBHOOK_SHARED_SECRET: z.string().min(1).optional(),
-  // URL of an A2A agent card. When set, a read-only `default (env)` agent is
-  // created or updated at startup and is always the default agent.
-  HERMANO_AGENT_URL: z.string().url().optional(),
-  HERMANO_AGENT_TOKEN: z.string().min(1).optional(),
-  // Alternative to HERMANO_AGENT_TOKEN: OAuth2 client credentials. The first
-  // three are required together; scope and audience are optional.
-  HERMANO_AGENT_OAUTH_TOKEN_URL: z.string().url().refine((v) => /^https?:\/\//i.test(v), "must be an http(s) URL").optional(),
-  HERMANO_AGENT_OAUTH_CLIENT_ID: z.string().min(1).optional(),
-  HERMANO_AGENT_OAUTH_CLIENT_SECRET: z.string().min(1).optional(),
-  HERMANO_AGENT_OAUTH_SCOPE: z.string().min(1).optional(),
-  HERMANO_AGENT_OAUTH_AUDIENCE: z.string().min(1).optional(),
   // YAML file defining LLM connections, MCP servers and profiles, read once
   // at startup. Unset, none are defined.
   HERMANO_CONFIG_FILE: z.string().min(1).optional(),
-  // Bearer token agents must present to Hermano's MCP server (/mcp). Can also
-  // be set on the Settings page; this env var wins. Unset everywhere, the
-  // MCP server rejects every request.
-  HERMANO_MCP_TOKEN: z.string().min(1).optional(),
   HERMANO_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
-  // How long a delegation may wait for a human reply before its task is cancelled.
+  // How long a delegation may wait for a human reply before its run is given up.
   HERMANO_AWAITING_INPUT_TIMEOUT_MS: z.coerce.number().int().positive().default(24 * 60 * 60_000),
   // When a run of the built-in agent is stopped as limit_exceeded: after this
   // many model responses, or input and output tokens over all of them.
@@ -36,7 +21,6 @@ const envSchema = z.object({
   // the same rule. The rest wait for their turn.
   HERMANO_GLOBAL_MAX_PARALLEL_RUNS: z.coerce.number().int().positive().default(3),
   HERMANO_PER_RULE_MAX_PARALLEL_RUNS: z.coerce.number().int().positive().default(1),
-  HERMANO_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(3_000),
   // Alertmanager's own read API (not the webhook). Leave unset to disable
   // the reconciliation backstop entirely and rely solely on webhook
   // delivery, same as before this existed.
@@ -81,20 +65,9 @@ export interface OidcConfig {
   groupsClaim: string;
 }
 
-/** The agent defined by HERMANO_AGENT_URL (and its token or OAuth variables), which becomes the read-only `default (env)` agent at startup. */
-export interface EnvAgentConfig {
-  /** URL of the agent card. */
-  cardUrl: string;
-  /** Bearer token; never set together with `oauth`. */
-  token: string | undefined;
-  /** OAuth2 client credentials, from HERMANO_AGENT_OAUTH_*. */
-  oauth?: { tokenUrl: string; clientId: string; clientSecret: string; scope: string | undefined; audience: string | undefined } | undefined;
-}
-
 export interface DispatchConfig {
   dispatchTimeoutMs: number;
   awaitingInputTimeoutMs: number;
-  pollIntervalMs: number;
 }
 
 /** Limits of the built-in agent's runs. */
@@ -137,25 +110,19 @@ export interface AlertmanagerConfig {
 export interface EnvLocks {
   dispatchTimeoutMs: boolean;
   awaitingInputTimeoutMs: boolean;
-  pollIntervalMs: boolean;
   oidc: boolean;
   pushoverApiToken: boolean;
   pushoverUserKey: boolean;
   pushoverNotifyOnCompleted: boolean;
   publicUrl: boolean;
-  mcpToken: boolean;
 }
 
 export type Config = {
   databasePath: string;
   port: number;
   webhookSharedSecret: string | null;
-  /** null when HERMANO_AGENT_URL is unset: agents are then managed from the Settings page only. */
-  envAgent: EnvAgentConfig | null;
   /** The parsed HERMANO_CONFIG_FILE; null when unset. */
   profiles: ProfilesConfig | null;
-  /** HERMANO_MCP_TOKEN: null when unset (the Settings-page value, if any, is then used instead). */
-  mcpToken: string | null;
   dispatch: DispatchConfig;
   /** The default limits; a rule can override them. */
   limits: RunLimits;
@@ -173,57 +140,24 @@ export type Config = {
   envLocks: EnvLocks;
 };
 
-/** Pre-A2A variable names and what replaced them. Deliberately not honoured as aliases: loadConfig refuses to start while any is set. */
-const REMOVED_ENV_VARS: Record<string, string> = {
-  HERMANO_HERMES_AGENT_URL: "HERMANO_AGENT_URL",
-  HERMANO_HERMES_AGENT_API_KEY: "HERMANO_AGENT_TOKEN",
+/** Variables of Hermes, A2A agents and the public MCP endpoint, which are gone. A name ending in "_" stands for all that start with it. */
+const REMOVED_ENV_VARS = ["HERMANO_HERMES_", "HERMANO_AGENT_", "HERMANO_MCP_TOKEN", "HERMANO_POLL_INTERVAL_MS"];
+/** What replaced some of them. Deliberately not honoured as aliases. */
+const RENAMED_ENV_VARS: Record<string, string> = {
   HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS: "HERMANO_DISPATCH_TIMEOUT_MS",
-  HERMANO_HERMES_POLL_INTERVAL_MS: "HERMANO_POLL_INTERVAL_MS",
 };
 
+/** Refuses to start while any removed variable is set, even to nothing: whoever set it expects it to do something. */
 function assertNoRemovedEnvVars(env: NodeJS.ProcessEnv): void {
-  const leftovers = Object.keys(env).filter((name) => name.startsWith("HERMANO_HERMES_"));
+  const leftovers = Object.keys(env).filter((name) => REMOVED_ENV_VARS.some((removed) => (removed.endsWith("_") ? name.startsWith(removed) : name === removed)));
   if (leftovers.length === 0) return;
-  const lines = leftovers
-    .sort()
-    .map((name) => {
-      const replacement = REMOVED_ENV_VARS[name];
-      return replacement ? `  - ${name} was renamed to ${replacement}` : `  - ${name} is no longer supported; remove it`;
-    })
-    .join("\n");
-  throw new Error(`Removed environment variables are still set:\n${lines}`);
-}
-
-function parseEnvAgent(parsed: z.infer<typeof envSchema>): EnvAgentConfig | null {
-  const required = {
-    HERMANO_AGENT_OAUTH_TOKEN_URL: parsed.HERMANO_AGENT_OAUTH_TOKEN_URL,
-    HERMANO_AGENT_OAUTH_CLIENT_ID: parsed.HERMANO_AGENT_OAUTH_CLIENT_ID,
-    HERMANO_AGENT_OAUTH_CLIENT_SECRET: parsed.HERMANO_AGENT_OAUTH_CLIENT_SECRET,
-  };
-  const anyOauth = Object.values(required).some((v) => v != null) || parsed.HERMANO_AGENT_OAUTH_SCOPE != null || parsed.HERMANO_AGENT_OAUTH_AUDIENCE != null;
-  if (anyOauth && parsed.HERMANO_AGENT_TOKEN != null) {
-    throw new Error("Invalid environment configuration:\n  - HERMANO_AGENT_TOKEN cannot be combined with HERMANO_AGENT_OAUTH_*: choose a bearer token or OAuth client credentials");
-  }
-  if (anyOauth) {
-    const missing = Object.entries(required).filter(([, v]) => v == null).map(([name]) => name);
-    if (missing.length > 0) {
-      throw new Error(`Invalid environment configuration:\n  - HERMANO_AGENT_OAUTH_* is incomplete, missing: ${missing.join(", ")}`);
-    }
-  }
-  if (!parsed.HERMANO_AGENT_URL) return null;
-  return {
-    cardUrl: parsed.HERMANO_AGENT_URL,
-    token: parsed.HERMANO_AGENT_TOKEN,
-    ...(anyOauth && {
-      oauth: {
-        tokenUrl: required.HERMANO_AGENT_OAUTH_TOKEN_URL!,
-        clientId: required.HERMANO_AGENT_OAUTH_CLIENT_ID!,
-        clientSecret: required.HERMANO_AGENT_OAUTH_CLIENT_SECRET!,
-        scope: parsed.HERMANO_AGENT_OAUTH_SCOPE,
-        audience: parsed.HERMANO_AGENT_OAUTH_AUDIENCE,
-      },
-    }),
-  };
+  const lines = leftovers.sort().map((name) => {
+    const replacement = RENAMED_ENV_VARS[name];
+    return replacement ? `  - ${name} was renamed to ${replacement}` : `  - ${name} is no longer supported; remove it`;
+  });
+  throw new Error(
+    `Removed environment variables are still set:\n${lines.join("\n")}\nHermano runs its agent itself now: define LLM connections, MCP servers and profiles in the file that HERMANO_CONFIG_FILE names.`,
+  );
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -257,8 +191,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     );
   }
 
-  const envAgent = parseEnvAgent(parsed);
-
   const oidc: OidcConfig | null = allOidcFieldsSet
     ? {
         issuerUrl: parsed.OIDC_ISSUER_URL!,
@@ -274,13 +206,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     databasePath: parsed.HERMANO_DATABASE_PATH,
     port: parsed.HERMANO_PORT,
     webhookSharedSecret: parsed.HERMANO_WEBHOOK_SHARED_SECRET ?? null,
-    envAgent,
     profiles: parsed.HERMANO_CONFIG_FILE ? loadProfilesConfig(parsed.HERMANO_CONFIG_FILE, env) : null,
-    mcpToken: parsed.HERMANO_MCP_TOKEN ?? null,
     dispatch: {
       dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,
       awaitingInputTimeoutMs: parsed.HERMANO_AWAITING_INPUT_TIMEOUT_MS,
-      pollIntervalMs: parsed.HERMANO_POLL_INTERVAL_MS,
     },
     limits: {
       maxTurns: parsed.HERMANO_MAX_TURNS,
@@ -308,13 +237,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     envLocks: {
       dispatchTimeoutMs: env.HERMANO_DISPATCH_TIMEOUT_MS != null,
       awaitingInputTimeoutMs: env.HERMANO_AWAITING_INPUT_TIMEOUT_MS != null,
-      pollIntervalMs: env.HERMANO_POLL_INTERVAL_MS != null,
       oidc: allOidcFieldsSet,
       pushoverApiToken: env.HERMANO_PUSHOVER_API_TOKEN != null,
       pushoverUserKey: env.HERMANO_PUSHOVER_USER_KEY != null,
       pushoverNotifyOnCompleted: env.HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED != null,
       publicUrl: env.HERMANO_PUBLIC_URL != null,
-      mcpToken: env.HERMANO_MCP_TOKEN != null,
     },
   };
 }

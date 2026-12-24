@@ -1,14 +1,11 @@
-import { eq } from "drizzle-orm";
 import Fastify, { type FastifyInstance } from "fastify";
-import { describe, expect, it, vi } from "vitest";
-import type { DelegationConversation } from "@hermano/shared";
-import { createAgent, NO_AUTH } from "../../agents/queries.js";
-import { A2aClient } from "../../a2a/client.js";
-import { FakeA2aServer, type FakeAgentBehavior } from "../../a2a/fake-server.js";
+import { describe, expect, it } from "vitest";
+import type { ConversationPart, DelegationConversation } from "@hermano/shared";
 import { ensureLocalOwner } from "../../auth/session.js";
 import { alerts, delegations } from "../../db/schema.js";
 import { createTestDb } from "../../db/test-helpers.js";
-import { storeTaskHistory } from "../../delegate/conversation.js";
+import { report, setup, startLlm, startMcp, text, tool } from "../../delegate/builtin.test-helpers.js";
+import { appendConversationEntries } from "../../delegate/conversation.js";
 import { registerDelegationRoutes } from "./delegations.js";
 
 describe("GET /api/delegations/:id/conversation", () => {
@@ -22,140 +19,76 @@ describe("GET /api/delegations/:id/conversation", () => {
       .values({ fingerprint: "fp", alertName: "Disk", severity: "warning", labels: {}, annotations: {}, generatorUrl: "", startsAt: now, resolvedAt: now, createdAt: now, updatedAt: now })
       .returning()
       .get();
+    // One of a remote agent, from before there were profiles.
     const delegation = db
       .insert(delegations)
-      .values({ alertId: alert.id, ruleSnapshot: { name: "manual" }, state: "finished", outcome: "resolved", summary: "cleaned up", delegatedAt: now, createdAt: now })
+      .values({ alertId: alert.id, ruleSnapshot: { name: "manual", agent: "sre-bot" }, state: "finished", outcome: "resolved", summary: "cleaned up", runId: "task-1", delegatedAt: now, createdAt: now })
       .returning()
       .get();
-    storeTaskHistory(db, delegation.id, [{ messageId: "m1", role: "agent", parts: [{ type: "reasoning", text: "hmm" }] }]);
+    const parts: ConversationPart[] = [
+      { type: "reasoning", text: "hmm" },
+      { type: "sign_in_request", id: "s", server: "github", url: "https://github.test/login" },
+    ];
+    appendConversationEntries(db, delegation.id, [
+      { key: "m1", kind: "message", role: "agent", parts },
+      { key: "r1", kind: "reply", role: "user", author: "Ada", parts: [{ type: "text", text: "done" }] },
+    ]);
 
     const found = await app.inject({ url: `/api/delegations/${delegation.id}/conversation` });
     const body = found.json<DelegationConversation>();
     expect(found.statusCode).toBe(200);
-    expect(body).toMatchObject({ alertName: "Disk", delegation: { id: delegation.id, outcome: "resolved", summary: "cleaned up" } });
-    expect(body.entries).toMatchObject([{ role: "agent", kind: "message", parts: [{ type: "reasoning", text: "hmm" }] }]);
+    expect(body).toMatchObject({ alertName: "Disk", pendingRequests: [], delegation: { id: delegation.id, rule: { agent: "sre-bot" }, runId: "task-1", outcome: "resolved", summary: "cleaned up" } });
+    expect(body.entries).toMatchObject([
+      { role: "agent", kind: "message", parts },
+      { role: "user", kind: "reply", author: "Ada", parts: [{ type: "text", text: "done" }] },
+    ]);
 
     expect((await app.inject({ url: "/api/delegations/999/conversation" })).statusCode).toBe(404);
   });
 });
 
-async function setupDelegation(behavior: FakeAgentBehavior = "input-required") {
-  const agent = await new FakeA2aServer().start();
-  agent.behavior = behavior;
-  const db = createTestDb();
-  const registered = createAgent(db, { name: "fake", cardUrl: agent.agentCardUrl, ...NO_AUTH });
+/** A delegation that waits for the approval of a tool call, and the routes as a user without a name sees them. */
+async function setupDelegation() {
+  const mcp = await startMcp({ tools: [tool("restart")], onCall: () => text("restarted") });
+  const s = setup(await startLlm({ calls: [{ name: "k8s__restart" }] }, report()), { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+  s.addRule();
+  const alertId = await s.fire();
+  await s.awaitingInput(alertId);
   const app = Fastify();
-  const user = ensureLocalOwner(db);
+  const user = ensureLocalOwner(s.db);
   app.addHook("onRequest", async (request) => {
     request.user = user;
   });
-  registerDelegationRoutes(app, db);
-
-  const now = new Date();
-  const alert = db
-    .insert(alerts)
-    .values({ fingerprint: "fp", alertName: "Disk", severity: "warning", labels: {}, annotations: {}, generatorUrl: "", startsAt: now, createdAt: now, updatedAt: now })
-    .returning()
-    .get();
-  const sent = await new A2aClient({ agentCardUrl: agent.agentCardUrl }).sendMessage("alert", 2000);
-  const delegation = db
-    .insert(delegations)
-    .values({ alertId: alert.id, agentId: registered.id, ruleSnapshot: { name: "manual" }, state: "awaiting_input", runId: sent.taskId, delegatedAt: now, dispatchedAt: now, awaitingSince: now, createdAt: now })
-    .returning()
-    .get();
-  // What the poller stores of the agent's question.
-  const client = new A2aClient({ agentCardUrl: agent.agentCardUrl });
-  await vi.waitFor(async () => expect((await client.getTask(sent.taskId)).state).not.toBe("working"));
-  storeTaskHistory(db, delegation.id, (await client.getTask(sent.taskId)).history);
-  return { agent, app, db, delegation };
+  registerDelegationRoutes(app, s.db);
+  return { ...s, app, mcp, alertId, id: s.latest(alertId).id, call: (await s.requested(alertId))[0]!.id };
 }
-
-describe("POST /api/delegations/:id/reply", () => {
-  const setup = () => setupDelegation();
-  it("sends the reply to the agent, records who sent it and returns the conversation, with the delegation running again", async () => {
-    const { agent, app, delegation } = await setup();
-    try {
-      const response = await app.inject({ method: "POST", url: `/api/delegations/${delegation.id}/reply`, payload: { text: "  Yes, restart it  " } });
-
-      expect(response.statusCode).toBe(200);
-      const body = response.json<DelegationConversation>();
-      expect(body.delegation.state).toBe("running");
-      expect(body.entries.filter((e) => e.kind === "reply")).toMatchObject([{ author: "Local Owner", parts: [{ type: "text", text: "Yes, restart it" }] }]);
-      expect(agent.received.at(-1)).toMatchObject({ text: "Yes, restart it", taskId: delegation.runId });
-    } finally {
-      await agent.stop();
-    }
-  });
-
-  it("rejects an empty reply, an unknown delegation and one that isn't waiting", async () => {
-    const { agent, app, db, delegation } = await setup();
-    try {
-      expect((await app.inject({ method: "POST", url: `/api/delegations/${delegation.id}/reply`, payload: { text: "  " } })).statusCode).toBe(400);
-      expect((await app.inject({ method: "POST", url: "/api/delegations/999/reply", payload: { text: "hi" } })).statusCode).toBe(404);
-      db.update(delegations).set({ state: "running" }).where(eq(delegations.id, delegation.id)).run();
-      expect((await app.inject({ method: "POST", url: `/api/delegations/${delegation.id}/reply`, payload: { text: "hi" } })).statusCode).toBe(409);
-    } finally {
-      await agent.stop();
-    }
-  });
-
-  it("answers 502 when the agent can't be reached, leaving the delegation waiting", async () => {
-    const { agent, app, db, delegation } = await setup();
-    await agent.stop();
-    const response = await app.inject({ method: "POST", url: `/api/delegations/${delegation.id}/reply`, payload: { text: "hi" } });
-
-    expect(response.statusCode).toBe(502);
-    expect(db.select().from(delegations).where(eq(delegations.id, delegation.id)).get()?.state).toBe("awaiting_input");
-  });
-});
 
 describe("POST /api/delegations/:id/decision", () => {
   const post = (app: FastifyInstance, id: number, payload: unknown) => app.inject({ method: "POST", url: `/api/delegations/${id}/decision`, payload: payload as object });
 
-  it("sends a complete decision to the agent, records who decided and returns the conversation", async () => {
-    const { agent, app, delegation } = await setupDelegation("tool-approval");
-    try {
-      const response = await post(app, delegation.id, { type: "tool_approval", decisions: [{ id: "approval-1", approved: false, reason: "too risky" }] });
+  it("records who decided and returns the conversation, with the delegation running again", async () => {
+    const { app, mcp, id, alertId, call, finished } = await setupDelegation();
+    const response = await post(app, id, { type: "tool_approval", decisions: [{ id: call, approved: false, reason: "too risky" }] });
 
-      expect(response.statusCode).toBe(200);
-      const body = response.json<DelegationConversation>();
-      expect(body.delegation.state).toBe("running");
-      expect(body.entries.filter((e) => e.kind === "decision")).toMatchObject([{ author: "Local Owner", parts: [{ type: "text", text: "Rejected: restart_pod\nReason: too risky" }] }]);
-      expect(agent.received.at(-1)?.hitl).toEqual({ type: "tool_approval_response", approvals: [{ id: "approval-1", approved: false, rejection_reason: "too risky" }] });
-    } finally {
-      await agent.stop();
-    }
+    expect(response.statusCode).toBe(200);
+    const body = response.json<DelegationConversation>();
+    expect(body).toMatchObject({ delegation: { state: "running" }, pendingRequests: [] });
+    expect(body.entries.filter((e) => e.kind === "decision")).toMatchObject([{ author: "Local Owner", parts: [{ type: "text", text: "Rejected: `k8s__restart {}`\nReason: too risky" }] }]);
+    await finished(alertId);
+    expect(mcp.calls).toEqual([]);
   });
 
   it("rejects malformed and incomplete decisions, an unknown delegation and one that isn't waiting", async () => {
-    const { agent, app, db, delegation } = await setupDelegation("tool-approval");
-    try {
-      expect((await post(app, delegation.id, { type: "nope" })).statusCode).toBe(400);
-      expect((await post(app, delegation.id, { type: "tool_approval", decisions: [] })).statusCode).toBe(400);
-      expect((await post(app, 999, { type: "sign_in", action: "continue" })).statusCode).toBe(404);
-      expect((await post(app, delegation.id, { type: "sign_in", action: "continue" })).statusCode).toBe(400);
-      db.update(delegations).set({ state: "running" }).where(eq(delegations.id, delegation.id)).run();
-      expect((await post(app, delegation.id, { type: "sign_in", action: "continue" })).statusCode).toBe(409);
-    } finally {
-      await agent.stop();
-    }
-  });
-
-  it("answers 502 with the agent's error when it rejects the decision, leaving the request answerable", async () => {
-    const { agent, app, db, delegation } = await setupDelegation("tool-approval");
-    try {
-      agent.rejectNextDecision = "approval is stale";
-      const decision = { type: "tool_approval", decisions: [{ id: "approval-1", approved: true }] };
-
-      const rejected = await post(app, delegation.id, decision);
-      expect(rejected.statusCode).toBe(502);
-      expect(rejected.json<{ error: string }>().error).toContain("approval is stale");
-      expect(db.select().from(delegations).where(eq(delegations.id, delegation.id)).get()?.state).toBe("awaiting_input");
-
-      expect((await post(app, delegation.id, decision)).statusCode).toBe(200);
-    } finally {
-      await agent.stop();
-    }
+    const { app, id, alertId, call, latest, cancel } = await setupDelegation();
+    const complete = { type: "tool_approval", decisions: [{ id: call, approved: true }] };
+    expect((await post(app, id, { type: "nope" })).statusCode).toBe(400);
+    expect((await post(app, id, { type: "sign_in", action: "continue" })).statusCode).toBe(400);
+    expect((await post(app, id, { type: "tool_approval", decisions: [] })).statusCode).toBe(400);
+    expect((await post(app, id, { type: "ask_user", id: call, answers: [["x"]] })).statusCode).toBe(409);
+    expect((await post(app, 999, complete)).statusCode).toBe(404);
+    expect(latest(alertId).state).toBe("awaiting_input");
+    await cancel(alertId);
+    expect((await post(app, id, complete)).statusCode).toBe(409);
   });
 });
 
@@ -163,28 +96,21 @@ describe("POST /api/delegations/:id/approve-all", () => {
   const post = (app: FastifyInstance, id: number) => app.inject({ method: "POST", url: `/api/delegations/${id}/approve-all` });
 
   it("approves the pending tool approval as the user, turns yolo on and returns the conversation", async () => {
-    const { agent, app, delegation } = await setupDelegation("tool-approval");
-    try {
-      const response = await post(app, delegation.id);
+    const { app, mcp, id, alertId, finished } = await setupDelegation();
+    const response = await post(app, id);
 
-      expect(response.statusCode).toBe(200);
-      const body = response.json<DelegationConversation>();
-      expect(body.delegation).toMatchObject({ state: "running", yolo: true });
-      expect(body.entries.filter((e) => e.kind === "decision")).toMatchObject([{ author: "Local Owner", parts: [{ type: "text", text: "Approved: restart_pod" }] }]);
-      expect(agent.received.at(-1)?.hitl).toEqual({ type: "tool_approval_response", approvals: [{ id: "approval-1", approved: true }] });
-    } finally {
-      await agent.stop();
-    }
+    expect(response.statusCode).toBe(200);
+    const body = response.json<DelegationConversation>();
+    expect(body.delegation).toMatchObject({ state: "running", yolo: true });
+    expect(body.entries.filter((e) => e.kind === "decision")).toMatchObject([{ author: "Local Owner", parts: [{ type: "text", text: "Approved: `k8s__restart {}`" }] }]);
+    await finished(alertId);
+    expect(mcp.calls).toHaveLength(1);
   });
 
   it("answers 404 for an unknown delegation and 409 for one that is finished", async () => {
-    const { agent, app, db, delegation } = await setupDelegation("tool-approval");
-    try {
-      expect((await post(app, 999)).statusCode).toBe(404);
-      db.update(delegations).set({ state: "finished", outcome: "unreported" }).where(eq(delegations.id, delegation.id)).run();
-      expect((await post(app, delegation.id)).statusCode).toBe(409);
-    } finally {
-      await agent.stop();
-    }
+    const { app, id, alertId, cancel } = await setupDelegation();
+    expect((await post(app, 999)).statusCode).toBe(404);
+    await cancel(alertId);
+    expect((await post(app, id)).statusCode).toBe(409);
   });
 });

@@ -1,11 +1,9 @@
 import { buildApp } from "./api/app.js";
-import { rulesWithoutAgentWarning, syncEnvAgent } from "./agents/queries.js";
 import { initOidcClient } from "./auth/oidc.js";
 import { loadConfig, type Config } from "./config.js";
 import { createDbClient } from "./db/client.js";
 import { runMigrations } from "./db/migrate.js";
 import { resumeRunningDelegations, startSweeper } from "./delegate/delegate.js";
-import { defaultProfileName } from "./profiles/config.js";
 import { startReconciler } from "./reconcile/reconcile.js";
 import { rulesWithMissingProfileWarning } from "./rules/queries.js";
 import { effectiveOidcConfig } from "./settings/effective.js";
@@ -16,7 +14,6 @@ async function main(): Promise<void> {
   const config = loadConfig();
   const db = createDbClient(config.databasePath);
   runMigrations(db);
-  syncEnvAgent(db, config.envAgent);
 
   // Merge the Settings page's DB-persisted OIDC config (if any) into the
   // env-only config loadConfig() returned — env still always wins (see
@@ -46,18 +43,11 @@ async function main(): Promise<void> {
         : `OIDC auth configured (issuer: ${runtimeConfig.oidc.issuerUrl}) but discovery did not complete — login is unavailable until the next restart`,
   );
   app.log.info(
-    config.envAgent
-      ? `default (env) agent enabled (agent card: ${config.envAgent.cardUrl})`
-      : "no agent defined via environment (HERMANO_AGENT_URL unset) — manage agents on the Settings page",
-  );
-  app.log.info(
     config.profiles
       ? `config file loaded: ${config.profiles.profiles.size} profile(s), ${config.profiles.mcpServers.size} MCP server(s), ${config.profiles.llms.size} LLM connection(s)`
       : "no config file (HERMANO_CONFIG_FILE unset) — no profiles are defined",
   );
-  const agentWarning = rulesWithoutAgentWarning(db, defaultProfileName(config.profiles));
-  if (agentWarning) app.log.warn(agentWarning);
-  const profileWarning = rulesWithMissingProfileWarning(db, new Set(config.profiles?.profiles.keys()));
+  const profileWarning = rulesWithMissingProfileWarning(db, config.profiles);
   if (profileWarning) app.log.warn(profileWarning);
   app.log.info(
     config.alertmanager.baseUrl !== ""
@@ -71,11 +61,8 @@ async function main(): Promise<void> {
 
   await app.listen({ port: config.port, host: "0.0.0.0" });
 
-  // Graceful shutdown (see shutdown.ts). In-flight dispatchOne
-  // workers (see delegate.ts) are not awaited here — they poll an A2A task
-  // to completion with no cancellation hook, so waiting on them would need
-  // its own bounded grace period; the next boot re-attaches to their tasks. A repeated
-  // signal while shutdown is already in progress is a no-op.
+  // Graceful shutdown (see shutdown.ts). A repeated signal while shutdown
+  // is already in progress is a no-op.
   let shuttingDown = false;
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     process.on(signal, () => {

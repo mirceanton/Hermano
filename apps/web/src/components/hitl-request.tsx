@@ -1,13 +1,13 @@
-import { escapeDeceptive, escapeDeceptiveProse, type HitlQuestion, type HitlRequestPart, type HitlSignIn, type HitlTool } from "@hermano/shared"
+import { escapeDeceptive, escapeDeceptiveProse, type HitlQuestion, type HitlRequest, type HitlSignIn, type HitlTool, type SignInRequestPart } from "@hermano/shared"
 import { ExternalLink, KeyRound, ShieldQuestion } from "lucide-react"
 import { Json } from "@/components/json"
 
-/** The link an MCP server asks you to open, with the server that asked. */
+/** The link an MCP server asked to open to sign in, with the server that asked. Only found in old conversations. */
 export function SignInLink({ signIn }: { signIn: HitlSignIn }) {
   return (
     <div className="flex flex-col gap-1 text-sm">
       <div>
-        <code>{signIn.server || "An MCP server"}</code> asks you to sign in{signIn.message ? `: ${signIn.message}` : ""}
+        <code>{signIn.server || "An MCP server"}</code> asked for a sign-in{signIn.message ? `: ${signIn.message}` : ""}
       </div>
       <a href={signIn.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 break-all text-primary underline-offset-4 hover:underline">
         <ExternalLink className="size-3.5 shrink-0" /> {signIn.url}
@@ -37,8 +37,8 @@ function QuestionSummary({ question }: { question: HitlQuestion }) {
   )
 }
 
-/** What an agent asked, as it reads in the conversation (what is still open is answered in the forms below it). */
-export function HitlRequestSummary({ request }: { request: HitlRequestPart }) {
+/** What the agent asked, as it reads in the conversation (what is still open is answered in the forms below it). */
+export function HitlRequestSummary({ request }: { request: HitlRequest | SignInRequestPart }) {
   switch (request.type) {
     case "approval_request":
       return (
@@ -68,7 +68,7 @@ export function HitlRequestSummary({ request }: { request: HitlRequestPart }) {
       return (
         <div className="flex flex-col gap-2">
           <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground uppercase">
-            <KeyRound className="size-3" /> Sign-in needed
+            <KeyRound className="size-3" /> Sign-in requested
           </div>
           <SignInLink signIn={request} />
         </div>

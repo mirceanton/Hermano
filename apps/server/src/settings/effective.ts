@@ -16,9 +16,6 @@ export function effectiveDispatchConfig(config: Config, settings: SettingsRow): 
     awaitingInputTimeoutMs: locks.awaitingInputTimeoutMs
       ? config.dispatch.awaitingInputTimeoutMs
       : (settings.awaitingInputTimeoutMs ?? config.dispatch.awaitingInputTimeoutMs),
-    pollIntervalMs: locks.pollIntervalMs
-      ? config.dispatch.pollIntervalMs
-      : (settings.pollIntervalMs ?? config.dispatch.pollIntervalMs),
   };
 }
 
@@ -31,11 +28,6 @@ export function effectivePushoverConfig(config: Config, settings: SettingsRow): 
       ? config.pushover.notifyOnCompleted
       : (settings.pushoverNotifyOnCompleted ?? config.pushover.notifyOnCompleted),
   };
-}
-
-/** The bearer token guarding the MCP server, or null when none is configured (the server then rejects everything). The env var wins over the Settings page. */
-export function effectiveMcpToken(config: Config, settings: SettingsRow): string | null {
-  return config.mcpToken ?? settings.mcpToken ?? null;
 }
 
 /**

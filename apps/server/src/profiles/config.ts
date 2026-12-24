@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { LineCounter, parseDocument, visit } from "yaml";
 import { z } from "zod";
 import type { ToolPolicy } from "@hermano/shared";
-import type { OAuthClientCredentials } from "../a2a/oauth.js";
+import type { OAuthClientCredentials } from "../mcp/oauth.js";
 
 /** An OpenAI-compatible LLM endpoint. */
 export interface LlmConfig {

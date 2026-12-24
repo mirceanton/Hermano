@@ -1,7 +1,8 @@
-import { desc, eq, isNotNull, ne } from "drizzle-orm";
+import { desc, eq, ne } from "drizzle-orm";
 import { labelMapsEqual, type LabelMap } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
 import { delegationRules, type DelegationRuleRow } from "../db/schema.js";
+import { defaultProfileName, type ProfilesConfig } from "../profiles/config.js";
 
 export function listRules(db: DbClient): DelegationRuleRow[] {
   return db.select().from(delegationRules).orderBy(desc(delegationRules.createdAt)).all();
@@ -13,7 +14,7 @@ export function getRule(db: DbClient, id: number): DelegationRuleRow | null {
 
 export function createRule(
   db: DbClient,
-  input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; profile?: string | null; messageTemplate?: string | null; yolo?: boolean; dispatchTimeoutMs?: number | null; awaitingInputTimeoutMs?: number | null; maxTurns?: number | null; maxTokens?: number | null },
+  input: { name: string; matchers: LabelMap; enabled: boolean; profile?: string | null; messageTemplate?: string | null; yolo?: boolean; dispatchTimeoutMs?: number | null; awaitingInputTimeoutMs?: number | null; maxTurns?: number | null; maxTokens?: number | null },
 ): DelegationRuleRow {
   const now = new Date();
   return db
@@ -26,7 +27,7 @@ export function createRule(
 export function updateRule(
   db: DbClient,
   id: number,
-  input: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }>,
+  input: Partial<{ name: string; matchers: LabelMap; enabled: boolean; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }>,
 ): DelegationRuleRow | null {
   const rows = db
     .update(delegationRules)
@@ -56,17 +57,17 @@ export function ruleMatchersExist(db: DbClient, matchers: LabelMap, excludeId?: 
 }
 
 /**
- * A startup warning naming every rule whose profile isn't in the config file: its alerts
- * will fail to dispatch, never fall back to another profile. Null when there are none.
+ * A startup warning naming every rule whose alerts will fail to dispatch: its profile isn't
+ * in the config file, or it needs the default one and there is none. Null when there are none.
  */
-export function rulesWithMissingProfileWarning(db: DbClient, profileNames: ReadonlySet<string>): string | null {
+export function rulesWithMissingProfileWarning(db: DbClient, config: ProfilesConfig | null): string | null {
+  const defaultProfile = defaultProfileName(config);
   const missing = db
     .select({ name: delegationRules.name, profile: delegationRules.profile })
     .from(delegationRules)
-    .where(isNotNull(delegationRules.profile))
     .all()
-    .filter((rule) => !profileNames.has(rule.profile!));
+    .filter(({ profile }) => !config?.profiles.has(profile ?? defaultProfile ?? ""));
   if (missing.length === 0) return null;
-  const names = missing.map((rule) => `"${rule.name}" (profile "${rule.profile}")`).join(", ");
+  const names = missing.map((rule) => `"${rule.name}" (${rule.profile != null ? `profile "${rule.profile}"` : "the default profile"})`).join(", ");
   return `${missing.length} delegation rule(s) use a profile that doesn't exist in the config file, so matching alerts will fail to dispatch: ${names}`;
 }
