@@ -1,4 +1,4 @@
-import { escapeDeceptive, type HitlQuestion, type HitlRequestPart, type HitlSignIn, type HitlTool } from "@hermano/shared"
+import { escapeDeceptive, escapeDeceptiveProse, type HitlQuestion, type HitlRequestPart, type HitlSignIn, type HitlTool } from "@hermano/shared"
 import { ExternalLink, KeyRound, ShieldQuestion } from "lucide-react"
 import { Json } from "@/components/json"
 
@@ -30,9 +30,9 @@ export function ToolCallSummary({ tool }: { tool: HitlTool }) {
 
 function QuestionSummary({ question }: { question: HitlQuestion }) {
   return (
-    <div className="text-sm">
-      {question.question}
-      {question.choices.length > 0 && <span className="text-muted-foreground"> ({question.choices.join(" / ")})</span>}
+    <div className="text-sm break-words whitespace-pre-wrap">
+      {escapeDeceptiveProse(question.question)}
+      {question.choices.length > 0 && <span className="text-muted-foreground"> ({question.choices.map(escapeDeceptiveProse).join(" / ")})</span>}
     </div>
   )
 }

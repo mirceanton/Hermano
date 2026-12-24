@@ -131,6 +131,7 @@ export function buildHitlResponse(request: HitlRequestPart, decision: HitlDecisi
   }
 
   if (request.type === "question_request" && decision.type === "ask_user") {
+    if (decision.id !== undefined && decision.id !== request.id) throw new InvalidDecisionError("the agent isn't waiting for an answer to that question anymore");
     if (decision.answers.length !== request.questions.length) throw new InvalidDecisionError("every question must be answered");
     decision.answers.forEach((answer, index) => {
       if (answer.length === 0 || answer.some((pick) => pick.trim() === "")) throw new InvalidDecisionError(`question ${index + 1} has no answer`);

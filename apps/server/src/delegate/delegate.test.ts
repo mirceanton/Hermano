@@ -22,7 +22,7 @@ import {
   submitDecision,
   startSweeper,
 } from "./delegate.js";
-import { getConversation } from "./conversation.js";
+import { getConversation, getDelegationConversation } from "./conversation.js";
 import { InvalidDecisionError } from "../a2a/hitl.js";
 import {
   DelegationNotFoundError,
@@ -1112,12 +1112,16 @@ describe("human-in-the-loop requests", () => {
 
   it("answers every question, in order", async () => {
     const { agent, db, alert, delegation } = await dispatchUntilRequested("ask-user");
+    const pending = () => getDelegationConversation(db, delegation.id)!.pendingRequests;
+    expect(pending()).toMatchObject([{ type: "question_request", id: "question-1" }]);
+    await expect(submitDecision(db, clientFor(agent), delegation.id, { type: "ask_user", id: "question-0", answers: [["staging"]] }, "Ada")).rejects.toBeInstanceOf(InvalidDecisionError);
     await expect(submitDecision(db, clientFor(agent), delegation.id, { type: "ask_user", answers: [] }, "Ada")).rejects.toBeInstanceOf(InvalidDecisionError);
     await expect(submitDecision(db, clientFor(agent), delegation.id, { type: "ask_user", answers: [["staging", "production"]] }, "Ada")).rejects.toBeInstanceOf(InvalidDecisionError);
 
     await submitDecision(db, clientFor(agent), delegation.id, { type: "ask_user", answers: [["staging"]] }, "Ada");
 
     expect(agent.received.at(-1)?.hitl).toEqual({ type: "ask_user_response", id: "question-1", answers: [{ answer: ["staging"] }] });
+    expect(pending()).toEqual([]);
     await waitForOutcome(db, alert.id, "unreported");
     expect(getConversation(db, delegation.id).filter((e) => e.kind === "decision")).toMatchObject([{ author: "Ada", parts: [{ type: "text", text: "staging" }] }]);
   });

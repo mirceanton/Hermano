@@ -8,7 +8,8 @@ import type { OutcomeDetails } from "../pushover/notify.js";
 import { LlmClient } from "../run/llm.js";
 import { runLoop, type RunEnd } from "../run/loop.js";
 import { buildSystemPrompt } from "../run/prompt.js";
-import { pendingApprovals, saveDecisions, startRun } from "../run/store.js";
+import { callsAwaitingInput, isQuestion } from "../run/requests.js";
+import { saveAnswers, saveDecisions, startRun } from "../run/store.js";
 import { RunTools } from "../run/tools.js";
 import {
   delegationDeadline,
@@ -32,7 +33,7 @@ class RunTimeoutError extends Error {}
 interface ActiveRun {
   /** Stops the run. */
   controller: AbortController;
-  /** Emits "answered" when a person has answered what the run is waiting for. The answer itself is in the database. */
+  /** Emits "answered" when a person has answered something the run is waiting for. The answer itself is in the database. */
   events: EventEmitter;
 }
 
@@ -45,34 +46,45 @@ export function stopRun(delegationId: number): void {
 }
 
 /**
- * Decides the tool calls the run is waiting on, which must all be decided at
- * once, and lets it continue. Throws DelegationNotFoundError,
- * NotAwaitingInputError (also when someone else answered first),
- * NoPendingRequestError, and InvalidDecisionError when the decision doesn't match
- * the pending calls. Checking and storing it happen without giving way to
- * anything else, so only one answer to a request can win.
+ * Answers one of the requests the run is waiting on: a question, or the tool
+ * calls to approve, which must all be decided at once. The run continues once
+ * nothing else is open. Throws DelegationNotFoundError, NotAwaitingInputError or
+ * NoPendingRequestError (also when someone else answered first), and
+ * InvalidDecisionError when the decision doesn't match the request.
+ * Checking and storing it happen without giving way to anything else, so only
+ * one answer to a request can win.
  */
 export function submitRunDecision(db: DbClient, delegationId: number, decision: HitlDecision, author: string): void {
   const delegation = getDelegation(db, delegationId);
   if (!delegation) throw new DelegationNotFoundError();
   if (delegation.state !== "awaiting_input") throw new NotAwaitingInputError();
-  const calls = pendingApprovals(db, delegationId);
-  if (calls.length === 0) throw new NoPendingRequestError();
-  if (decision.type !== "tool_approval") throw new InvalidDecisionError("the decision doesn't match what the agent asked");
-  saveDecisions(db, delegationId, calls, decision.decisions, author);
+  const calls = callsAwaitingInput(db, delegationId);
+  if (decision.type === "tool_approval") {
+    const approvals = calls.filter((call) => !isQuestion(call));
+    if (approvals.length === 0) throw new NoPendingRequestError();
+    saveDecisions(db, delegationId, approvals, decision.decisions, author);
+  } else if (decision.type === "ask_user") {
+    // Without its ID, an answer could end up with a question asked since.
+    if (!decision.id) throw new InvalidDecisionError("the answer doesn't say which question it is for");
+    const question = calls.find((call) => isQuestion(call) && String(call.id) === decision.id);
+    if (!question) throw new NoPendingRequestError();
+    saveAnswers(db, delegationId, question, decision.answers, author);
+  } else {
+    throw new InvalidDecisionError("the decision doesn't match what the agent asked");
+  }
   activeRuns.get(delegationId)?.events.emit("answered");
 }
 
 /**
  * "Approve all remaining": turns yolo on for the rest of the run and approves
- * the calls it is waiting on, all in the name of `author`. Throws
+ * the calls it is waiting on, all in the name of `author`. Its questions stay open. Throws
  * DelegationNotFoundError, or DelegationNotRunningError for a delegation that isn't running or waiting.
  */
 export function approveAllRemainingCalls(db: DbClient, delegationId: number, author: string): void {
   if (!getDelegation(db, delegationId)) throw new DelegationNotFoundError();
   db.transaction(() => {
     if (!enableYolo(db, delegationId, author)) throw new DelegationNotRunningError();
-    const calls = pendingApprovals(db, delegationId);
+    const calls = callsAwaitingInput(db, delegationId).filter((call) => !isQuestion(call));
     if (calls.length > 0) {
       saveDecisions(db, delegationId, calls, calls.map((call) => ({ id: String(call.id), approved: true })), author);
     }

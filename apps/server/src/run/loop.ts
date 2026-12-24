@@ -2,11 +2,13 @@ import type { DbClient } from "../db/client.js";
 import type { AgentRunToolCallRow } from "../db/schema.js";
 import { getDelegation, yoloAuthor, type OutcomeReport } from "../delegate/queries.js";
 import { McpServerError } from "../mcp/client.js";
-import { approvalQuestion } from "./approval.js";
+import { inputQuestion } from "./approval.js";
+import { ASK_TOOL, parseQuestions } from "./ask.js";
 import { parseArguments, type LlmClient } from "./llm.js";
 import { REPORT_REMINDER } from "./prompt.js";
 import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
-import { loadRun, markCallStarted, requestApproval, saveCallResult, saveDecisions, saveReport, saveTurn, saveUserMessage, toMessages, type RunState } from "./store.js";
+import { isQuestion } from "./requests.js";
+import { loadRun, markCallStarted, requestInput, saveCallResult, saveDecisions, saveReport, saveTurn, saveUserMessage, toMessages, type RunState } from "./store.js";
 import type { RunTools } from "./tools.js";
 
 /**
@@ -29,7 +31,7 @@ export interface RunContext {
  * Runs the built-in agent on a delegation whose run has been started. Every
  * round takes the one step that follows from what is stored, and stores its
  * result: a tool call that has none yet, else another turn of the model.
- * Calls that need a person's approval wait until nothing else is left to run.
+ * Questions, and calls that need a person's approval, wait until nothing else is left to run.
  */
 export async function runLoop(ctx: RunContext): Promise<RunEnd> {
   const { db, delegationId, llm, tools, signal } = ctx;
@@ -47,8 +49,8 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
         continue;
       }
       if (open.length > 0) {
-        requestApproval(db, delegationId, open);
-        return { type: "awaiting_input", question: approvalQuestion(open) };
+        requestInput(db, delegationId, open);
+        return { type: "awaiting_input", question: inputQuestion(open) };
       }
       if (last.calls.length === 0) {
         if (run.steps.some((step) => step.kind === "reminder")) return { type: "unreported", summary: lastWords(run) };
@@ -57,7 +59,7 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
       }
     }
 
-    const turn = await llm.complete({ model: run.model, messages: toMessages(run), tools: [REPORT_TOOL, ...tools.definitions()] }, signal);
+    const turn = await llm.complete({ model: run.model, messages: toMessages(run), tools: [REPORT_TOOL, ASK_TOOL, ...tools.definitions()] }, signal);
     signal.throwIfAborted();
     saveTurn(db, delegationId, turn);
   }
@@ -70,9 +72,12 @@ function callsToFinish(calls: AgentRunToolCallRow[]): AgentRunToolCallRow[] {
   return reportIndex === -1 ? open : open.slice(0, Math.max(reportIndex, 1));
 }
 
-/** Whether a person has to approve a call first. Not one that would fail anyway: nobody should be asked about it. */
+/** Whether a person has to approve a call first or, if it is a question, answer it. Not one that would fail anyway: nobody should be asked about it. */
 function mustAsk({ db, delegationId, tools }: RunContext, call: AgentRunToolCallRow): boolean {
-  if (call.name === REPORT_TOOL_NAME || call.decision || call.argumentsRedacted || !parseArguments(call.arguments)) return false;
+  const args = parseArguments(call.arguments);
+  // Yolo mode has no say in this: it only approves.
+  if (isQuestion(call)) return args !== null && "questions" in parseQuestions(args);
+  if (call.name === REPORT_TOOL_NAME || call.decision || call.argumentsRedacted || !args) return false;
   const access = tools.access(call.name);
   return "needsApproval" in access && access.needsApproval && !yoloAuthor(getDelegation(db, delegationId));
 }
@@ -85,6 +90,13 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
   };
 
   if (call.decision === "rejected") return fail(`a person rejected this call; it was not made.${call.decisionReason ? ` Reason: ${call.decisionReason}` : ""}`);
+  if (isQuestion(call)) {
+    // A valid question gets its result from a person instead (see saveAnswers).
+    const args = parseArguments(call.arguments);
+    const parsed = args ? parseQuestions(args) : { error: "the arguments are not a valid JSON object" };
+    if ("error" in parsed) return fail(parsed.error);
+    throw new Error("a question can only be answered by a person");
+  }
   // The current policy applies, even to a call approved earlier.
   const access = call.name === REPORT_TOOL_NAME ? null : tools.access(call.name);
   if (access && "refused" in access) return fail(access.refused);

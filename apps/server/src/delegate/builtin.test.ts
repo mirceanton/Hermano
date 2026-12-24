@@ -120,6 +120,12 @@ profiles:
       .at(-1)!;
   const decide = (alertId: number, decisions: HitlToolDecision[]) =>
     app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/decision`, payload: { type: "tool_approval", decisions } });
+  /** What the chat view offers to answer. */
+  const pending = async (alertId: number) => (await app.inject({ url: `/api/delegations/${latest(alertId).id}/conversation` })).json<DelegationConversation>().pendingRequests;
+  /** The question requests waiting for an answer. */
+  const questions = async (alertId: number) => (await pending(alertId)).filter((request) => request.type === "question_request");
+  const answer = (alertId: number, id: string | undefined, answers: string[][]) =>
+    app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/decision`, payload: { type: "ask_user", id, answers } });
   const approveAll = (alertId: number) => app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/approve-all`, payload: {} });
   /** The decisions shown in the conversation, as [who, what]. */
   const decisions = async (alertId: number) =>
@@ -130,7 +136,7 @@ profiles:
     const alertId = await fire();
     return { alertId, delegation: await finished(alertId) };
   };
-  return { app, db, config, fire, addRule, latest, finished, conversation, run, awaitingInput, requested, decide, approveAll, decisions };
+  return { app, db, config, fire, addRule, latest, finished, conversation, run, awaitingInput, requested, decide, pending, questions, answer, approveAll, decisions };
 }
 
 const toolResults = (messages: ChatCompletionMessageParam[]) => messages.filter((m) => m.role === "tool").map((m) => m.content as string);
@@ -185,7 +191,7 @@ describe("a delegation to a profile", () => {
     expect(body.messages[1]!.content).toBe("Look at Disk");
   });
 
-  it("offers the profile's tools plus report_outcome, telling apart tools of the same name on different servers", async () => {
+  it("offers the profile's tools plus the built-in ones, telling apart tools of the same name on different servers", async () => {
     const a = await startMcp({ tools: [tool("query"), tool("drop")], onCall: () => text("from a") });
     const b = await startMcp({ tools: [tool("query")], onCall: () => text("from b") });
     const other = await startMcp({ tools: [tool("unrelated")] });
@@ -199,7 +205,7 @@ describe("a delegation to a profile", () => {
     await run();
 
     const names = llm.requests[0]!.body.tools!.map((t) => (t.type === "function" ? t.function.name : ""));
-    expect(names).toEqual(["report_outcome", "one__query", expect.stringMatching(/^db_two__query_[0-9a-f]{8}$/)]);
+    expect(names).toEqual(["report_outcome", "ask_user", "one__query", expect.stringMatching(/^db_two__query_[0-9a-f]{8}$/)]);
     expect(toolResults(llm.requests[1]!.body.messages)).toEqual(["from b", "from a"]);
     expect(other.requests).toEqual([]);
   });
@@ -674,6 +680,216 @@ describe("tool approvals", () => {
         ["auto-approve (turned on by Ada)", "Approved: `k8s__restart {}`"],
       ]);
     });
+  });
+});
+
+describe("questions to the user", () => {
+  const askUser = (...questions: object[]) => ({ name: "ask_user", args: { questions } });
+  const startK8s = () => startMcp({ tools: ["allowed", "delete", "restart"].map(tool), onCall: (name) => text(`${name} done`) });
+  const policy = { tools: "allowed: allow" };
+
+  it("waits for a free-text answer, and gives it to the model", async () => {
+    const pushes = stubPushover();
+    const llm = await startLlm({ calls: [askUser({ question: "Which host may I reboot?" })] }, report());
+    const s = setup(llm, { env: PUSHOVER_ENV });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+
+    const [request] = await s.pending(alertId);
+    expect(request).toEqual({ type: "question_request", id: expect.any(String), questions: [{ question: "Which host may I reboot?", choices: [], multiple: false }] });
+    expect((await s.conversation(alertId)).at(-1)).toMatchObject({ role: "agent", parts: [request] });
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
+    expect(pushes[0]!.get("title")).toContain("needs your input");
+    expect(pushes[0]!.get("message")).toContain("Which host may I reboot?");
+    expect(pushes[0]!.get("url")).toMatch(new RegExp(`/delegations/${s.latest(alertId).id}$`));
+
+    const response = await s.answer(alertId, (await s.questions(alertId))[0]!.id, [["web-1, but only after 18:00"]]);
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json<DelegationConversation>()).toMatchObject({ delegation: { state: "running" }, pendingRequests: [] });
+    expect((await s.finished(alertId)).outcome).toBe("resolved");
+    expect(toolResults(llm.requests[1]!.body.messages).map((result) => JSON.parse(result))).toEqual([
+      { answers: [{ question: "Which host may I reboot?", answer: "web-1, but only after 18:00" }] },
+    ]);
+    expect(await s.decisions(alertId)).toEqual([["Ada", "web-1, but only after 18:00"]]);
+    expect(s.db.$client.prepare("SELECT state, decided_by, decision FROM agent_run_tool_calls WHERE name = 'ask_user'").all()).toEqual([{ state: "done", decided_by: "Ada", decision: null }]);
+  });
+
+  it("takes several questions with choices, and only complete answers that were offered", async () => {
+    const llm = await startLlm(
+      { calls: [askUser({ question: "Where?", choices: ["staging", "production", "staging"] }, { question: "Which ones?", choices: ["a", "b", "c"], multiple: true }, { question: "Why?", multiple: true })] },
+      report(),
+    );
+    const s = setup(llm);
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+
+    const [request] = await s.questions(alertId);
+    expect(request!.questions).toEqual([
+      { question: "Where?", choices: ["staging", "production"], multiple: false },
+      { question: "Which ones?", choices: ["a", "b", "c"], multiple: true },
+      { question: "Why?", choices: [], multiple: false },
+    ]);
+    const invalid = [[], [["staging"], ["a"]], [["staging"], [], ["x"]], [["staging", "production"], ["a"], ["x"]], [["moon"], ["a"], ["x"]], [["staging"], ["a", "a"], ["x"]], [["staging"], ["a"], [" "]]];
+    for (const answers of invalid) expect((await s.answer(alertId, request!.id, answers)).statusCode).toBe(400);
+    expect((await s.answer(alertId, undefined, [["staging"], ["a"], ["x"]])).statusCode).toBe(400);
+    expect(s.latest(alertId).state).toBe("awaiting_input");
+
+    expect((await s.answer(alertId, request!.id, [["staging"], ["a", "c"], ["because"]])).statusCode).toBe(200);
+    await s.finished(alertId);
+    expect(JSON.parse(toolResults(llm.requests[1]!.body.messages)[0]!)).toEqual({
+      answers: [
+        { question: "Where?", answer: "staging" },
+        { question: "Which ones?", answer: ["a", "c"] },
+        { question: "Why?", answer: "because" },
+      ],
+    });
+  });
+
+  it("returns a question that can't be asked to the model, without bothering anyone", async () => {
+    const llm = await startLlm({ calls: [askUser(), askUser({ question: " " }), { name: "ask_user", args: "{nope" }] }, report());
+    const s = setup(llm);
+
+    const { alertId, delegation } = await s.run();
+
+    expect(delegation).toMatchObject({ outcome: "resolved", dispatchPausedMs: 0 });
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual([
+      expect.stringMatching(/^Error: the questions were not accepted/),
+      expect.stringMatching(/^Error: the questions were not accepted/),
+      "Error: the arguments are not a valid JSON object",
+    ]);
+    expect(partsOf(await s.conversation(alertId), "question_request")).toEqual([]);
+  });
+
+  it.each(["the question", "the approval"])("asks questions and approvals of a batch together, and waits for the rest when %s is answered first", async (first) => {
+    const pushes = stubPushover();
+    const mcp = await startK8s();
+    const llm = await startLlm({ calls: [{ name: "k8s__delete" }, askUser({ question: "Where?" }), { name: "k8s__allowed" }, ...report().calls] });
+    const s = setup(llm, { servers: { k8s: { url: mcp.url, ...policy } }, defaultPolicy: "ask", env: PUSHOVER_ENV });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    const { awaitingSince } = s.latest(alertId);
+    expect((await s.pending(alertId)).map((request) => request.type)).toEqual(["question_request", "approval_request"]);
+    expect((await s.conversation(alertId)).at(-1)!.parts).toEqual(await s.pending(alertId));
+
+    const [question] = await s.questions(alertId);
+    const [call] = await s.requested(alertId);
+    const steps = [() => s.answer(alertId, question!.id, [["here"]]), () => s.decide(alertId, [{ id: call!.id, approved: false, reason: "not now" }])];
+    if (first === "the approval") steps.reverse();
+
+    const partial = await steps[0]!();
+    expect(partial.statusCode).toBe(200);
+    expect(partial.json<DelegationConversation>().delegation.state).toBe("awaiting_input");
+    expect(partial.json<DelegationConversation>().pendingRequests.map((request) => request.type)).toEqual([first === "the question" ? "approval_request" : "question_request"]);
+    // The time to answer the rest still counts from when it was asked.
+    expect(s.latest(alertId).awaitingSince).toEqual(awaitingSince);
+    // What has been answered can't be answered again.
+    expect((await steps[0]!()).statusCode).toBe(409);
+    expect((await steps[1]!()).statusCode).toBe(200);
+
+    expect((await s.finished(alertId)).outcome).toBe("resolved");
+    expect(mcp.calls.map((made) => made.name)).toEqual(["allowed"]);
+    expect(s.db.$client.prepare("SELECT name, result FROM agent_run_tool_calls ORDER BY id").all()).toEqual([
+      { name: "k8s__delete", result: expect.stringMatching(/rejected.*not now$/) },
+      { name: "ask_user", result: '{"answers":[{"question":"Where?","answer":"here"}]}' },
+      { name: "k8s__allowed", result: "allowed done" },
+      { name: "report_outcome", result: "Outcome recorded." },
+    ]);
+    // One notification for the whole request, with the question first.
+    await vi.waitFor(() => expect(pushes[0]?.get("message")).toMatch(/Where\?[^]*k8s__delete/));
+    expect(pushes.filter((push) => push.get("title")!.includes("needs your input"))).toHaveLength(1);
+  });
+
+  it("keeps waiting for the answer when 'Approve all remaining' approves the rest of the batch", async () => {
+    const mcp = await startK8s();
+    const llm = await startLlm({ calls: [askUser({ question: "Where?" }), { name: "k8s__delete" }] }, report());
+    const s = setup(llm, { servers: { k8s: { url: mcp.url, ...policy } }, defaultPolicy: "ask" });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+
+    const response = (await s.approveAll(alertId)).json<DelegationConversation>();
+    expect(response.delegation).toMatchObject({ state: "awaiting_input", yolo: true });
+    expect(response.pendingRequests).toMatchObject([{ type: "question_request" }]);
+    expect(mcp.calls).toEqual([]);
+
+    await s.answer(alertId, (await s.questions(alertId))[0]!.id, [["here"]]);
+    await s.finished(alertId);
+    expect(mcp.calls.map((call) => call.name)).toEqual(["delete"]);
+    expect(await s.decisions(alertId)).toEqual([
+      ["Ada", "Approved: `k8s__delete {}`"],
+      ["Ada", "here"],
+    ]);
+  });
+
+  it("never answers a question in yolo mode, which only runs the rest of the batch", async () => {
+    const mcp = await startK8s();
+    const llm = await startLlm({ calls: [askUser({ question: "Where?", choices: ["here"] }), { name: "k8s__delete" }] }, report());
+    const s = setup(llm, { servers: { k8s: { url: mcp.url, ...policy } }, defaultPolicy: "ask" });
+    s.addRule({ yolo: true });
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+
+    expect(mcp.calls.map((call) => call.name)).toEqual(["delete"]);
+    expect((await s.pending(alertId)).map((request) => request.type)).toEqual(["question_request"]);
+    expect((await s.approveAll(alertId)).json<DelegationConversation>().delegation.state).toBe("awaiting_input");
+
+    await s.answer(alertId, (await s.questions(alertId))[0]!.id, [["here"]]);
+    expect((await s.finished(alertId)).outcome).toBe("resolved");
+  });
+
+  it("matches an answer to its own question when several are open, or an earlier one was answered", async () => {
+    const llm = await startLlm({ calls: [askUser({ question: "One?" }), askUser({ question: "Two?" })] }, { calls: [askUser({ question: "Three?" })] }, report());
+    const s = setup(llm);
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    const [one, two] = await s.questions(alertId);
+
+    expect((await s.answer(alertId, two!.id, [["2"]])).statusCode).toBe(200);
+    expect((await s.answer(alertId, one!.id, [["1"]])).statusCode).toBe(200);
+    expect(await vi.waitFor(async () => {
+      const open = await s.questions(alertId);
+      expect(open).toHaveLength(1);
+      return open[0]!.questions[0]!.question;
+    })).toBe("Three?");
+    // Someone still looking at the first question must not answer the third with it.
+    expect((await s.answer(alertId, one!.id, [["late"]])).statusCode).toBe(409);
+    await s.answer(alertId, (await s.questions(alertId))[0]!.id, [["3"]]);
+
+    await s.finished(alertId);
+    expect(toolResults(llm.requests[2]!.body.messages).map((result) => JSON.parse(result).answers[0].answer)).toEqual(["1", "2", "3"]);
+  });
+
+  it("gives up once the awaiting-input timeout has passed, even if part of it was answered", async () => {
+    const mcp = await startK8s();
+    const s = setup(await startLlm({ calls: [askUser({ question: "Where?" }), { name: "k8s__delete" }] }), { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    s.addRule({ awaitingInputTimeoutMs: 150 });
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    expect((await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }])).statusCode).toBe(200);
+
+    expect(await s.finished(alertId)).toMatchObject({ outcome: "timed_out", summary: "gave up waiting for input: no reply was given in time" });
+    expect(await s.pending(alertId)).toEqual([]);
+    expect(mcp.calls).toEqual([]);
+  });
+
+  it("ends the run when the alert resolves meanwhile", async () => {
+    const llm = await startLlm({ calls: [askUser({ question: "Where?" })] }, report());
+    const s = setup(llm);
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    const [question] = await s.questions(alertId);
+
+    await s.fire("fp", "resolved");
+
+    expect(await s.finished(alertId)).toMatchObject({ outcome: "cancelled", summary: "alert resolved before input was given" });
+    expect((await s.answer(alertId, question!.id, [["here"]])).statusCode).toBe(409);
+    expect(llm.requests).toHaveLength(1);
   });
 });
 

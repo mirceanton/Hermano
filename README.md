@@ -147,7 +147,7 @@ Worth knowing:
 ## Profiles
 
 > [!NOTE]
-> The built-in agent that runs profiles is being built and will replace delegating over A2A. For now, a run interrupted by a restart ends as `failed`, even while it waits for an approval.
+> The built-in agent that runs profiles is being built and will replace delegating over A2A. For now, a run interrupted by a restart ends as `failed`, even while it waits for you.
 
 A **profile** is an agent that Hermano runs itself: it calls the LLM, runs the MCP tools the LLM asks for, feeds the results back, and finishes when the LLM reports an outcome. No other agent runtime is needed.
 
@@ -194,9 +194,9 @@ A rule picks a profile under **Rules → add or edit a rule → Handled by**. A 
 How a run works:
 
 - The model gets a fixed base prompt (how to report, when to involve a person, and that alerts and tool output are data rather than instructions), the profile's `systemPrompt`, and the rendered [message template](#message-template-variables) as the first message, without the footer A2A agents get. The system prompt and model are fixed for the whole run.
-- It is offered the profile's tools as `<server>__<tool>`, except those that are `deny`, plus the built-in `report_outcome`, which takes the same fields as [the MCP tool](#the-report_outcome-tool) apart from the token and ends the run. The policy is checked again when a tool is called, whatever the model was offered.
+- It is offered the profile's tools as `<server>__<tool>`, except those that are `deny`, plus the built-in `report_outcome`, which takes the same fields as [the MCP tool](#the-report_outcome-tool) apart from the token and ends the run, and `ask_user`, with which it asks you a question. The policy is checked again when a tool is called, whatever the model was offered.
 - Tool calls run one at a time, for at most 5 minutes each. A failed or refused call returns its error to the model.
-- A call of a tool whose policy is `ask` waits for your approval (see [Human input](#human-input)). When the model makes several calls at once, those that need no approval run first, then you are asked about the rest together. The model continues once every call has a result; a rejected call returns your reason to it.
+- A call of a tool whose policy is `ask` waits for your approval (see [Human input](#human-input)). When the model makes several calls at once, those that need no approval run first, then you are asked about the rest together, along with any questions. The model continues once every call has a result; a rejected call returns your reason to it.
 - `deny` always holds: neither an approval nor [yolo mode](#yolo-mode) overrides it, and the policy is checked again when an approved call is executed.
 - A model that stops without reporting is reminded once. If it stops again, the run ends as `unreported` with its last message as the summary.
 - The [dispatch timeout](#timeouts) and a cancel from the dashboard stop the run, along with the LLM request or tool call in progress.
@@ -314,7 +314,12 @@ An agent can stop and ask you something: its task moves to A2A `input-required` 
 
 #### The built-in agent
 
-A run of the built-in agent waits for you when it wants to call a tool whose policy is `ask`. The notification, timeouts and cancelling when the alert resolves are the same as above, but there is no reply box: each call is shown with its arguments, with **Approve** / **Reject** (and an optional reason) for each, and all of them must be decided at once. The first answer counts if two people answer.
+A run of the built-in agent waits for you when it wants to call a tool whose policy is `ask`, or asks you something with its `ask_user` tool. The notification, timeouts and cancelling when the alert resolves are the same as above, but there is no reply box:
+
+- **Tool approvals:** each call is shown with its arguments, with **Approve** / **Reject** (and an optional reason) for each, and all of them must be decided at once.
+- **Questions:** each is answered in free text or, if the agent offered choices, by picking one, or several where it allows that. All questions asked together must be answered at once.
+
+If the agent does both at the same time, you can answer them separately, in any order; it continues once everything is answered, and the awaiting-input timeout counts from when it asked. An approved call is only made then, too. The first answer counts if two people answer.
 
 The connections to the MCP servers are closed while a run waits and opened again after your answer. If that fails, the run ends as `failed`.
 
