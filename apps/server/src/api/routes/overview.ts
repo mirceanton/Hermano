@@ -4,6 +4,7 @@ import type { DelegationOutcome, OverviewStats } from "@hermano/shared";
 import type { DbClient } from "../../db/client.js";
 import { alerts, delegationRules, delegations } from "../../db/schema.js";
 import { getDelegationStats, getLatestDelegation } from "../../delegate/queries.js";
+import { getUsageStats } from "../../delegate/usage.js";
 
 /** Outcomes that count as the delegation not having worked out (previously the failed / timed_out / cancelled statuses). */
 const UNSUCCESSFUL_OUTCOMES: DelegationOutcome[] = ["failed", "timed_out", "limit_exceeded", "cancelled", "dispatch_failed"];
@@ -39,6 +40,7 @@ function getOverviewStats(db: DbClient): OverviewStats {
     openAlerts,
     totalResolved,
     ...getDelegationStats(db),
+    usage: getUsageStats(db),
     activeRules,
     totalRules,
     undelegatedActive,

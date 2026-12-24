@@ -1,11 +1,12 @@
-import type { AlertListItem, DelegationOutcome } from "@hermano/shared"
+import type { AlertListItem, DelegationOutcome, RunUsage } from "@hermano/shared"
 import { useState } from "react"
 import { Link, useNavigate } from "react-router"
 import { RuleDialog } from "@/components/rule-dialog"
 import { isRetryableOutcome, StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
-import { formatRelativeTime, truncate } from "@/lib/format"
+import { UsageByRule } from "@/components/usage-by-rule"
+import { formatMs, formatRelativeTime, formatTokenCount, truncate } from "@/lib/format"
 import { useAlerts, useDelegateAlert, useOverview } from "@/lib/queries"
 import { severityTextClass } from "@/lib/severity"
 
@@ -30,6 +31,25 @@ const OUTCOME_TILES: Array<{ outcome: DelegationOutcome; label: string }> = [
   { outcome: "dispatch_failed", label: "Dispatch Failed" },
   { outcome: "unreported", label: "Unreported" },
 ]
+
+function UsageTiles({ usage }: { usage: RunUsage }) {
+  const { totalTokens, avgTokensPerRun, tokensIncomplete, avgRunTimeMs } = usage
+  return (
+    <>
+      <div className="mb-6 flex flex-wrap rounded-xl border">
+        <StatTile label="Runs" value={usage.runs} />
+        <StatTile label="Total Run Time" value={avgRunTimeMs == null ? "—" : formatMs(usage.totalRunTimeMs)} />
+        <StatTile label="Avg Run Time" value={avgRunTimeMs == null ? "—" : formatMs(avgRunTimeMs)} />
+      </div>
+      <div className="mb-6 flex flex-wrap rounded-xl border">
+        <StatTile label="Total Tokens" value={formatTokenCount(totalTokens, tokensIncomplete)} />
+        <StatTile label="Input Tokens" value={formatTokenCount(usage.inputTokens, tokensIncomplete)} />
+        <StatTile label="Output Tokens" value={formatTokenCount(usage.outputTokens, tokensIncomplete)} />
+        <StatTile label="Avg Tokens / Run" value={formatTokenCount(avgTokensPerRun, tokensIncomplete)} />
+      </div>
+    </>
+  )
+}
 
 function AwaitingInputPanel({ count }: { count: number }) {
   if (count === 0) return null
@@ -173,6 +193,8 @@ export function OverviewPage() {
         </div>
       )}
 
+      {stats && <UsageTiles usage={stats.usage.total} />}
+
       <div className="mt-8 mb-4 flex items-center gap-2.5">
         <h2 className="m-0 text-lg font-semibold">Active Alerts</h2>
         <span className="rounded-full bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">{alerts.length}</span>
@@ -194,6 +216,17 @@ export function OverviewPage() {
             <AlertCard key={alert.id} alert={alert} onForwardKind={setForwardAlert} />
           ))}
         </div>
+      )}
+
+      {stats && stats.usage.byRule.length > 0 && (
+        <>
+          <h2 className="mt-8 mb-4 text-lg font-semibold">Usage by Rule</h2>
+          <UsageByRule rules={stats.usage.byRule} />
+          <p className="mt-2 text-xs text-muted-foreground">
+            All time. Run time leaves out waiting for input or for a free slot; averages cover finished runs.
+            {stats.usage.total.tokensIncomplete && " ≥ marks counts where the LLM gateway didn't report all usage."}
+          </p>
+        </>
       )}
 
       {forwardAlert && (
