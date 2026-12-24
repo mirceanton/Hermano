@@ -48,6 +48,12 @@ export async function until(condition: () => boolean): Promise<void> {
   }
 }
 
+/**
+ * How often the event loop has to go round after a step of time. The fakes run in this process, so requests
+ * to them only advance with it: counting its rounds gives them the same chance on a busy machine, which real time doesn't.
+ */
+const SETTLE_ROUNDS = 100;
+
 /** Lets time pass in small steps, with a moment after each for what it sets off, until the condition holds. Returns how much has passed. */
 export async function passTime(condition: () => boolean, stepMs = 500): Promise<number> {
   const start = Date.now();
@@ -56,7 +62,7 @@ export async function passTime(condition: () => boolean, stepMs = 500): Promise<
     if (performance.now() > giveUp) throw new Error(`still waiting for ${condition}`);
     vi.advanceTimersByTime(stepMs);
     const settled = performance.now() + 2;
-    while (performance.now() < settled) await new Promise((resolve) => setImmediate(resolve));
+    for (let round = 0; round < SETTLE_ROUNDS || performance.now() < settled; round++) await new Promise((resolve) => setImmediate(resolve));
   }
   return Date.now() - start;
 }
