@@ -5,6 +5,7 @@ import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
 import { cancelDelegationWithEffectiveConfig, dispatchWithEffectiveConfig } from "../../delegate/delegate.js";
 import { AlertNotFoundError, DelegationInFlightError, markManualDelegation, NoCancellableDelegationError } from "../../delegate/queries.js";
+import { defaultProfileName } from "../../profiles/config.js";
 
 export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: Config): void {
   app.get<{ Querystring: { status?: string; page?: string } }>("/api/alerts", async (request): Promise<Paginated<AlertListItem>> => {
@@ -43,7 +44,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
     }
 
     try {
-      const delegatedAlert = markManualDelegation(db, id, { yolo: request.body?.yolo === true });
+      const delegatedAlert = markManualDelegation(db, id, { yolo: request.body?.yolo === true, defaultProfile: defaultProfileName(config.profiles) });
       dispatchWithEffectiveConfig(db, config, [delegatedAlert]);
     } catch (err) {
       if (err instanceof AlertNotFoundError) {

@@ -4,7 +4,8 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FakeTokenEndpoint } from "../a2a/fake-token-endpoint.js";
 import { parseProfilesConfig } from "../profiles/config.js";
-import { listMcpTools, McpServerError } from "./client.js";
+import { connectMcpServer, listMcpTools, McpServerError } from "./client.js";
+import { withImpatientFetch } from "../lib/patient-fetch.test-helpers.js";
 import { FakeMcpServer, type FakeMcpServerOptions } from "./fake-server.js";
 
 const TOOLS: Tool[] = [
@@ -45,6 +46,18 @@ async function errorOf(promise: Promise<unknown>): Promise<McpServerError> {
   expect(error).toBeInstanceOf(McpServerError);
   return error as McpServerError;
 }
+
+describe("connectMcpServer", () => {
+  it("stops connecting when its signal aborts", async () => {
+    const server = await startMcp({ hang: true });
+    const config = parseProfilesConfig(`mcpServers:\n  k8s: { url: "${server.url}" }`, {});
+    const controller = new AbortController();
+    const connecting = connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact, signal: controller.signal });
+    await vi.waitFor(() => expect(server.requests).toHaveLength(1));
+    controller.abort(new Error("cancelled"));
+    await expect(connecting).rejects.toThrow("cancelled");
+  });
+});
 
 describe("listMcpTools", () => {
   it("lists tools without auth", async () => {
@@ -189,5 +202,127 @@ describe("listMcpTools", () => {
     const token = await errorOf(listTools(url, oauth(endpoint), { SECRET: "s3cret" }));
     expect(token.message).toContain("bad credentials: Bearer [redacted]");
     expect(token.cause).toBeUndefined();
+  });
+});
+
+describe("McpConnection", () => {
+  async function connect(onCall: FakeMcpServerOptions["onCall"], auth = "", env: Record<string, string> = {}) {
+    const server = await startMcp({ onCall });
+    const config = parseProfilesConfig(`mcpServers:\n  k8s: { url: "${server.url}", ${auth} }`, env);
+    const connection = await connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact });
+    running.push({ stop: () => connection.close() });
+    return { server, connection };
+  }
+  const signal = new AbortController().signal;
+
+  it("returns a result as text, naming content that isn't", async () => {
+    const { server, connection } = await connect((name) =>
+      name === "structured"
+        ? { content: [], structuredContent: { pods: 2 } }
+        : {
+            content: [
+              { type: "text", text: "two pods" },
+              { type: "image", data: "AAAA", mimeType: "image/png" },
+              { type: "resource", resource: { uri: "file:///a", text: "a file" } },
+              { type: "resource", resource: { uri: "file:///b", blob: "AAAA" } },
+              { type: "resource_link", uri: "file:///c", name: "c" },
+            ],
+          },
+    );
+
+    expect(await connection.callTool("mixed", { a: 1 }, signal)).toBe("two pods\n[image omitted: image/png]\na file\n[binary content omitted: file:///b]\n[resource: file:///c]");
+    expect(await connection.callTool("structured", {}, signal)).toBe('{"pods":2}');
+    expect(server.calls).toEqual([
+      { name: "mixed", args: { a: 1 } },
+      { name: "structured", args: {} },
+    ]);
+  });
+
+  it("removes access tokens and secrets from results and errors", async () => {
+    const endpoint = await startTokens();
+    const { connection } = await connect((name) => ({ content: [{ type: "text", text: "sent token-1 for s3cret" }], isError: name === "fail" }), oauth(endpoint), { SECRET: "s3cret" });
+
+    expect(await connection.callTool("env", {}, signal)).toBe("sent [redacted] for ${SECRET}");
+    expect((await errorOf(connection.callTool("fail", {}, signal))).message).toBe("sent [redacted] for ${SECRET}");
+  });
+
+  const cancelledDuring = async (connection: Awaited<ReturnType<typeof connect>>["connection"], waiting: () => void, tool = "pods_delete", controller = new AbortController()) => {
+    const call = connection.callTool(tool, {}, controller.signal);
+    await vi.waitFor(waiting, { interval: 1 });
+    controller.abort(new Error("cancelled"));
+    await expect(call).rejects.toThrow("cancelled");
+  };
+
+  it("never sends a call that is cancelled while waiting for an access token", async () => {
+    const endpoint = await startTokens();
+    endpoint.expiresIn = 0.001;
+    const { server, connection } = await connect(undefined, oauth(endpoint), { SECRET: "s3cret" });
+    endpoint.delayMs = 60;
+    const issued = endpoint.requests.length;
+
+    await cancelledDuring(connection, () => expect(endpoint.requests.length).toBeGreaterThan(issued));
+
+    await connection.close();
+    await vi.waitFor(() => expect(server.requests.at(-1)!.method).toBe("DELETE"));
+    expect(server.calls).toEqual([]);
+  });
+
+  it("never repeats a rejected call that is cancelled while waiting for a new access token", async () => {
+    const endpoint = await startTokens();
+    let valid = "Bearer token-1";
+    const server = await startMcp({ accept: (h) => h.authorization === valid });
+    const config = parseProfilesConfig(`mcpServers:\n  k8s: { url: "${server.url}", ${oauth(endpoint)} }`, { SECRET: "s3cret" });
+    const connection = await connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact });
+    valid = "Bearer token-2";
+    endpoint.delayMs = 60;
+
+    await cancelledDuring(connection, () => expect(endpoint.requests).toHaveLength(2));
+
+    await connection.close();
+    await vi.waitFor(() => expect(server.sessions.size).toBe(0));
+    expect(server.calls).toEqual([]);
+  });
+
+  it("isn't subject to fetch's own timeouts", async () => {
+    const { connection } = await connect(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return { content: [{ type: "text", text: "slow" }] };
+    });
+    await withImpatientFetch(async () => expect(await connection.callTool("slow", {}, signal)).toBe("slow"));
+  });
+
+  it("says that a call without a result in time may still have taken effect, and tells the server to stop", async () => {
+    let cancelled = false;
+    const { server, connection } = await connect((_name, _args, signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(((cancelled = true), { content: [] })))));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const failure = errorOf(connection.callTool("slow", {}, signal));
+      while (server.calls.length === 0) await new Promise((resolve) => setImmediate(resolve));
+      vi.advanceTimersByTime(5 * 60_000);
+      expect((await failure).message).toBe("no result within 5 minutes; the call may still have taken effect");
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => expect(cancelled).toBe(true));
+    expect(server.messages.at(-1)).toBe("notifications/cancelled");
+  });
+
+  it("only tells the server that a call is cancelled while it is running", async () => {
+    const { server, connection } = await connect((name) => (name === "slow" ? new Promise(() => {}) : { content: [] }));
+    const controller = new AbortController();
+    await connection.callTool("quick", {}, controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(server.messages.at(-1)).toBe("tools/call");
+
+    await cancelledDuring(connection, () => expect(server.calls).toHaveLength(2), "slow", controller);
+    await vi.waitFor(() => expect(server.messages.at(-1)).toBe("notifications/cancelled"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(server.messages.filter((method) => method === "notifications/cancelled")).toHaveLength(1);
+  });
+
+  it("reports a server that has gone away as a failed call", async () => {
+    const { server, connection } = await connect(undefined);
+    await server.stop();
+    expect((await errorOf(connection.callTool("pods_list", {}, signal))).message).toMatch(/ECONNREFUSED|ECONNRESET|other side closed/);
   });
 });

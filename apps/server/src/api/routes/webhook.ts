@@ -6,6 +6,7 @@ import type { DbClient } from "../../db/client.js";
 import { cancelAwaitingForResolvedAlerts, dispatchWithEffectiveConfig } from "../../delegate/delegate.js";
 import { processWebhook } from "../../ingest/ingest.js";
 import { webhookPayloadSchema } from "../../ingest/payload.js";
+import { defaultProfileName } from "../../profiles/config.js";
 import { notifyRecurrence, notifyUnmanagedFiring, notifyUnmanagedResolved } from "../../pushover/notify.js";
 
 function notifyAll(
@@ -37,7 +38,7 @@ export function registerWebhookRoute(app: FastifyInstance, db: DbClient, config:
       return;
     }
 
-    const result = processWebhook(db, parsed.data);
+    const result = processWebhook(db, parsed.data, defaultProfileName(config.profiles));
 
     if (result.newlyPending.length > 0) {
       // Fire-and-forget: dispatching to the agent is an HTTP call that

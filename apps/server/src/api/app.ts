@@ -35,7 +35,7 @@ export function buildApp(db: DbClient, config: Config): FastifyInstance {
   registerOverviewRoute(app, db);
   registerAlertRoutes(app, db, config);
   registerDelegationRoutes(app, db);
-  registerRuleRoutes(app, db);
+  registerRuleRoutes(app, db, config);
   registerAgentRoutes(app, db);
   registerProfileRoutes(app, config);
   registerSettingsRoutes(app, db, config);
