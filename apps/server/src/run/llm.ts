@@ -119,13 +119,14 @@ function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** The error codes that say a request exceeds the context window. Most gateways have none, and only explain it. */
+/** The error codes that say a request exceeds the context window. Some gateways only put them in the message, and most have none and just explain it. */
 const TOO_LONG_CODE = /context_length_exceeded|exceed_context_size|ContextWindowExceeded|request_too_large/i;
 const TOO_LONG_MESSAGE = new RegExp(
   [
     /maximum (context|prompt|input) length/,
     /exceeds? (the |your |this )?((model'?s?|available|maximum) )*context (length|window|size|limit)/,
     /context (length|window|size|limit) (is |was )?exceeded/,
+    /(longer|greater|larger) than (the |your |this )?((model'?s?|available|maximum) )*context (length|window|size|limit)/,
     /(prompt|input|conversation) is too long/,
     /(input|prompt) token count .*exceeds/,
     /tokens in the prompt cannot exceed/,
@@ -149,7 +150,7 @@ function isTooLong(error: unknown): boolean {
   if ([code, type].some((value) => TOO_LONG_CODE.test(String(value)))) return true;
   // The text of a server's own failure says too little: it may be about loading the model.
   if (statuses.some((status) => status >= 500) || [code, type, message].some((value) => OTHER_PROBLEM.test(String(value)))) return false;
-  return statuses.includes(413) || TOO_LONG_MESSAGE.test(String(message));
+  return statuses.includes(413) || [TOO_LONG_CODE, TOO_LONG_MESSAGE].some((pattern) => pattern.test(String(message)));
 }
 
 /** Response-only fields, which mean nothing (or are refused) in a request. */

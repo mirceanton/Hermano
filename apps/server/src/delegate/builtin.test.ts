@@ -1211,6 +1211,23 @@ describe("the context window", () => {
     expect(toolResults(llm.requests[6]!.body.messages)[3]).toMatch(/^4\./);
   });
 
+  it("tries the smallest possible request before giving up, however little is left out of it", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const mcp = await readServer(15_000);
+    for (const [last, outcome] of [[report(), "resolved"], [TOO_LONG, "failed"]] as const) {
+      const llm = await startLlm({ calls: [read(1)] }, TOO_LONG, last, TOO_LONG);
+      const { run } = setup(llm, { servers: { k8s: { url: mcp.url } }, profile: { systemPrompt: "Look. ".repeat(8_000) } });
+
+      expect((await run()).delegation.outcome).toBe(outcome);
+
+      expect(llm.requests).toHaveLength(3);
+      const [rejected, smallest] = llm.requests.slice(1).map(({ body }) => JSON.stringify(body).length);
+      expect(smallest).toBeLessThan(rejected!);
+      expect(smallest).toBeGreaterThan(rejected! * 0.75);
+    }
+    warn.mockRestore();
+  });
+
   it("ends the run as failed when the gateway finds the request too long whatever is left out", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const mcp = await readServer(30_000);

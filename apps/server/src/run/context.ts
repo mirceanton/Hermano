@@ -30,7 +30,7 @@ const BYTES_PER_TOKEN = 3;
 const RESERVED_FOR_OUTPUT = 8_000;
 /** How much of the space for the conversation is freed at a time. In smaller steps, nearly every turn would change the start of the request, which gateways can't cache then. */
 const FREED_AT_ONCE = 1 / 4;
-/** How large a request may be after one was rejected as too long, compared to that one. */
+/** How large a request should be at most after one was rejected as too long, compared to that one. */
 const AFTER_REJECTION = 3 / 4;
 
 const format = (count: number) => count.toLocaleString("en-US");
@@ -88,7 +88,8 @@ export function toMessages(run: RunState, tools: ChatCompletionTool[], rejectedT
   const reserved = Math.min(RESERVED_FOR_OUTPUT, Math.floor(run.contextLimit / 4));
   const turns = run.steps.filter((step) => step.kind === "turn");
   const missed = turns.map((turn) => turn.underestimatedTokens).filter((tokens) => tokens !== null).at(-1) ?? 0;
-  const available = Math.min(run.contextLimit - reserved - missed, Math.floor(rejectedTokens * AFTER_REJECTION));
+  const limit = run.contextLimit - reserved - missed;
+  const available = Math.min(limit, Math.floor(rejectedTokens * AFTER_REJECTION));
   const replaceable = turns.filter((turn) => turn.calls.length > 0).map((turn) => turn.calls.filter((call) => !isIrreplaceable(call)));
   const latest = replaceable.pop() ?? [];
 
@@ -121,7 +122,8 @@ export function toMessages(run: RunState, tools: ChatCompletionTool[], rejectedT
   }
 
   const estimatedTokens = toTokens(size);
-  if (estimatedTokens > available) {
+  // After a rejection, the smallest request possible is worth a try even if it is hardly smaller.
+  if (estimatedTokens > limit || estimatedTokens >= rejectedTokens) {
     return {
       tooLong: `the conversation doesn't fit the model's context window, even without its older tool results and with the latest ones shortened: it takes about ${format(estimatedTokens + missed)} tokens, plus ${format(reserved)} reserved for the response, and the profile's contextLimit is ${format(run.contextLimit)}`,
     };
