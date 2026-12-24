@@ -82,6 +82,59 @@ export interface AgentUpdateInput {
   isDefault?: true;
 }
 
+/** Whether the agent may call a tool on its own, only after a human approves, or not at all. */
+export type ToolPolicy = "allow" | "ask" | "deny";
+
+/** How Hermano authenticates against an MCP server. The credentials themselves are never returned. */
+export type McpAuthType = "none" | "bearer" | "headers" | "oauth";
+
+/** An MCP server a profile uses, with the profile's exceptions to its default policy. */
+export interface ProfileMcpServer {
+  name: string;
+  /** Per-tool exceptions exactly as configured, so one naming a tool the server doesn't have can be spotted. */
+  toolPolicies: Record<string, ToolPolicy>;
+}
+
+/** A profile from the config file: read-only, and fixed until the next restart. */
+export interface Profile {
+  name: string;
+  isDefault: boolean;
+  /** Name of the LLM connection it uses. */
+  llm: string;
+  model: string;
+  systemPrompt: string;
+  defaultPolicy: ToolPolicy;
+  mcpServers: ProfileMcpServer[];
+}
+
+/** An MCP server from the config file. Its live state is fetched separately, per server. */
+export interface McpServerSummary {
+  name: string;
+  /** As written in the config file: variable references aren't resolved, and any query string is left out. */
+  url: string;
+  authType: McpAuthType;
+}
+
+/** What the config file (HERMANO_CONFIG_FILE) defines. */
+export interface ProfilesResponse {
+  /** Whether HERMANO_CONFIG_FILE is set at all. */
+  configured: boolean;
+  profiles: Profile[];
+  mcpServers: McpServerSummary[];
+}
+
+export interface McpToolSummary {
+  name: string;
+  description: string;
+  /** The server's own read-only hint: informational, it never affects the policy. */
+  readOnly: boolean;
+  /** The policy that applies to the tool in each profile using the server, by profile name. */
+  policies: Record<string, ToolPolicy>;
+}
+
+/** Whether an MCP server can be reached right now, and the tools it offers. */
+export type McpServerStatus = { status: "reachable"; tools: McpToolSummary[] } | { status: "unreachable"; error: string };
+
 export interface AlertTrigger {
   id: number;
   alertId: number;

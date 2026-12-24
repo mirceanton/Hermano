@@ -10,9 +10,11 @@ import type {
   DelegationLogEntry,
   DelegationRule,
   LabelMap,
+  McpServerStatus,
   MessageTemplatePreview,
   OverviewStats,
   Paginated,
+  ProfilesResponse,
   SettingsResponse,
   SettingsUpdateInput,
   TemplateVariable,
@@ -158,6 +160,15 @@ export function updateAgent(id: number, patch: AgentUpdateInput): Promise<Agent>
 
 export function deleteAgent(id: number): Promise<void> {
   return request<void>(`/api/agents/${id}`, { method: "DELETE" })
+}
+
+export function fetchProfiles(): Promise<ProfilesResponse> {
+  return request<ProfilesResponse>("/api/profiles")
+}
+
+/** Connects to an MCP server and lists its tools, which can take a while when it's unreachable. */
+export function fetchMcpServerStatus(name: string): Promise<McpServerStatus> {
+  return request<McpServerStatus>(`/api/mcp-servers/${encodeURIComponent(name)}/status`)
 }
 
 export function fetchAuthMe(): Promise<AuthMe> {

@@ -13,7 +13,9 @@ import {
   fetchAuthMe,
   fetchDelegationConversation,
   fetchDelegations,
+  fetchMcpServerStatus,
   fetchOverview,
+  fetchProfiles,
   fetchAgents,
   fetchRules,
   fetchSettings,
@@ -45,6 +47,23 @@ export function useLogout() {
     onSuccess: () => {
       window.location.href = "/auth/login"
     },
+  })
+}
+
+/** The config file is only read at startup, so there's nothing to poll for. */
+export function useProfiles() {
+  return useQuery({
+    queryKey: ["profiles"],
+    queryFn: fetchProfiles,
+  })
+}
+
+/** An MCP server's live status. Not polled: every fetch opens a new session on the server. */
+export function useMcpServerStatus(name: string) {
+  return useQuery({
+    queryKey: ["mcp-servers", name],
+    queryFn: () => fetchMcpServerStatus(name),
+    refetchOnWindowFocus: false,
   })
 }
 

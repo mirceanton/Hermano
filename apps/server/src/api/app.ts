@@ -10,6 +10,7 @@ import { registerDelegationRoutes } from "./routes/delegations.js";
 import { registerMcpRoute } from "./routes/mcp.js";
 import { registerMessageTemplateRoutes } from "./routes/message-template.js";
 import { registerOverviewRoute } from "./routes/overview.js";
+import { registerProfileRoutes } from "./routes/profiles.js";
 import { registerAgentRoutes } from "./routes/agents.js";
 import { registerRuleRoutes } from "./routes/rules.js";
 import { registerSettingsRoutes } from "./routes/settings.js";
@@ -36,6 +37,7 @@ export function buildApp(db: DbClient, config: Config): FastifyInstance {
   registerDelegationRoutes(app, db);
   registerRuleRoutes(app, db);
   registerAgentRoutes(app, db);
+  registerProfileRoutes(app, config);
   registerSettingsRoutes(app, db, config);
   registerMessageTemplateRoutes(app, db, config);
 

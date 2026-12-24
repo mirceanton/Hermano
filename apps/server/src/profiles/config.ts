@@ -1,0 +1,257 @@
+import { readFileSync } from "node:fs";
+import { LineCounter, parseDocument } from "yaml";
+import { z } from "zod";
+import type { ToolPolicy } from "@hermano/shared";
+import type { OAuthClientCredentials } from "../a2a/oauth.js";
+
+/** An OpenAI-compatible LLM endpoint. */
+export interface LlmConfig {
+  name: string;
+  baseUrl: string;
+  apiKey: string | undefined;
+}
+
+export type McpServerAuth =
+  | { type: "none" }
+  | { type: "bearer"; token: string }
+  | { type: "headers"; headers: Record<string, string> }
+  | { type: "oauth"; credentials: OAuthClientCredentials };
+
+/** An MCP server reached over Streamable HTTP. */
+export interface McpServerConfig {
+  name: string;
+  url: string;
+  /** The URL as written in the file, without its query: safe to show, as references aren't resolved. */
+  displayUrl: string;
+  auth: McpServerAuth;
+}
+
+export interface ProfileConfig {
+  name: string;
+  isDefault: boolean;
+  /** Name of an entry in ProfilesConfig.llms. */
+  llm: string;
+  model: string;
+  systemPrompt: string;
+  defaultPolicy: ToolPolicy;
+  /** The MCP servers it uses, by name, each with the per-tool exceptions to defaultPolicy. */
+  mcpServers: Map<string, Record<string, ToolPolicy>>;
+}
+
+/** The parsed config file. Holds secrets: never log it or return it from the API. */
+export interface ProfilesConfig {
+  llms: Map<string, LlmConfig>;
+  mcpServers: Map<string, McpServerConfig>;
+  profiles: Map<string, ProfileConfig>;
+  /** Replaces every secret (and every other value taken from the environment) in a text that came from elsewhere, e.g. an error message. */
+  redact: (text: string) => string;
+}
+
+const policySchema = z.enum(["allow", "ask", "deny"]);
+const text = z.string().trim().min(1, "must not be empty");
+const httpUrl = z
+  .string()
+  .trim()
+  .superRefine((value, ctx) => {
+    const url = URL.canParse(value) ? new URL(value) : null;
+    if (!url || !/^https?:$/.test(url.protocol)) ctx.addIssue({ code: "custom", message: "must be an http(s) URL" });
+    else if (url.username || url.password) ctx.addIssue({ code: "custom", message: "must not contain credentials" });
+  });
+// Checked here because fetch's own error for an invalid header value quotes the value.
+const headerValue = z.string().min(1, "must not be empty").regex(/^[\t\x20-\x7e\x80-\xff]*$/, "contains characters that can't be sent in an HTTP header");
+const headerName = z.string().regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/, "not a valid header name");
+
+/** A mapping by name. An empty section (`profiles:` with nothing under it) is null in YAML, and means none. */
+function named<T extends z.ZodType>(entry: T) {
+  return z.record(text, entry).nullish().transform((v) => v ?? {});
+}
+
+const fileSchema = z.strictObject({
+  llms: named(z.strictObject({ baseUrl: httpUrl, apiKey: headerValue.optional() })),
+  mcpServers: named(
+    z
+      .strictObject({
+        url: httpUrl,
+        bearerToken: headerValue.optional(),
+        headers: z
+          .record(headerName, headerValue)
+          .refine((v) => Object.keys(v).length > 0, "add at least one header")
+          .optional(),
+        oauth: z
+          .strictObject({ tokenUrl: httpUrl, clientId: text, clientSecret: text, scope: text.optional(), audience: text.optional() })
+          .optional(),
+      })
+      .refine((v) => [v.bearerToken, v.headers, v.oauth].filter((auth) => auth !== undefined).length <= 1, "only one of bearerToken, headers and oauth can be set"),
+  ),
+  profiles: named(
+    z.strictObject({
+      default: z.boolean().default(false),
+      llm: text,
+      model: text,
+      systemPrompt: text,
+      defaultPolicy: policySchema.default("ask"),
+      mcpServers: named(
+        z
+          .strictObject({ tools: named(policySchema) })
+          .nullable()
+          .transform((v) => v?.tools ?? {}),
+      ),
+    }),
+  ),
+});
+
+/**
+ * A `${NAME}` reference is swapped for a marker of the same length before the YAML is
+ * parsed and resolved only afterwards. Unquoted braces would otherwise end a value inside
+ * `{ ... }`, and a variable's value can never be mistaken for YAML.
+ */
+const REFERENCE = /\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g;
+const MARKER = /\uE000\uE000([A-Za-z_][A-Za-z0-9_]*)\uE001/g;
+const markReferences = (yaml: string) => yaml.replace(REFERENCE, "\uE000\uE000$1\uE001");
+const unmarkReferences = (value: string) => value.replace(MARKER, "${$1}");
+
+type Path = (string | number)[];
+
+/** Rebuilds a parsed YAML tree with every string value and key replaced by `onString`'s result (which gets no path for keys). */
+function mapStrings(node: unknown, onString: (value: string, path: Path | null) => string, path: Path = []): unknown {
+  if (typeof node === "string") return onString(node, path);
+  if (Array.isArray(node)) return node.map((item, i) => mapStrings(item, onString, [...path, i]));
+  if (node && typeof node === "object") {
+    return Object.fromEntries(
+      Object.entries(node).map(([rawKey, value]) => {
+        const key = onString(rawKey, null);
+        return [key, mapStrings(value, onString, [...path, key])];
+      }),
+    );
+  }
+  return node;
+}
+
+/** The prompt is shown in the UI and sent to the LLM, and may well contain shell syntax: it is never a place for references. */
+const isSystemPrompt = (path: Path) => path.length === 3 && path[0] === "profiles" && path[2] === "systemPrompt";
+
+function fail(problems: string[]): never {
+  throw new Error(problems.map((problem) => `  - ${problem}`).join("\n"));
+}
+
+function parseYaml(yaml: string): unknown {
+  const lineCounter = new LineCounter();
+  // Pretty errors quote the offending line, which might hold a secret.
+  const doc = parseDocument(markReferences(yaml), { lineCounter, prettyErrors: false });
+  if (doc.errors.length > 0) {
+    fail(doc.errors.map((err) => `invalid YAML: ${unmarkReferences(err.message)} (line ${lineCounter.linePos(err.pos[0]).line})`));
+  }
+  try {
+    return doc.toJS() ?? {};
+  } catch (err) {
+    return fail([`invalid YAML: ${err instanceof Error ? err.message : String(err)}`]);
+  }
+}
+
+function describeIssue(issue: z.core.$ZodIssue): string {
+  const where = issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+  if (issue.code === "unrecognized_keys") return `${where}unknown key ${issue.keys.map((key) => `"${key}"`).join(", ")}`;
+  if (issue.code === "invalid_key") return `${where}${issue.issues.map((i) => i.message).join(", ")}`;
+  return `${where}${issue.message}`;
+}
+
+function createRedactor(replacements: Map<string, string>): (text: string) => string {
+  if (replacements.size === 0) return (value) => value;
+  // Longest first, so a secret that contains another one is replaced as a whole.
+  const pattern = new RegExp(
+    [...replacements.keys()]
+      .sort((a, b) => b.length - a.length)
+      .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+      .join("|"),
+    "g",
+  );
+  return (value) => value.replace(pattern, (match) => replacements.get(match)!);
+}
+
+/** Parses and validates the config file's content. Throws an Error listing every problem found, which never quotes a secret. */
+export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): ProfilesConfig {
+  const tree = parseYaml(yaml);
+
+  const problems: string[] = [];
+  const references = new Map<string, string>();
+  const resolved = mapStrings(tree, (value, path) => {
+    if (!path || isSystemPrompt(path)) return unmarkReferences(value);
+    if (value.includes("${")) problems.push(`${path.join(".")}: only plain \${NAME} variable references are supported`);
+    return value.replace(MARKER, (_marker, name: string) => {
+      // Trimmed because secrets mounted from files often end in a newline.
+      const variable = env[name]?.trim();
+      if (!variable) {
+        problems.push(`${path.join(".")}: environment variable ${name} is not set`);
+        return "";
+      }
+      references.set(variable, `\${${name}}`);
+      return variable;
+    });
+  });
+  if (problems.length > 0) fail(problems);
+
+  const result = fileSchema.safeParse(resolved);
+  if (!result.success) fail(result.error.issues.map(describeIssue));
+  const { llms, mcpServers, profiles } = result.data;
+
+  for (const [name, profile] of Object.entries(profiles)) {
+    if (!Object.hasOwn(llms, profile.llm)) problems.push(`profiles.${name}.llm: no LLM named "${profile.llm}" is defined under llms`);
+    for (const server of Object.keys(profile.mcpServers)) {
+      if (!Object.hasOwn(mcpServers, server)) problems.push(`profiles.${name}.mcpServers: no MCP server named "${server}" is defined under mcpServers`);
+    }
+  }
+  const defaults = Object.keys(profiles).filter((name) => profiles[name]!.default);
+  if (Object.keys(profiles).length > 0 && defaults.length !== 1) {
+    problems.push(`profiles: exactly one profile must have default: true, found ${defaults.length === 0 ? "none" : defaults.join(", ")}`);
+  }
+  if (problems.length > 0) fail(problems);
+
+  // Secrets written into the file directly are redacted too; a referenced one keeps its more telling replacement.
+  const secrets = [
+    ...Object.values(llms).map((llm) => llm.apiKey),
+    ...Object.values(mcpServers).flatMap((s) => [s.bearerToken, s.oauth?.clientSecret, ...Object.values(s.headers ?? {})]),
+  ].filter((secret) => secret !== undefined);
+  const redact = createRedactor(new Map([...secrets.map((secret) => [secret, "[redacted]"] as const), ...references]));
+
+  const rawServers = mapStrings(tree, unmarkReferences) as { mcpServers: Record<string, { url: string }> };
+  const byName = <T, U>(entries: Record<string, T>, build: (entry: T, name: string) => U) =>
+    new Map(Object.entries(entries).map(([name, entry]) => [name, build(entry, name)]));
+
+  return {
+    llms: byName(llms, (llm, name) => ({ name, baseUrl: llm.baseUrl, apiKey: llm.apiKey })),
+    mcpServers: byName(mcpServers, ({ url, bearerToken, headers, oauth }, name) => ({
+      name,
+      url,
+      displayUrl: rawServers.mcpServers[name]!.url.trim().replace(/[?#].*$/, ""),
+      auth: bearerToken
+        ? { type: "bearer", token: bearerToken }
+        : headers
+          ? { type: "headers", headers }
+          : oauth
+            ? { type: "oauth", credentials: oauth }
+            : { type: "none" },
+    })),
+    profiles: byName(profiles, ({ default: isDefault, mcpServers: servers, ...profile }, name) => ({
+      name,
+      isDefault,
+      ...profile,
+      mcpServers: new Map(Object.entries(servers)),
+    })),
+    redact,
+  };
+}
+
+/** Reads the file HERMANO_CONFIG_FILE points to. Any problem with it is thrown, to stop startup. */
+export function loadProfilesConfig(path: string, env: NodeJS.ProcessEnv): ProfilesConfig {
+  let yaml: string;
+  try {
+    yaml = readFileSync(path, "utf8");
+  } catch (err) {
+    throw new Error(`Invalid HERMANO_CONFIG_FILE: cannot read ${path} (${(err as NodeJS.ErrnoException).code ?? "unknown error"})`);
+  }
+  try {
+    return parseProfilesConfig(yaml, env);
+  } catch (err) {
+    throw new Error(`Invalid configuration file ${path}:\n${(err as Error).message}`);
+  }
+}

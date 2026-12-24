@@ -18,6 +18,10 @@ services:
       # HERMANO_AGENT_URL: http://agent.ai.svc.cluster.local:8080/.well-known/agent-card.json
       # HERMANO_AGENT_TOKEN: changeme
 
+      # LLM connections, MCP servers and profiles, shown on the Profiles page
+      # (mount the file too, e.g. ./hermano.yaml:/config/hermano.yaml:ro).
+      # HERMANO_CONFIG_FILE: /config/hermano.yaml
+
       # Bearer token agents present to Hermano's MCP server at /mcp to report
       # outcomes (report_outcome). Also settable on the Settings page.
       # HERMANO_MCP_TOKEN: changeme

@@ -1,0 +1,68 @@
+import { randomUUID } from "node:crypto";
+import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { Server as SdkServer } from "@modelcontextprotocol/sdk/server/index.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+
+export interface FakeMcpServerOptions {
+  tools?: Tool[];
+  /** How many tools one tools/list page holds; all of them by default. */
+  pageSize?: number;
+  /** Requests this rejects get a 401 with `rejection` as the body. */
+  accept?: (headers: IncomingHttpHeaders) => boolean;
+  rejection?: (headers: IncomingHttpHeaders) => string;
+  /** Accept connections but never answer. */
+  hang?: boolean;
+}
+
+/** A Streamable HTTP MCP server with sessions that lists the given tools and records the requests it got. */
+export class FakeMcpServer {
+  readonly requests: { method: string; headers: IncomingHttpHeaders }[] = [];
+  /** Sessions started and not terminated by the client since. */
+  readonly sessions = new Map<string, StreamableHTTPServerTransport>();
+  private server: Server | undefined;
+  url = "";
+
+  constructor(private readonly options: FakeMcpServerOptions = {}) {}
+
+  async start(): Promise<this> {
+    this.server = createServer(async (req, res) => {
+      this.requests.push({ method: req.method ?? "", headers: req.headers });
+      if (this.options.hang) return;
+      if (this.options.accept && !this.options.accept(req.headers)) {
+        res.writeHead(401).end(this.options.rejection?.(req.headers) ?? "unauthorized");
+        return;
+      }
+      const transport = this.sessions.get(String(req.headers["mcp-session-id"])) ?? (await this.openSession());
+      await transport.handleRequest(req, res);
+    });
+    await new Promise<void>((resolve) => this.server!.listen(0, "127.0.0.1", resolve));
+    this.url = `http://127.0.0.1:${(this.server.address() as AddressInfo).port}/mcp`;
+    return this;
+  }
+
+  async stop(): Promise<void> {
+    this.server?.closeAllConnections();
+    await new Promise((resolve) => this.server?.close(resolve));
+  }
+
+  private async openSession(): Promise<StreamableHTTPServerTransport> {
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: randomUUID,
+      onsessioninitialized: (id) => void this.sessions.set(id, transport),
+      onsessionclosed: (id) => void this.sessions.delete(id),
+    });
+    const { tools, pageSize } = this.options;
+    const server = new SdkServer({ name: "fake", version: "1.0.0" }, { capabilities: tools ? { tools: {} } : {} });
+    if (tools) {
+      server.setRequestHandler(ListToolsRequestSchema, (request) => {
+        const start = Number(request.params?.cursor ?? 0);
+        const end = start + (pageSize ?? tools.length);
+        return { tools: tools.slice(start, end), ...(end < tools.length && { nextCursor: String(end) }) };
+      });
+    }
+    await server.connect(transport);
+    return transport;
+  }
+}
