@@ -47,7 +47,12 @@ export function formatDuration(delegatedAt: number | null, dispatchedAt: number 
   const start = dispatchedAt ?? delegatedAt
   if (start == null) return ""
 
-  let totalSeconds = Math.round(Math.max(0, completedAt - start) / 1000)
+  return formatMs(completedAt - start)
+}
+
+/** A length of time, e.g. "1h 2m 3s". */
+export function formatMs(ms: number): string {
+  let totalSeconds = Math.round(Math.max(0, ms) / 1000)
   const hours = Math.floor(totalSeconds / 3600)
   totalSeconds -= hours * 3600
   const minutes = Math.floor(totalSeconds / 60)
@@ -78,4 +83,11 @@ export function formatTokens({ inputTokens, outputTokens, totalTokens, tokensInc
   const count = (tokens: number | null) => (tokens == null ? "unknown" : `${tokensIncomplete ? "at least " : ""}${tokens.toLocaleString()}`)
   const counts = `${count(inputTokens)} input · ${count(outputTokens)} output · ${count(totalTokens)} total`
   return tokensIncomplete ? `${counts}: the LLM gateway didn't report all of them` : counts
+}
+
+/** A token count short enough for a tile or table cell, e.g. "1.2M". "—" when unknown; "≥" when some usage wasn't reported. */
+export function formatTokenCount(tokens: number | null, incomplete = false): string {
+  if (tokens == null) return "—"
+  const short = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 }).format(tokens)
+  return incomplete ? `≥${short}` : short
 }

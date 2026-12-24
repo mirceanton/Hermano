@@ -336,7 +336,40 @@ export interface DelegationOutcomeStats {
   awaitingInput: number;
 }
 
+/** Tokens and run time of a set of runs. Run time is what the agent worked, without waits for a person or a slot. */
+export interface RunUsage {
+  /** Runs that were started, finished or not. */
+  runs: number;
+  /** Null when no run reported any. */
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  /** Over the finished runs; null if none of them reported tokens. */
+  avgTokensPerRun: number | null;
+  /** Whether the usage of some run is (partly) unknown, so that the token counts are too low. */
+  tokensIncomplete: boolean;
+  /** The same for the finished runs alone, so that the average is too low. */
+  avgTokensIncomplete: boolean;
+  /** Of finished runs, except those ended by an upgrade of Hermano, whose run time is unknown. */
+  totalRunTimeMs: number;
+  /** Null while no run has finished. */
+  avgRunTimeMs: number | null;
+}
+
+export interface RuleUsage extends RunUsage {
+  /** Identifies the rule, also once it is renamed or deleted. */
+  key: string;
+  /** "manual" for manual delegations. */
+  ruleName: string;
+}
+
+export interface UsageStats {
+  total: RunUsage;
+  byRule: RuleUsage[];
+}
+
 export interface OverviewStats extends DelegationOutcomeStats {
+  usage: UsageStats;
   openAlerts: number;
   totalResolved: number;
   activeRules: number;
