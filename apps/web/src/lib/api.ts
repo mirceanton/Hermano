@@ -111,6 +111,7 @@ export function createRule(input: {
   matchers: LabelMap
   enabled: boolean
   agentId: number | null
+  profile: string | null
   messageTemplate: string | null
   yolo: boolean
   dispatchTimeoutMs: number | null
@@ -125,7 +126,7 @@ export function createRule(input: {
 
 export function updateRule(
   id: number,
-  patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null }>,
+  patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null }>,
 ): Promise<DelegationRule> {
   return request<DelegationRule>(`/api/rules/${id}`, {
     method: "PATCH",

@@ -92,7 +92,9 @@ export function AlertDetailPage() {
   const canDelegate = alert.resolvedAt == null
   const latest = alert.latestDelegation
   const awaitingInput = latest?.state === "awaiting_input"
-  const inFlight = latest?.state === "running" || awaitingInput
+  // A built-in run can already be cancelled while it connects to its MCP servers; an A2A agent has no task to cancel yet.
+  const connecting = alert.delegations.some((d) => d.id === latest?.id && d.state === "pending" && d.rule.profile != null)
+  const inFlight = latest?.state === "running" || awaitingInput || connecting
 
   return (
     <div>

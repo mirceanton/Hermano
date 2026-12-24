@@ -178,12 +178,12 @@ export function syncEnvAgent(db: DbClient, env: EnvAgentConfig | null): void {
  * A startup warning when delegation rules exist but there is no default agent
  * to send their alerts to (e.g. rules carried over from before A2A agents
  * replaced Hermes profiles, whose migration drops every rule's agent). Null
- * when all is well. Rules pinned to a specific agent still work, so only a
- * rule without an agent counts.
+ * when all is well. Rules pinned to a specific agent or a profile still work, so only a
+ * rule with neither counts, and only while there is no default profile to handle it.
  */
-export function rulesWithoutAgentWarning(db: DbClient): string | null {
-  if (getDefaultAgent(db)) return null;
-  const orphaned = db.select({ name: delegationRules.name }).from(delegationRules).where(isNull(delegationRules.agentId)).all();
+export function rulesWithoutAgentWarning(db: DbClient, defaultProfile: string | null = null): string | null {
+  if (defaultProfile != null || getDefaultAgent(db)) return null;
+  const orphaned = db.select({ name: delegationRules.name }).from(delegationRules).where(and(isNull(delegationRules.agentId), isNull(delegationRules.profile))).all();
   if (orphaned.length === 0) return null;
   const names = orphaned.map((rule) => `"${rule.name}"`).join(", ");
   return `${orphaned.length} delegation rule(s) (${names}) have no agent and no default agent is configured, so matching alerts will fail to dispatch — add an agent on the Settings page or set HERMANO_AGENT_URL`;
