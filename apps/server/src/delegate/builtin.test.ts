@@ -1087,6 +1087,18 @@ describe("an LLM gateway with a temporary problem", () => {
     ]);
   });
 
+  it("is asked ever less often even if it says that it can be asked again at once", async () => {
+    stopTime();
+    const llm = await startLlm(...Array.from({ length: 100 }, () => busy({ "retry-after": "0" })));
+    const s = setup(llm);
+    s.addRule({ dispatchTimeoutMs: 60_000 });
+    const alertId = await s.fire();
+    await passTime(() => s.latest(alertId).state === "finished", 200);
+    // After 1, 2, 4, 8, 16 and 32 seconds, or as little as half that.
+    expect(llm.requests.length).toBeGreaterThanOrEqual(6);
+    expect(llm.requests.length).toBeLessThanOrEqual(8);
+  });
+
   it("makes the run time out, naming the last error, when it lasts", async () => {
     stopTime();
     const llm = await startLlm(...Array.from({ length: 100 }, () => busy()));

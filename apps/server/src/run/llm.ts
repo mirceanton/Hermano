@@ -98,11 +98,15 @@ export class LlmClient {
       signal.throwIfAborted();
       throw this.error(describeError(err), err);
     }
-    const raw = response?.choices?.[0]?.message;
-    if (!raw) {
-      // Some gateways report an upstream failure in the body of a 200.
-      const reported = (response as { error?: { message?: unknown } } | undefined)?.error;
-      throw this.error(typeof reported?.message === "string" ? reported.message : "the response contains no message", reported);
+    const choice = response?.choices?.[0];
+    const raw = choice?.message;
+    // Some gateways report an upstream failure in the body of a 200, or in place of the rest of a turn.
+    const failure = (choice as { error?: unknown } | undefined)?.error || (!raw && (response as { error?: unknown } | undefined)?.error);
+    if (failure || !raw) {
+      // Only a text may as well be a code.
+      const reported = typeof failure === "string" ? { message: failure, code: failure } : failure;
+      const message = isObject(reported) ? (typeof reported.message === "string" ? reported.message : JSON.stringify(reported)) : "the response contains no message";
+      throw this.error(message, reported);
     }
     const offered = new Set(request.tools.map((tool) => (tool.type === "function" ? tool.function.name : "")));
     return { ...toTurn(raw, this.redact, offered), usage: toUsage(response.usage) };
@@ -171,7 +175,7 @@ function isTooLong(error: unknown): boolean {
 const QUOTA_EXHAUSTED = /insufficient_quota|billing_|budget_exceeded|payment_required/i;
 /** A single request over the limit per minute: it won't fit in any other minute either. */
 const EXCEEDS_RATE_LIMIT = /request too large/i;
-const TRANSIENT = /rate_limit|overloaded|server_error|unavailable/i;
+const TRANSIENT = /rate.?limit|overloaded|server.?error|unavailable/i;
 
 /** Whether an error, thrown or in the body of a response, is one that can pass by itself. */
 function isRetryable(error: unknown): boolean {
@@ -196,6 +200,9 @@ function isConnectionProblem(error: unknown): boolean {
   return error instanceof TypeError && error.cause instanceof Error;
 }
 
+/** The dates HTTP allows, apart from one long obsolete format. Date.parse() takes nearly anything for a date. */
+const HTTP_DATE = /^(Mon|Tue|Wed|Thu|Fri|Sat|Sun)[a-z]*, \d{2}[ -][A-Z][a-z]{2}[ -]\d{2,4} \d{2}:\d{2}:\d{2} GMT$/;
+
 /** What a gateway's headers say about when to try again: a number of seconds or a date, or OpenAI's variant in milliseconds. */
 function retryAfterMs(headers: Headers | undefined): number | null {
   const millis = headers?.get("retry-after-ms")?.trim();
@@ -203,7 +210,7 @@ function retryAfterMs(headers: Headers | undefined): number | null {
   const value = headers?.get("retry-after")?.trim();
   if (!value) return null;
   if (/^\d+(\.\d+)?$/.test(value)) return Number(value) * 1000;
-  const at = Date.parse(value);
+  const at = HTTP_DATE.test(value) ? Date.parse(value) : NaN;
   return Number.isNaN(at) ? null : Math.max(at - Date.now(), 0);
 }
 

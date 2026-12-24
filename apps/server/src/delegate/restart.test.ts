@@ -623,6 +623,18 @@ describe("a run whose MCP servers are slow to come back after a restart", () => 
     expect(tools(llm)).toEqual(["report_outcome", "ask_user", "k8s__list"]);
   });
 
+  it("isn't held up beyond that minute by one that accepts connections but never answers", async () => {
+    const { k8s, grafana, llm, start } = await interrupted();
+    await k8s.start();
+    const silent = await startMcp({ hang: true });
+    const app = start({ servers: { k8s: { url: k8s.url }, grafana: { url: silent.url } } });
+
+    expect(await passTime(() => llm.requests.length === 3)).toBeLessThanOrEqual(62_000);
+    await passTime(() => !!outcome(app));
+    expect(status(app)).toEqual(["grafana"]);
+    expect(grafana.calls).toEqual([]);
+  });
+
   it("doesn't wait for one that it was already doing without", async () => {
     const { k8s, llm, start } = await interrupted();
     await k8s.start();
@@ -675,6 +687,22 @@ describe("a run whose MCP servers are slow to come back after a restart", () => 
     await back.start();
     await passTime(() => !!outcome(app));
     expect(outcome(app)).toBe("resolved");
+  });
+
+  it("says when the gateway answers again after an outage that began before the restart", async () => {
+    const down: ScriptedTurn = { failure: { status: 503, body: { error: { message: "down" } }, headers: { "retry-after": "600" } } };
+    const llm = await startLlm(down, report());
+    const { first, start, kill } = restartable(llm);
+    first.addRule();
+    const alertId = await first.fire();
+    const texts = async (app: App) => partsOf((await app.conversation(alertId)).filter((entry) => entry.kind === "note"), "text").map((part) => part.type === "text" && part.text);
+    await vi.waitFor(async () => expect(await texts(first)).toHaveLength(1));
+    first.db.$client.prepare("UPDATE delegation_entries SET at = at - 300000 WHERE kind = 'note'").run();
+    kill();
+
+    const app = start();
+    expect((await app.finished(alertId)).outcome).toBe("resolved");
+    expect(await texts(app)).toEqual([expect.stringMatching(/^The agent is waiting/), "The LLM gateway answered again after 5 minutes."]);
   });
 
   it("times out as timed_out naming the LLM's last error when it is the gateway that isn't back", async () => {

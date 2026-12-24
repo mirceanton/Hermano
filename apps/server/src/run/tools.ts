@@ -104,7 +104,7 @@ export class RunTools {
   private async connectAll({ patient, missing = [], onWaiting }: ConnectOptions): Promise<void> {
     const since = Date.now();
     for (let attempt = 1; ; attempt++) {
-      await Promise.all(this.servers.filter((server) => !server.connection).map((server) => this.connectTo(server)));
+      await this.connectToMissing(patient ? since + STRAGGLER_GRACE_MS : Infinity);
       this.signal.throwIfAborted();
       const unreachable = this.servers.filter((server) => !server.connection);
       if (unreachable.length === 0) return;
@@ -113,8 +113,29 @@ export class RunTools {
       if (!noneReachable && (!patient || waited >= STRAGGLER_GRACE_MS || unreachable.every(({ name }) => missing.includes(name)))) return;
       if (!patient) throw new McpServerError(describeUnreachable(this.status()));
       onWaiting?.(this.status(), waited);
-      await sleep(backoffDelay(attempt, MAX_CONNECT_DELAY_MS), this.signal);
+      const delay = backoffDelay(attempt, MAX_CONNECT_DELAY_MS);
+      await sleep(noneReachable ? delay : Math.min(delay, STRAGGLER_GRACE_MS - waited), this.signal);
     }
+  }
+
+  /** Makes one attempt to connect to every server that isn't connected. After `graceEnd` it doesn't wait for the rest of them once any server is connected. */
+  private async connectToMissing(graceEnd: number): Promise<void> {
+    const attempts = this.servers.filter((server) => !server.connection).map((server) => this.connectTo(server));
+    let timer: NodeJS.Timeout | undefined;
+    await new Promise<void>((resolve) => {
+      let late = false;
+      const check = () => {
+        if (late && this.servers.some((server) => server.connection)) resolve();
+      };
+      const onGraceEnd = () => {
+        late = true;
+        check();
+      };
+      if (graceEnd !== Infinity) timer = setTimeout(onGraceEnd, Math.max(graceEnd - Date.now(), 0));
+      for (const attempt of attempts) void attempt.then(check);
+      void Promise.all(attempts).then(() => resolve());
+    });
+    clearTimeout(timer);
   }
 
   /** Makes one attempt to connect to a server, or joins the one in progress. Never throws: the result is in `server`. */

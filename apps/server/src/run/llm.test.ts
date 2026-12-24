@@ -147,6 +147,9 @@ describe("LlmClient", () => {
     ["an invalid request", failure(400, { message: "bad request" }), false],
     ["an invalid request in a 200", failure(200, { message: "bad request", code: 400 }), false],
     ["a request that is too long", failure(400, { message: "x", code: "context_length_exceeded" }), false],
+    ["an overloaded provider in a 200, in words only", { failure: { status: 200, body: { error: "overloaded" } } }, true],
+    ["a provider that failed during the turn", { failure: { status: 200, body: { choices: [{ finish_reason: "error", message: { role: "assistant", content: "" }, error: { code: 502, message: "Provider returned error" } }] } } }, true],
+    ["a provider that refused the turn", { failure: { status: 200, body: { choices: [{ message: { role: "assistant", content: "" }, error: { code: 400, message: "bad tools" } }] } } }, false],
     ["a 200 without a message", { failure: { status: 200, body: { choices: [] } } }, false],
   ])("knows whether trying again can help after %s, without doing so itself", async (_name, turn, retryable) => {
     const { llm, result } = await complete(turn);
@@ -169,6 +172,9 @@ describe("LlmClient", () => {
     ["a date in the past", { "retry-after": "Thu, 24 Dec 2026 11:00:00 GMT" }, 0],
     ["milliseconds", { "retry-after-ms": "1500", "retry-after": "2" }, 1500],
     ["nonsense", { "retry-after": "soon" }, null],
+    ["nonsense that a lenient parser takes for a date", { "retry-after": "soon 5" }, null],
+    ["a negative number", { "retry-after": "-5" }, null],
+    ["a date in the obsolete format", { "retry-after": "Thursday, 24-Dec-26 12:10:00 GMT" }, 600_000],
     ["nothing", {}, null],
   ])("passes on when to try again, given as %s", async (_name, headers, expected) => {
     vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-24T12:00:00Z") });
@@ -195,6 +201,9 @@ describe("LlmClient", () => {
   it.each([
     ["an error status", { failure: { status: 404, body: { error: { message: "no such model" } } } }, "the LLM request failed: HTTP 404 no such model"],
     ["an error in a 200", { failure: { status: 200, body: { error: { message: "upstream is down" } } } }, "the LLM request failed: upstream is down"],
+    ["an error in a 200 that is only a text", { failure: { status: 200, body: { error: "overloaded" } } }, "the LLM request failed: overloaded"],
+    ["an error in a 200 without a text", { failure: { status: 200, body: { error: { code: 502 } } } }, 'the LLM request failed: {"code":502}'],
+    ["an error of a choice", { failure: { status: 200, body: { choices: [{ message: { role: "assistant", content: "" }, error: { message: "provider gone" } }] } } }, "the LLM request failed: provider gone"],
     ["a 200 without a message", { failure: { status: 200, body: { choices: [] } } }, "the LLM request failed: the response contains no message"],
   ])("explains %s", async (_name, turn, message) => {
     const { result } = await complete(turn);

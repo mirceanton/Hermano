@@ -4,7 +4,7 @@ import type { ChatCompletionAssistantMessageParam, ChatCompletionUserMessagePara
 import type { ConversationPart, HitlToolDecision } from "@hermano/shared";
 import { buildHitlResponse, InvalidDecisionError } from "../a2a/hitl.js";
 import type { DbClient } from "../db/client.js";
-import { agentRunMessages, agentRuns, agentRunToolCalls, type AgentRunToolCallRow } from "../db/schema.js";
+import { agentRunMessages, agentRuns, agentRunToolCalls, delegationEntries, type AgentRunToolCallRow } from "../db/schema.js";
 import { appendConversationEntries } from "../delegate/conversation.js";
 import { addTokenUsage, finishWithReport, markAwaitingInput, markResumed, markRunStarted, type OutcomeReport } from "../delegate/queries.js";
 import { answersText, decisionText } from "./approval.js";
@@ -85,6 +85,16 @@ export function saveUserMessage(db: DbClient, delegationId: number, kind: "promp
 /** Adds a note from Hermano to the conversation shown to people. The model doesn't get to see it. A key that was used before stores nothing. */
 export function saveNote(db: DbClient, delegationId: number, key: string, text: string): void {
   appendConversationEntries(db, delegationId, [{ key: `run-note:${key}`, kind: "note", role: "system", parts: [{ type: "text", text }] }]);
+}
+
+/** When the note with this key was added; null if it wasn't. */
+export function getNoteTime(db: DbClient, delegationId: number, key: string): number | null {
+  const entry = db
+    .select()
+    .from(delegationEntries)
+    .where(and(eq(delegationEntries.delegationId, delegationId), eq(delegationEntries.key, `run-note:${key}`)))
+    .get();
+  return entry?.at.getTime() ?? null;
 }
 
 /** The MCP servers the model of a run was last told are unreachable; none if the run hasn't started. */

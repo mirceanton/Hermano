@@ -360,8 +360,22 @@ describe("McpConnection", () => {
     const { server, connection } = await connect(undefined);
     await stopped(server);
     await server.start();
-    expect(await errorOf(connection.callTool("pods_list", {}, signal))).toMatchObject({ message: "the server answered HTTP 400", notSent: false, connectionLost: true });
+    expect(await errorOf(connection.callTool("pods_list", {}, signal))).toMatchObject({ message: "the server answered HTTP 400. It refused the call, possibly because it no longer knows the session; the next call uses a new one", notSent: false, connectionLost: true });
     expect(server.calls).toEqual([]);
+  });
+
+  it.each([
+    [403, "the server answered HTTP 403"],
+    // These may come from a proxy that had already passed the call on.
+    [408, "the server answered HTTP 408; the call may still have taken effect"],
+    [499, "the server answered HTTP 499; the call may still have taken effect"],
+    [502, "the server answered HTTP 502; the call may still have taken effect"],
+  ])("says whether a call answered with HTTP %i may have taken effect", async (status, message) => {
+    let failing = false;
+    const server = await startMcp({ respond: () => (failing ? status : undefined) });
+    const connection = await connectMcpServer({ name: "k8s", url: server.url, displayUrl: server.url, auth: { type: "none" } }, { timeoutMs: 5000, redact: (text) => text });
+    failing = true;
+    expect(await errorOf(connection.callTool("pods_delete", {}, signal))).toMatchObject({ message, notSent: false });
   });
 
   it("keeps the session after an error of the tool or the protocol", async () => {

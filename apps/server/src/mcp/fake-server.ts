@@ -16,6 +16,8 @@ export interface FakeMcpServerOptions {
   rejection?: (headers: IncomingHttpHeaders) => string;
   /** Where to redirect (307) a request, if at all. */
   redirect?: (url: string, method: string) => string | undefined;
+  /** The status to answer a request with instead of handling it, if any. */
+  respond?: () => number | undefined;
   /** Accept connections but never answer. */
   hang?: boolean;
 }
@@ -44,6 +46,11 @@ export class FakeMcpServer {
         if (!res.writableEnded) this.dropped++;
       });
       if (this.options.hang) return;
+      const status = this.options.respond?.();
+      if (status) {
+        res.writeHead(status).end();
+        return;
+      }
       const location = this.options.redirect?.(req.url ?? "", req.method ?? "");
       if (location) {
         res.writeHead(307, { location }).end();

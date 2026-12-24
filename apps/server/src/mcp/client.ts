@@ -82,8 +82,12 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
     // An answer of the server to the call itself. Anything else went wrong underneath.
     if (err instanceof McpError) return new McpServerError(message);
     if (!mayHaveArrived) return new McpServerError(message, { notSent: true, connectionLost: true });
-    const refused = err instanceof StreamableHTTPError && err.code !== undefined && err.code >= 400 && err.code < 500;
-    return new McpServerError(refused ? message : `${message}; ${MAY_HAVE_TAKEN_EFFECT}`, { connectionLost: true });
+    const status = err instanceof StreamableHTTPError ? (err.code ?? 0) : 0;
+    // A proxy may answer with 408 or 499 after it has passed the call on.
+    const refused = status >= 400 && status < 500 && status !== 408 && status !== 499;
+    // What servers answer when they don't know the session, e.g. because they were restarted.
+    const hint = status === 400 || status === 404 ? ". It refused the call, possibly because it no longer knows the session; the next call uses a new one" : "";
+    return new McpServerError(refused ? `${message}${hint}` : `${message}; ${MAY_HAVE_TAKEN_EFFECT}`, { connectionLost: true });
   };
 
   let timer: NodeJS.Timeout | undefined;
@@ -217,12 +221,14 @@ function watchEnd(stream: ReadableStream<Uint8Array>, onEnd: () => void): Readab
 /** A `fetch` that records whether the tool call it is for may have reached the server. */
 const trackedFetch: Fetch = async (url, init) => {
   const call = callInProgress.getStore();
+  // A redirect or a rejected token may have come before this request.
+  const before = call?.mayHaveArrived ?? false;
+  // Not only once there is a response: the call can fail for another reason while this waits for one.
+  if (call) call.mayHaveArrived = true;
   try {
-    const response = await patientFetch(url, init);
-    if (call) call.mayHaveArrived = true;
-    return response;
+    return await patientFetch(url, init);
   } catch (err) {
-    if (call && !failedToConnect(err)) call.mayHaveArrived = true;
+    if (call && failedToConnect(err)) call.mayHaveArrived = before;
     throw err;
   }
 };

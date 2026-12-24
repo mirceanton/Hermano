@@ -1,7 +1,7 @@
 import { backoffDelay, sleep } from "../lib/backoff.js";
 import { LlmError, type LlmRequest, type LlmTurn } from "./llm.js";
 import type { RunContext } from "./loop.js";
-import { saveNote } from "./store.js";
+import { getNoteTime, saveNote } from "./store.js";
 
 /** The longest pause between two attempts, unless the gateway asks for more. */
 const MAX_DELAY_MS = 60_000;
@@ -20,8 +20,9 @@ const minutes = (ms: number) => {
  * whenever that aborts. `turns` is how many the run has had; a failed attempt is none, and isn't stored.
  */
 export async function requestTurn({ db, delegationId, llm, signal, onProblem }: RunContext, request: LlmRequest, turns: number): Promise<LlmTurn> {
-  let failingSince: number | null = null;
-  let noted = false;
+  // An outage that was noted before a restart isn't over until there is an answer.
+  let failingSince = getNoteTime(db, delegationId, `llm-failing:${turns}`);
+  let noted = failingSince !== null;
   const answered = () => {
     onProblem(null);
     if (noted) saveNote(db, delegationId, `llm-answered:${turns}`, `The LLM gateway answered again after ${minutes(Date.now() - failingSince!)}.`);
@@ -48,7 +49,7 @@ export async function requestTurn({ db, delegationId, llm, signal, onProblem }: 
     failingSince ??= now;
     const backoff = backoffDelay(attempt, MAX_DELAY_MS);
     // Never earlier than asked, and not at the same moment as every other client that was told the same.
-    const delay = error.retryAfterMs === null ? backoff : error.retryAfterMs + backoffDelay(1, MAX_DELAY_MS);
+    const delay = error.retryAfterMs === null ? backoff : Math.max(backoff, error.retryAfterMs + backoffDelay(1, MAX_DELAY_MS));
     console.warn(`delegate: delegation ${delegationId} asks the LLM again in ${Math.round(delay / 1000)}s: ${error.message}`);
     if (!noted && now + delay - failingSince >= OUTAGE_NOTE_AFTER_MS) {
       noted = true;
