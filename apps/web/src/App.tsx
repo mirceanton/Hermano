@@ -6,6 +6,7 @@ import { AlertsHistoryPage } from "@/routes/alerts-history"
 import { DelegationChatPage } from "@/routes/delegation-chat"
 import { DelegationsPage } from "@/routes/delegations"
 import { OverviewPage } from "@/routes/overview"
+import { ProfilesPage } from "@/routes/profiles"
 import { RulesPage } from "@/routes/rules"
 import { SettingsPage } from "@/routes/settings"
 
@@ -25,6 +26,7 @@ export default function App() {
         <Route path="delegations" element={<DelegationsPage />} />
         <Route path="delegations/:id" element={<DelegationChatPage />} />
         <Route path="rules" element={<RulesPage />} />
+        <Route path="profiles" element={<ProfilesPage />} />
         <Route path="settings" element={<SettingsPage />} />
       </Route>
     </Routes>

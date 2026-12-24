@@ -10,9 +10,11 @@ import type {
   DelegationLogEntry,
   DelegationRule,
   LabelMap,
+  McpServerStatus,
   MessageTemplatePreview,
   OverviewStats,
   Paginated,
+  ProfilesResponse,
   SettingsResponse,
   SettingsUpdateInput,
   TemplateVariable,
@@ -158,6 +160,20 @@ export function updateAgent(id: number, patch: AgentUpdateInput): Promise<Agent>
 
 export function deleteAgent(id: number): Promise<void> {
   return request<void>(`/api/agents/${id}`, { method: "DELETE" })
+}
+
+export function fetchProfiles(signal?: AbortSignal): Promise<ProfilesResponse> {
+  return request<ProfilesResponse>("/api/profiles", { signal })
+}
+
+/** An MCP server's live status and tools; "checking" until the server has them. */
+export function fetchMcpServerStatus(name: string, signal?: AbortSignal): Promise<McpServerStatus> {
+  return request<McpServerStatus>(`/api/mcp-servers/${encodeURIComponent(name)}/status`, { signal })
+}
+
+/** Starts checking an MCP server again, even if it was checked just now. */
+export function recheckMcpServer(name: string): Promise<McpServerStatus> {
+  return request<McpServerStatus>(`/api/mcp-servers/${encodeURIComponent(name)}/status`, { method: "POST" })
 }
 
 export function fetchAuthMe(): Promise<AuthMe> {

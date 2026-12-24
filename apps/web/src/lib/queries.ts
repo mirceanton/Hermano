@@ -13,13 +13,16 @@ import {
   fetchAuthMe,
   fetchDelegationConversation,
   fetchDelegations,
+  fetchMcpServerStatus,
   fetchOverview,
+  fetchProfiles,
   fetchAgents,
   fetchRules,
   fetchSettings,
   fetchTemplateVariables,
   logout,
   previewMessageTemplate,
+  recheckMcpServer,
   replyToDelegation,
   submitDecision,
   updateAgent,
@@ -30,6 +33,7 @@ import {
 } from "./api"
 
 const REFETCH_INTERVAL_MS = 10_000
+const CHECKING_INTERVAL_MS = 500
 
 export function useAuthMe() {
   return useQuery({
@@ -45,6 +49,32 @@ export function useLogout() {
     onSuccess: () => {
       window.location.href = "/auth/login"
     },
+  })
+}
+
+/** The config file is only read at startup, so there's nothing to poll for. */
+export function useProfiles() {
+  return useQuery({
+    queryKey: ["profiles"],
+    queryFn: ({ signal }) => fetchProfiles(signal),
+  })
+}
+
+/** An MCP server's live status, polled only while it's being checked: every check opens a new session on the server. */
+export function useMcpServerStatus(name: string) {
+  return useQuery({
+    queryKey: ["mcp-servers", name],
+    queryFn: ({ signal }) => fetchMcpServerStatus(name, signal),
+    refetchInterval: (query) => (query.state.data?.status === "checking" ? CHECKING_INTERVAL_MS : false),
+    refetchOnWindowFocus: false,
+  })
+}
+
+export function useRecheckMcpServer(name: string) {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: () => recheckMcpServer(name),
+    onSuccess: (status) => queryClient.setQueryData(["mcp-servers", name], status),
   })
 }
 
