@@ -105,6 +105,8 @@ export interface Profile {
   /** Name of the LLM connection it uses. */
   llm: string;
   model: string;
+  /** The size of the model's context window, in tokens. */
+  contextLimit: number;
   systemPrompt: string;
   defaultPolicy: ToolPolicy;
   mcpServers: ProfileMcpServer[];

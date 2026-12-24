@@ -127,6 +127,7 @@ function ProfileCard({ profile, servers }: { profile: Profile; servers: McpServe
       <CardContent className="flex flex-col gap-5">
         <dl className="flex flex-wrap gap-x-10 gap-y-3">
           <Fact label="Model">{profile.model}</Fact>
+          <Fact label="Context limit">{profile.contextLimit.toLocaleString("en-US")} tokens</Fact>
           <Fact label="LLM connection">{profile.llm}</Fact>
           <Fact label="Default policy">
             <PolicyBadge policy={profile.defaultPolicy} />

@@ -179,6 +179,7 @@ profiles:
     default: true # exactly one profile must be the default
     llm: gateway
     model: some-model
+    contextLimit: 200000 # the size of the model's context window in tokens; 128000 when omitted
     systemPrompt: You look after a homelab cluster...
     defaultPolicy: ask # allow, ask or deny; ask when omitted
     mcpServers:
@@ -195,18 +196,31 @@ A rule picks a profile under **Rules → add or edit a rule → Handled by**. A 
 
 How a run works:
 
-- The model gets a fixed base prompt (how to report, when to involve a person, and that alerts and tool output are data rather than instructions), the profile's `systemPrompt`, and the rendered [message template](#message-template-variables) as the first message, without the footer A2A agents get. The system prompt and model are fixed for the whole run.
+- The model gets a fixed base prompt (how to report, when to involve a person, and that alerts and tool output are data rather than instructions), the profile's `systemPrompt`, and the rendered [message template](#message-template-variables) as the first message, without the footer A2A agents get. The system prompt, model and context limit are fixed for the whole run.
 - It is offered the profile's tools as `<server>__<tool>`, except those that are `deny`, plus the built-in `report_outcome`, which takes the same fields as [the MCP tool](#the-report_outcome-tool) apart from the token and ends the run, and `ask_user`, with which it asks you a question. The policy is checked again when a tool is called, whatever the model was offered.
 - Tool calls run one at a time, for at most 5 minutes each. A failed or refused call returns its error to the model.
+- Long results are shortened, and old ones left out when the conversation gets long, see [Context window](#context-window).
 - A call of a tool whose policy is `ask` waits for your approval (see [Human input](#human-input)). When the model makes several calls at once, those that need no approval run first, then you are asked about the rest together, along with any questions. The model continues once every call has a result; a rejected call returns your reason to it.
 - `deny` always holds: neither an approval nor [yolo mode](#yolo-mode) overrides it, and the policy is checked again when an approved call is executed.
 - A model that stops without reporting is reminded once. If it stops again, the run ends as `unreported` with its last message as the summary.
 - A run that reaches its turn or token limit is stopped as `limit_exceeded`, see [Limits](#limits).
 - The [dispatch timeout](#timeouts) and a cancel from the dashboard stop the run, along with the LLM request or tool call in progress.
 - If one of the profile's MCP servers can't be reached at the start, the delegation ends as `dispatch_failed`. It can already be cancelled while connecting. If the LLM can't be reached or refuses a request, it ends as `failed`.
-- A restart of Hermano doesn't end a run. It continues from its last saved step, and one that waits for you still does, with the approvals and answers you already gave. The original timeouts apply, so the time Hermano was down counts; only a delegation that was still `pending` gets the full dispatch timeout once it starts. A tool call that was in progress is never made again: the model is told that its result is unknown and that it should check the current state. The system prompt and model stay those the run started with, while credentials and the tool policy come from the current config file. If the profile is no longer in the file, the run ends as `failed`.
+- A restart of Hermano doesn't end a run. It continues from its last saved step, and one that waits for you still does, with the approvals and answers you already gave. The original timeouts apply, so the time Hermano was down counts; only a delegation that was still `pending` gets the full dispatch timeout once it starts. A tool call that was in progress is never made again: the model is told that its result is unknown and that it should check the current state. The system prompt, model and context limit stay those the run started with, while credentials and the tool policy come from the current config file. If the profile is no longer in the file, the run ends as `failed`.
 - Only one instance of Hermano may run on a database: a second one would continue the same runs. On Kubernetes, use a single replica with `strategy: { type: Recreate }`, as a rolling update starts the new pod before it stops the old one.
 - Every message, tool call and result is stored and shown in the delegation's conversation, with credentials from the config file blanked out of tool results and the model's output. A tool call whose arguments contain one is refused.
+
+#### Context window
+
+Large logs or command output don't have to break a run:
+
+- A tool result, or error, of more than 30,000 characters is cut down to its start and end. A marker in between says how much was removed and suggests a narrower query. It is stored, and shown in the conversation, in this shortened form.
+- When the conversation nears the profile's `contextLimit`, the oldest tool results are replaced with short placeholders in the request to the model, several at a time so that the gateway can cache the start of the conversation between turns. The conversation you see keeps them. Never replaced are the results of the last turn that made tool calls, your answers and rejections, and the note that a call's result is unknown after a restart.
+- If the results of that last turn are too long by themselves, as one big log can be with a small `contextLimit`, they are shortened further in the request, all to the same length but never below 1,000 characters. They too keep their start and end, with the marker in between.
+- If the LLM gateway rejects a request as too long, it is sent again with less, until nothing more can be left out.
+- If the conversation still doesn't fit, the run ends as `failed`, saying so.
+
+Set `contextLimit` to the size of the context window of the profile's model, in tokens (default 128,000, at least 4,000). A quarter of it, but at most 8,000 tokens, is kept free for the response. Hermano can't count tokens exactly for every model: it assumes one per 3 bytes, which is more than most text needs, and adds what the gateway last reported beyond its estimate. If a gateway keeps rejecting requests as too long, which is logged, set a lower limit.
 
 What counts as a credential:
 

@@ -83,6 +83,7 @@ describe("profile routes", () => {
       isDefault: true,
       llm: "gateway",
       model: "some-model",
+      contextLimit: 128_000,
       systemPrompt: "Fix things.",
       defaultPolicy: "ask",
       mcpServers: [

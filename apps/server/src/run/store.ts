@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray } from "drizzle-orm";
-import type { ChatCompletionAssistantMessageParam, ChatCompletionMessageParam, ChatCompletionUserMessageParam } from "openai/resources/chat/completions";
+import type { ChatCompletionAssistantMessageParam, ChatCompletionUserMessageParam } from "openai/resources/chat/completions";
 import type { ConversationPart, HitlToolDecision } from "@hermano/shared";
 import { buildHitlResponse, InvalidDecisionError } from "../a2a/hitl.js";
 import type { DbClient } from "../db/client.js";
@@ -8,6 +8,7 @@ import { appendConversationEntries } from "../delegate/conversation.js";
 import { addTokenUsage, finishWithReport, markAwaitingInput, markResumed, markRunStarted, type OutcomeReport } from "../delegate/queries.js";
 import { answersText, decisionText } from "./approval.js";
 import { answersResult } from "./ask.js";
+import { capResult } from "./context.js";
 import { parseArguments, type LlmTurn } from "./llm.js";
 import { approvalRequest, callsAwaitingInput, questionRequest, toRequests } from "./requests.js";
 
@@ -19,20 +20,28 @@ import { approvalRequest, callsAwaitingInput, questionRequest, toRequests } from
 
 export type RunStep =
   | { kind: "prompt" | "reminder"; message: ChatCompletionUserMessageParam }
-  | { kind: "turn"; message: ChatCompletionAssistantMessageParam; calls: AgentRunToolCallRow[] };
+  | {
+      kind: "turn";
+      message: ChatCompletionAssistantMessageParam;
+      calls: AgentRunToolCallRow[];
+      /** By how many tokens the request for this turn was larger than estimated; null if that is unknown. */
+      underestimatedTokens: number | null;
+    };
 
 export interface RunState {
   systemPrompt: string;
   model: string;
+  /** The size of the model's context window, in tokens. */
+  contextLimit: number;
   /** Oldest first; the first is always the prompt. */
   steps: RunStep[];
 }
 
 /** Moves a pending delegation to `running`, freezing what the whole run uses. Returns false, storing nothing, if it isn't pending anymore. */
-export function startRun(db: DbClient, delegationId: number, run: { systemPrompt: string; model: string; prompt: string }): boolean {
+export function startRun(db: DbClient, delegationId: number, run: { systemPrompt: string; model: string; contextLimit: number; prompt: string }): boolean {
   return db.transaction(() => {
     if (!markRunStarted(db, delegationId)) return false;
-    db.insert(agentRuns).values({ delegationId, systemPrompt: run.systemPrompt, model: run.model, createdAt: new Date() }).run();
+    db.insert(agentRuns).values({ delegationId, systemPrompt: run.systemPrompt, model: run.model, contextLimit: run.contextLimit, createdAt: new Date() }).run();
     saveUserMessage(db, delegationId, "prompt", run.prompt);
     return true;
   });
@@ -47,23 +56,13 @@ export function loadRun(db: DbClient, delegationId: number): RunState {
   return {
     systemPrompt: run.systemPrompt,
     model: run.model,
-    steps: messages.map(({ id, kind, message }): RunStep =>
+    contextLimit: run.contextLimit,
+    steps: messages.map(({ id, kind, message, underestimatedTokens }): RunStep =>
       kind === "turn"
-        ? { kind, message: message as ChatCompletionAssistantMessageParam, calls: calls.filter((call) => call.messageId === id) }
+        ? { kind, message: message as ChatCompletionAssistantMessageParam, calls: calls.filter((call) => call.messageId === id), underestimatedTokens }
         : { kind, message: message as ChatCompletionUserMessageParam },
     ),
   };
-}
-
-/** The conversation as it is sent to the model: every tool call of a turn is followed by its result. */
-export function toMessages(run: RunState): ChatCompletionMessageParam[] {
-  return [
-    { role: "system", content: run.systemPrompt },
-    ...run.steps.flatMap((step): ChatCompletionMessageParam[] => [
-      step.message,
-      ...(step.kind === "turn" ? step.calls.map((call) => ({ role: "tool" as const, tool_call_id: call.callId, content: call.result ?? "" })) : []),
-    ]),
-  ];
 }
 
 /** Stores a message to the model that isn't its own. */
@@ -78,10 +77,10 @@ export function saveUserMessage(db: DbClient, delegationId: number, kind: "promp
   });
 }
 
-/** Stores a turn of the model, with its tool calls still to be executed, and counts its tokens. Returns whether the count became incomplete with it (see addTokenUsage). */
-export function saveTurn(db: DbClient, delegationId: number, turn: LlmTurn): boolean {
+/** Stores a turn of the model, with its tool calls still to be executed, and counts its tokens. `underestimatedTokens` is about the request for it (see RunStep). Returns whether the count became incomplete with it (see addTokenUsage). */
+export function saveTurn(db: DbClient, delegationId: number, turn: LlmTurn, underestimatedTokens: number | null): boolean {
   return db.transaction(() => {
-    const { id } = db.insert(agentRunMessages).values({ delegationId, kind: "turn", message: turn.message, createdAt: new Date() }).returning().get();
+    const { id } = db.insert(agentRunMessages).values({ delegationId, kind: "turn", message: turn.message, underestimatedTokens, createdAt: new Date() }).returning().get();
     if (turn.toolCalls.length > 0) {
       db.insert(agentRunToolCalls)
         .values(turn.toolCalls.map((call) => ({ ...call, messageId: id })))
@@ -167,8 +166,9 @@ export function markCallStarted(db: DbClient, callId: number): boolean {
   return changes > 0;
 }
 
-/** Stores what the model is told about a call, which completes it. */
-export function saveCallResult(db: DbClient, delegationId: number, call: AgentRunToolCallRow, result: string): void {
+/** Stores what the model is told about a call, which completes it. A long result is capped, both for the model and in the conversation shown to people. */
+export function saveCallResult(db: DbClient, delegationId: number, call: AgentRunToolCallRow, fullResult: string): void {
+  const result = capResult(fullResult);
   db.transaction(() => {
     db.update(agentRunToolCalls).set({ state: "done", result, finishedAt: new Date() }).where(eq(agentRunToolCalls.id, call.id)).run();
     appendConversationEntries(db, delegationId, [

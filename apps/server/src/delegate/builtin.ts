@@ -218,7 +218,7 @@ async function runUntilItStops(
   const tools = await RunTools.connect(config, profile, signal);
   try {
     if (getDelegation(db, delegationId)?.dispatchedAt == null) {
-      if (!startRun(db, delegationId, { systemPrompt: buildSystemPrompt(profile.systemPrompt), model: profile.model, prompt: opts.prompt })) return null;
+      if (!startRun(db, delegationId, { systemPrompt: buildSystemPrompt(profile.systemPrompt), model: profile.model, contextLimit: profile.contextLimit, prompt: opts.prompt })) return null;
       console.info(`delegate: running ${alert.fingerprint} with profile ${profile.name}`);
     }
     const llm = new LlmClient(config.llms.get(profile.llm)!, config.redact);
