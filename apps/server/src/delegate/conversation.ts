@@ -101,7 +101,7 @@ export function getDelegationConversation(db: DbClient, delegationId: number): D
     .get();
   if (!row) return null;
   return {
-    delegation: toDelegation(row.delegation),
+    delegation: toDelegation(db, row.delegation),
     alertName: row.alert.alertName,
     fingerprint: row.alert.fingerprint,
     entries: getConversation(db, delegationId),

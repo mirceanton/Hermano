@@ -43,9 +43,16 @@ describe("loadConfig", () => {
     expect(config.mcpToken).toBeNull();
   });
 
+  it("limits parallel runs to 3, and 1 per rule, by default", () => {
+    expect(loadConfig(BASE_ENV).parallelRuns).toEqual({ global: 3, perRule: 1 });
+    expect(loadConfig({ ...BASE_ENV, HERMANO_GLOBAL_MAX_PARALLEL_RUNS: "5", HERMANO_PER_RULE_MAX_PARALLEL_RUNS: "2" }).parallelRuns).toEqual({ global: 5, perRule: 2 });
+  });
+
   it.each(["0", "-1", "1.5", "many", ""])("refuses %j as a limit", (value) => {
     expect(() => loadConfig({ ...BASE_ENV, HERMANO_MAX_TURNS: value })).toThrow("HERMANO_MAX_TURNS");
     expect(() => loadConfig({ ...BASE_ENV, HERMANO_MAX_TOKENS: value })).toThrow("HERMANO_MAX_TOKENS");
+    expect(() => loadConfig({ ...BASE_ENV, HERMANO_GLOBAL_MAX_PARALLEL_RUNS: value })).toThrow("HERMANO_GLOBAL_MAX_PARALLEL_RUNS");
+    expect(() => loadConfig({ ...BASE_ENV, HERMANO_PER_RULE_MAX_PARALLEL_RUNS: value })).toThrow("HERMANO_PER_RULE_MAX_PARALLEL_RUNS");
   });
 
   it("honors STATIC_WEB_DIR when set", () => {

@@ -32,6 +32,10 @@ const envSchema = z.object({
   // many model responses, or input and output tokens over all of them.
   HERMANO_MAX_TURNS: z.coerce.number().int().positive().default(50),
   HERMANO_MAX_TOKENS: z.coerce.number().int().positive().default(1_000_000),
+  // How many runs of the built-in agent may be active at once: in total, and of
+  // the same rule. The rest wait for their turn.
+  HERMANO_GLOBAL_MAX_PARALLEL_RUNS: z.coerce.number().int().positive().default(3),
+  HERMANO_PER_RULE_MAX_PARALLEL_RUNS: z.coerce.number().int().positive().default(1),
   HERMANO_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(3_000),
   // Alertmanager's own read API (not the webhook). Leave unset to disable
   // the reconciliation backstop entirely and rely solely on webhook
@@ -101,6 +105,14 @@ export interface RunLimits {
   maxTokens: number;
 }
 
+/** How many runs of the built-in agent may be active at once. */
+export interface ParallelRunLimits {
+  /** All runs. */
+  global: number;
+  /** Runs of the same rule, for every rule. */
+  perRule: number;
+}
+
 export interface PushoverConfig {
   apiToken: string | undefined;
   userKey: string | undefined;
@@ -147,6 +159,7 @@ export type Config = {
   dispatch: DispatchConfig;
   /** The default limits; a rule can override them. */
   limits: RunLimits;
+  parallelRuns: ParallelRunLimits;
   pushover: PushoverConfig;
   alertmanager: AlertmanagerConfig;
   logLevel: "fatal" | "error" | "warn" | "info" | "debug" | "trace";
@@ -272,6 +285,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     limits: {
       maxTurns: parsed.HERMANO_MAX_TURNS,
       maxTokens: parsed.HERMANO_MAX_TOKENS,
+    },
+    parallelRuns: {
+      global: parsed.HERMANO_GLOBAL_MAX_PARALLEL_RUNS,
+      perRule: parsed.HERMANO_PER_RULE_MAX_PARALLEL_RUNS,
     },
     pushover: {
       apiToken: parsed.HERMANO_PUSHOVER_API_TOKEN,

@@ -14,7 +14,7 @@ type StatusFilter = "all" | DelegationState | DelegationOutcome
 
 const STATUS_FILTERS: Array<{ label: string; value: StatusFilter }> = [
   { label: "All", value: "all" },
-  { label: "Pending", value: "pending" },
+  { label: "Queued or starting", value: "pending" },
   { label: "Running", value: "running" },
   { label: "Awaiting input", value: "awaiting_input" },
   { label: "Resolved", value: "resolved" },
@@ -48,7 +48,7 @@ function DelegationLogDialog({ entry, onClose }: { entry: DelegationLogEntry; on
           <DialogTitle>{entry.alertName}</DialogTitle>
         </DialogHeader>
         <div className="flex flex-wrap items-center gap-2">
-          <StatusBadge state={entry.state} outcome={entry.outcome} />
+          <StatusBadge state={entry.state} outcome={entry.outcome} waitingForSlot={entry.waitingForSlot} />
           <Link to={`/alerts/${entry.alertId}`} className="text-sm text-muted-foreground underline-offset-2 hover:underline">
             View alert {entry.alertActive ? "(active)" : "(resolved)"}
           </Link>
@@ -184,7 +184,7 @@ export function DelegationsPage() {
                     {agentNameOf(entry.rule) && <div className="text-xs">→ {agentNameOf(entry.rule)}</div>}
                   </td>
                   <td className="px-3 py-2">
-                    <StatusBadge state={entry.state} outcome={entry.outcome} />
+                    <StatusBadge state={entry.state} outcome={entry.outcome} waitingForSlot={entry.waitingForSlot} />
                   </td>
                   <td className="px-3 py-2 whitespace-nowrap text-muted-foreground" title={formatExactTime(entry.delegatedAt)}>
                     {formatRelativeTime(entry.delegatedAt)}

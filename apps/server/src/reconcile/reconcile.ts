@@ -2,7 +2,7 @@ import { AlertmanagerClient, type AlertmanagerClientLike } from "../alertmanager
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AlertRow } from "../db/schema.js";
-import { cancelAwaitingForResolvedAlerts } from "../delegate/delegate.js";
+import { cancelWaitingForResolvedAlerts } from "../delegate/delegate.js";
 import { getActiveAlertRows, resolveMissingAlerts } from "./queries.js";
 
 export interface ReconcileResult {
@@ -68,7 +68,7 @@ export function startReconciler(db: DbClient, config: Config, opts: ReconcilerOp
       .then(async ({ resolved }) => {
         if (resolved.length > 0) {
           console.info(`reconcile: marked ${resolved.length} alert(s) resolved (no longer active in alertmanager)`);
-          await cancelAwaitingForResolvedAlerts(db, config, resolved);
+          await cancelWaitingForResolvedAlerts(db, config, resolved);
         }
       })
       .catch((err) => {
