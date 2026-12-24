@@ -1,4 +1,4 @@
-import { createServer } from "node:http";
+import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -139,10 +139,42 @@ describe("listMcpTools", () => {
     expect(server.requests).toEqual([]);
   });
 
+  /** A plain HTTP server, for answers no MCP server would give. */
+  async function startHttp(handler: RequestListener): Promise<string> {
+    const server = createServer(handler);
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    running.push({ stop: () => new Promise((resolve) => (server.closeAllConnections(), server.close(() => resolve()))) });
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`;
+  }
+
+  it.each(["s3cret is not JSON", '{"s3cret-key":1}'])("doesn't quote an invalid response (%s)", async (body) => {
+    const url = await startHttp((_req, res) => res.setHeader("content-type", "application/json").end(body));
+    expect((await errorOf(listTools(url))).message).toBe("the server sent an invalid response");
+  });
+
+  it("follows a redirect within the server, e.g. to a trailing slash, with its credentials", async () => {
+    const server = await startMcp({ accept: (h) => h["x-api-key"] === "s3cret", redirect: (url) => (url === "/mcp" ? "/mcp/" : undefined) });
+    expect(await listTools(server.url, "headers: { X-Api-Key: s3cret }")).toHaveLength(2);
+  });
+
+  it.each(["POST", "GET", "DELETE"])("never sends credentials to another origin a %s is redirected to", async (method) => {
+    const received: unknown[] = [];
+    const other = await startHttp((req, res) => (received.push(req.headers), res.writeHead(500).end()));
+    const endpoint = await startTokens();
+    for (const auth of ["headers: { X-Api-Key: s3cret }", "bearerToken: s3cret", oauth(endpoint)]) {
+      const server = await startMcp({ redirect: (_url, m) => (m === method ? other : undefined) });
+      const listing = listTools(server.url, auth, { SECRET: "s3cret" });
+      if (method === "POST") expect((await errorOf(listing)).message).toBe("the server answered HTTP 307");
+      else await listing;
+      await vi.waitFor(() => expect(server.requests.map((r) => r.method)).toContain(method));
+    }
+    expect(received).toEqual([]);
+  });
+
   it("keeps secrets a server echoes back out of the error", async () => {
     const endpoint = await startTokens();
     // Answers every request with a JSON-RPC error quoting the credentials it was sent.
-    const echo = createServer((req, res) => {
+    const url = await startHttp((req, res) => {
       let body = "";
       req.on("data", (chunk) => (body += chunk));
       req.on("end", () => {
@@ -151,9 +183,6 @@ describe("listMcpTools", () => {
         res.end(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32000, message: `bad credentials: ${req.headers.authorization}` } }));
       });
     });
-    await new Promise<void>((resolve) => echo.listen(0, "127.0.0.1", resolve));
-    running.push({ stop: () => new Promise((resolve) => (echo.closeAllConnections(), echo.close(() => resolve()))) });
-    const url = `http://127.0.0.1:${(echo.address() as AddressInfo).port}/mcp`;
 
     const bearer = await errorOf(listTools(url, "bearerToken: ${TOKEN}", { TOKEN: "s3cret" }));
     expect(bearer.message).toContain("bad credentials: Bearer ${TOKEN}");

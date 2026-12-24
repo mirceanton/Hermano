@@ -132,8 +132,8 @@ export interface McpToolSummary {
   policies: Record<string, ToolPolicy>;
 }
 
-/** Whether an MCP server can be reached right now, and the tools it offers. */
-export type McpServerStatus = { status: "reachable"; tools: McpToolSummary[] } | { status: "unreachable"; error: string };
+/** Whether an MCP server can be reached right now, and the tools it offers. While "checking", ask again shortly. */
+export type McpServerStatus = { status: "checking" } | { status: "reachable"; tools: McpToolSummary[] } | { status: "unreachable"; error: string };
 
 export interface AlertTrigger {
   id: number;

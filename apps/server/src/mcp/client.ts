@@ -28,6 +28,7 @@ export interface McpClientOptions {
 export async function listMcpTools(server: McpServerConfig, { timeoutMs, redact }: McpClientOptions): Promise<Tool[]> {
   const sentTokens = new Set<string>();
   const client = new Client({ name: "hermano", version: "1.0.0" });
+  // Credentials can't leave the server's origin: the SDK refuses to follow any redirect that does. One within it is fine (e.g. to a trailing slash).
   const transport = new StreamableHTTPClientTransport(new URL(server.url), {
     ...(server.auth.type === "bearer" && { requestInit: { headers: { Authorization: `Bearer ${server.auth.token}` } } }),
     ...(server.auth.type === "headers" && { requestInit: { headers: server.auth.headers } }),
@@ -96,6 +97,8 @@ function describeError(err: unknown): string {
   // The SDK appends the raw response body, which says little a status doesn't and may hold anything.
   if (err instanceof StreamableHTTPError && err.code !== undefined && err.code > 0) return `the server answered HTTP ${err.code}`;
   if (!(err instanceof Error)) return String(err);
+  // Errors from parsing a response quote parts of it, possibly a fragment of a secret that redacting wouldn't recognise.
+  if (err instanceof SyntaxError || "issues" in err) return "the server sent an invalid response";
   // fetch only says "fetch failed"; what went wrong is in its cause.
   const cause = err.cause as NodeJS.ErrnoException | undefined;
   const detail = cause?.message || cause?.code;

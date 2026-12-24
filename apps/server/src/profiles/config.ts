@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { LineCounter, parseDocument } from "yaml";
+import { LineCounter, parseDocument, visit } from "yaml";
 import { z } from "zod";
 import type { ToolPolicy } from "@hermano/shared";
 import type { OAuthClientCredentials } from "../a2a/oauth.js";
@@ -61,9 +61,11 @@ const httpUrl = z
 const headerValue = z.string().min(1, "must not be empty").regex(/^[\t\x20-\x7e\x80-\xff]*$/, "contains characters that can't be sent in an HTTP header");
 const headerName = z.string().regex(/^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/, "not a valid header name");
 
+const entryName = z.string().regex(/^\S(.*\S)?$/, "a name must not be empty or start or end with spaces");
+
 /** A mapping by name. An empty section (`profiles:` with nothing under it) is null in YAML, and means none. */
 function named<T extends z.ZodType>(entry: T) {
-  return z.record(text, entry).nullish().transform((v) => v ?? {});
+  return z.record(entryName, entry).nullish().transform((v) => v ?? {});
 }
 
 const fileSchema = z.strictObject({
@@ -111,15 +113,17 @@ const markReferences = (yaml: string) => yaml.replace(REFERENCE, "\uE000\uE000$1
 const unmarkReferences = (value: string) => value.replace(MARKER, "${$1}");
 
 type Path = (string | number)[];
+/** Gets each string of a YAML tree with its path; a mapping's key comes with the path of that mapping. */
+type StringMapper = (value: string, path: Path, kind: "key" | "value") => string;
 
-/** Rebuilds a parsed YAML tree with every string value and key replaced by `onString`'s result (which gets no path for keys). */
-function mapStrings(node: unknown, onString: (value: string, path: Path | null) => string, path: Path = []): unknown {
-  if (typeof node === "string") return onString(node, path);
+/** Rebuilds a parsed YAML tree with every string value and key replaced by `onString`'s result. */
+function mapStrings(node: unknown, onString: StringMapper, path: Path = []): unknown {
+  if (typeof node === "string") return onString(node, path, "value");
   if (Array.isArray(node)) return node.map((item, i) => mapStrings(item, onString, [...path, i]));
   if (node && typeof node === "object") {
     return Object.fromEntries(
       Object.entries(node).map(([rawKey, value]) => {
-        const key = onString(rawKey, null);
+        const key = onString(rawKey, path, "key");
         return [key, mapStrings(value, onString, [...path, key])];
       }),
     );
@@ -134,23 +138,43 @@ function fail(problems: string[]): never {
   throw new Error(problems.map((problem) => `  - ${problem}`).join("\n"));
 }
 
+/** A path as shown in an error. A missing space (`apiKey:secret`) turns a value into part of a key, so keys are cut off there. */
+const describeKey = (key: PropertyKey) => String(key).replace(/[:=][^]*$/, "…");
+const describePath = (path: PropertyKey[]) => path.map(describeKey).join(".");
+
 function parseYaml(yaml: string): unknown {
   const lineCounter = new LineCounter();
-  // Pretty errors quote the offending line, which might hold a secret.
+  const invalid = (offset: number, what: string) => `invalid YAML on line ${lineCounter.linePos(offset).line}: ${what}`;
   const doc = parseDocument(markReferences(yaml), { lineCounter, prettyErrors: false });
   if (doc.errors.length > 0) {
-    fail(doc.errors.map((err) => `invalid YAML: ${unmarkReferences(err.message)} (line ${lineCounter.linePos(err.pos[0]).line})`));
+    // Only the error's code: its message may quote the file, and with it a secret.
+    fail(doc.errors.map((err) => invalid(err.pos[0], err.code.toLowerCase().replaceAll("_", " "))));
   }
+  const unresolved: string[] = [];
+  visit(doc, {
+    Alias: (_key, alias) => {
+      if (!alias.resolve(doc)) unresolved.push(invalid(alias.range?.[0] ?? 0, "alias without an anchor (a value starting with * must be quoted)"));
+    },
+  });
+  if (unresolved.length > 0) fail(unresolved);
   try {
     return doc.toJS() ?? {};
-  } catch (err) {
-    return fail([`invalid YAML: ${err instanceof Error ? err.message : String(err)}`]);
+  } catch {
+    return fail(["invalid YAML: its aliases can't be resolved"]);
   }
 }
 
-function describeIssue(issue: z.core.$ZodIssue): string {
-  const where = issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
-  if (issue.code === "unrecognized_keys") return `${where}unknown key ${issue.keys.map((key) => `"${key}"`).join(", ")}`;
+function describeIssue(issue: z.core.$ZodIssue, file: unknown): string {
+  const valueAt = (path: PropertyKey[]) => path.reduce<unknown>((node, key) => (node as Record<PropertyKey, unknown> | null | undefined)?.[key], file);
+  // An unquoted comma inside `{ ... }` turns the rest of a value into a key without a value, so such a key isn't quoted.
+  if (issue.path[2] === "headers" && issue.path.length === 4 && valueAt(issue.path) === null) {
+    return `${describePath(issue.path.slice(0, 3))}: a header without a value (quote values that contain a comma)`;
+  }
+  const where = issue.path.length > 0 ? `${describePath(issue.path)}: ` : "";
+  if (issue.code === "unrecognized_keys") {
+    const describe = (key: string) => (valueAt([...issue.path, key]) === null ? "without a value (quote values that contain a comma)" : `"${describeKey(key)}"`);
+    return `${where}unknown key ${issue.keys.map(describe).join(", ")}`;
+  }
   if (issue.code === "invalid_key") return `${where}${issue.issues.map((i) => i.message).join(", ")}`;
   return `${where}${issue.message}`;
 }
@@ -174,14 +198,19 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
 
   const problems: string[] = [];
   const references = new Map<string, string>();
-  const resolved = mapStrings(tree, (value, path) => {
-    if (!path || isSystemPrompt(path)) return unmarkReferences(value);
-    if (value.includes("${")) problems.push(`${path.join(".")}: only plain \${NAME} variable references are supported`);
+  const resolved = mapStrings(tree, (value, path, kind) => {
+    if (kind === "key") {
+      const used = unmarkReferences(value).match(REFERENCE);
+      if (used) problems.push(`${path.length > 0 ? `${describePath(path)}: ` : ""}${used.join(", ")} can't be used in a key, only in a value`);
+      return unmarkReferences(value);
+    }
+    if (isSystemPrompt(path)) return unmarkReferences(value);
+    if (value.includes("${")) problems.push(`${describePath(path)}: only plain \${NAME} variable references are supported`);
     return value.replace(MARKER, (_marker, name: string) => {
       // Trimmed because secrets mounted from files often end in a newline.
       const variable = env[name]?.trim();
       if (!variable) {
-        problems.push(`${path.join(".")}: environment variable ${name} is not set`);
+        problems.push(`${describePath(path)}: environment variable ${name} is not set`);
         return "";
       }
       references.set(variable, `\${${name}}`);
@@ -191,11 +220,12 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
   if (problems.length > 0) fail(problems);
 
   const result = fileSchema.safeParse(resolved);
-  if (!result.success) fail(result.error.issues.map(describeIssue));
+  if (!result.success) fail(result.error.issues.map((issue) => describeIssue(issue, resolved)));
   const { llms, mcpServers, profiles } = result.data;
 
+  const raw = mapStrings(tree, unmarkReferences) as { mcpServers: Record<string, { url: string }>; profiles: Record<string, { llm: string }> };
   for (const [name, profile] of Object.entries(profiles)) {
-    if (!Object.hasOwn(llms, profile.llm)) problems.push(`profiles.${name}.llm: no LLM named "${profile.llm}" is defined under llms`);
+    if (!Object.hasOwn(llms, profile.llm)) problems.push(`profiles.${name}.llm: no LLM named "${raw.profiles[name]!.llm}" is defined under llms`);
     for (const server of Object.keys(profile.mcpServers)) {
       if (!Object.hasOwn(mcpServers, server)) problems.push(`profiles.${name}.mcpServers: no MCP server named "${server}" is defined under mcpServers`);
     }
@@ -211,9 +241,14 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
     ...Object.values(llms).map((llm) => llm.apiKey),
     ...Object.values(mcpServers).flatMap((s) => [s.bearerToken, s.oauth?.clientSecret, ...Object.values(s.headers ?? {})]),
   ].filter((secret) => secret !== undefined);
-  const redact = createRedactor(new Map([...secrets.map((secret) => [secret, "[redacted]"] as const), ...references]));
+  // What follows an auth scheme ("Bearer abc") is a secret of its own: a server may quote just that.
+  const withCredentials = (entries: [string, string][]) =>
+    entries.flatMap(([secret, replacement]) => {
+      const credentials = /^\S+\s+(.+)$/.exec(secret)?.[1];
+      return [[secret, replacement], ...(credentials ? [[credentials, replacement]] : [])] as [string, string][];
+    });
+  const redact = createRedactor(new Map([...withCredentials(secrets.map((secret) => [secret, "[redacted]"])), ...withCredentials([...references])]));
 
-  const rawServers = mapStrings(tree, unmarkReferences) as { mcpServers: Record<string, { url: string }> };
   const byName = <T, U>(entries: Record<string, T>, build: (entry: T, name: string) => U) =>
     new Map(Object.entries(entries).map(([name, entry]) => [name, build(entry, name)]));
 
@@ -222,7 +257,7 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
     mcpServers: byName(mcpServers, ({ url, bearerToken, headers, oauth }, name) => ({
       name,
       url,
-      displayUrl: rawServers.mcpServers[name]!.url.trim().replace(/[?#].*$/, ""),
+      displayUrl: raw.mcpServers[name]!.url.trim().replace(/[?#].*$/, ""),
       auth: bearerToken
         ? { type: "bearer", token: bearerToken }
         : headers

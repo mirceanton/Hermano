@@ -116,6 +116,7 @@ describe("parseProfilesConfig", () => {
     ["a file that isn't a mapping", "- a\n- b", /expected.*(object|record)/i],
     ["an unknown top-level key", "llm: {}", /unknown key "llm"/],
     ["an unknown nested key", server("bearer: x"), /mcpServers\.k8s: unknown key "bearer"/],
+    ["an unknown key without a value", "llms:\nnope:", /unknown key without a value/],
     ["an unknown key in a profile", profile("    temperature: 1"), /profiles\.sre: unknown key "temperature"/],
     ["an unset variable", server("bearerToken: ${NOPE}"), /mcpServers\.k8s\.bearerToken:.*NOPE is not set/],
     ["an empty variable", server("bearerToken: ${EMPTY}"), /EMPTY is not set/],
@@ -132,6 +133,10 @@ describe("parseProfilesConfig", () => {
     ["incomplete OAuth", server("oauth: { tokenUrl: http://idp/token, clientId: a }"), /oauth\.clientSecret/],
     ["a URL that isn't http", server("").replace("http://k8s", "ftp://k8s"), /mcpServers\.k8s\.url/],
     ["a URL with credentials", server("").replace("http://k8s", "http://me:hunter2@k8s"), /mcpServers\.k8s\.url:.*credentials/],
+    ["a padded name", 'mcpServers: { " k8s ": { url: http://k8s/mcp } }', /mcpServers\. k8s :.*spaces/],
+    ["a padded tool name", profile('    mcpServers: { kubernetes: { tools: { " a": deny } } }'), /tools\. a:.*spaces/],
+    ["a reference in a key", "mcpServers:\n  ${LLM_API_KEY}: { url: http://k8s/mcp }", /mcpServers: \$\{LLM_API_KEY\}.*key/],
+    ["an undefined alias", "llms: {}\nmcpServers: *nope", /invalid YAML.*line 2/],
     ["an invalid header name", server('headers: { "X A": b }'), /headers.*header name/],
   ])("rejects %s, naming the problem", (_label, yaml, message) => {
     expect(() => parseProfilesConfig(yaml, { ...ENV, EMPTY: "" })).toThrow(message);
@@ -148,6 +153,17 @@ describe("parseProfilesConfig", () => {
       [server("bearerToken: ${T}"), { T: "hunter2\nsecond" }],
       [server("").replace("http://k8s", "${T}"), { T: "hunter2" }],
       ["mcpServers:\n  k8s: { url: http://k8s/mcp, bearerToken: hunter2", {}],
+      [profile().replace("llm: gateway", "llm: ${T}"), { T: "hunter2" }],
+      ["${T}: 1", { T: "hunter2" }],
+      // A missing space makes the value part of the key.
+      [server("bearerToken:hunter2"), {}],
+      [server("headers: { Authorization:hunter2 }"), {}],
+      [server("headers: { Authorization: Bearer abc,hunter2 }"), {}],
+      // Unquoted, these characters mean something else in YAML.
+      ...["|", ">", "*", "}", "]", "{", "[", "!", "&", "%", "@", "`", ",", "'", '"', "#", "? "].flatMap((c): [string, Record<string, string>][] => [
+        [`mcpServers:\n  k8s:\n    url: ftp://k8s\n    bearerToken: ${c}hunter2\n`, {}],
+        [server(`bearerToken: ${c}hunter2`).replace("http://", "ftp://"), {}],
+      ]),
     ];
     for (const [yaml, env] of failures) {
       let error: unknown;
@@ -170,6 +186,8 @@ describe("parseProfilesConfig", () => {
   it("redacts secrets from text, whether referenced or written in the file", () => {
     const config = parseProfilesConfig(`${FULL}  \n`.replace("http://open:8080/mcp", "http://open:8080/mcp, bearerToken: inline-secret"), ENV);
     expect(config.redact("k8s-secret, inline-secret and Basic llm-secret")).toBe("${K8S_MCP_TOKEN}, [redacted] and [redacted]");
+    const headers = parseProfilesConfig(server('headers: { Authorization: "Bearer inline-secret", X-Auth: "${AUTH}" }'), { AUTH: "Token env-secret" });
+    expect(headers.redact("bad tokens inline-secret and env-secret")).toBe("bad tokens [redacted] and ${AUTH}");
     expect(config.redact("nothing here")).toBe("nothing here");
   });
 });

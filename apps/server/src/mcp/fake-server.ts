@@ -12,6 +12,8 @@ export interface FakeMcpServerOptions {
   /** Requests this rejects get a 401 with `rejection` as the body. */
   accept?: (headers: IncomingHttpHeaders) => boolean;
   rejection?: (headers: IncomingHttpHeaders) => string;
+  /** Where to redirect (307) a request, if at all. */
+  redirect?: (url: string, method: string) => string | undefined;
   /** Accept connections but never answer. */
   hang?: boolean;
 }
@@ -30,6 +32,11 @@ export class FakeMcpServer {
     this.server = createServer(async (req, res) => {
       this.requests.push({ method: req.method ?? "", headers: req.headers });
       if (this.options.hang) return;
+      const location = this.options.redirect?.(req.url ?? "", req.method ?? "");
+      if (location) {
+        res.writeHead(307, { location }).end();
+        return;
+      }
       if (this.options.accept && !this.options.accept(req.headers)) {
         res.writeHead(401).end(this.options.rejection?.(req.headers) ?? "unauthorized");
         return;

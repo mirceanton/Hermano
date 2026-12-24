@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Skeleton } from "@/components/ui/skeleton"
-import { useMcpServerStatus, useProfiles } from "@/lib/queries"
+import { useMcpServerStatus, useProfiles, useRecheckMcpServer } from "@/lib/queries"
 
 const POLICY_VARIANT = { allow: "default", ask: "secondary", deny: "destructive" } as const
 
@@ -61,9 +61,11 @@ function ToolTable({ tools, profile }: { tools: McpToolSummary[]; profile?: Prof
 }
 
 function McpServerSection({ server, profile }: { server: McpServerSummary; profile?: Profile }) {
-  const { data, error, isPending, isFetching, refetch } = useMcpServerStatus(server.name)
+  const { data, error } = useMcpServerStatus(server.name)
+  const recheck = useRecheckMcpServer(server.name)
 
-  const problem = data?.status === "unreachable" ? data.error : data ? undefined : error?.message
+  const problem = data?.status === "unreachable" ? data.error : (recheck.error ?? error)?.message
+  const checking = !problem && data?.status !== "reachable"
   const tools = data?.status === "reachable" ? data.tools : undefined
   const exceptions = profile?.mcpServers.find((s) => s.name === server.name)?.toolPolicies ?? {}
   const unmatched = tools ? Object.keys(exceptions).filter((name) => !tools.some((tool) => tool.name === name)) : []
@@ -72,7 +74,7 @@ function McpServerSection({ server, profile }: { server: McpServerSummary; profi
     <section className="flex flex-col gap-2" aria-label={`MCP server ${server.name}`}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <h3 className="text-sm font-medium">{server.name}</h3>
-        {isPending ? (
+        {checking ? (
           <Badge variant="outline">connecting…</Badge>
         ) : (
           <Badge variant={problem ? "destructive" : "default"}>{problem ? "unreachable" : "reachable"}</Badge>
@@ -85,13 +87,13 @@ function McpServerSection({ server, profile }: { server: McpServerSummary; profi
           size="icon-sm"
           className="ml-auto"
           aria-label={`Check ${server.name} again`}
-          disabled={isFetching}
-          onClick={() => void refetch()}
+          disabled={checking || recheck.isPending}
+          onClick={() => recheck.mutate()}
         >
-          <RefreshCw className={isFetching ? "size-3.5 animate-spin" : "size-3.5"} />
+          <RefreshCw className={checking || recheck.isPending ? "size-3.5 animate-spin" : "size-3.5"} />
         </Button>
       </div>
-      {isPending && <Skeleton className="h-10" />}
+      {checking && <Skeleton className="h-10" />}
       {problem && <p className="text-sm break-words text-destructive">{problem}</p>}
       {tools && <ToolTable tools={tools} profile={profile} />}
       {unmatched.length > 0 && (

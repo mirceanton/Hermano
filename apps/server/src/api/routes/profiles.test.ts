@@ -1,7 +1,7 @@
 import { Writable } from "node:stream";
 import type { McpServerStatus, ProfilesResponse } from "@hermano/shared";
-import Fastify from "fastify";
-import { afterEach, describe, expect, it } from "vitest";
+import Fastify, { type FastifyInstance } from "fastify";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { FakeMcpServer, type FakeMcpServerOptions } from "../../mcp/fake-server.js";
 import { parseProfilesConfig } from "../../profiles/config.js";
 import { registerProfileRoutes } from "./profiles.js";
@@ -28,9 +28,18 @@ async function startMcp(options: FakeMcpServerOptions = {}): Promise<FakeMcpServ
 function buildTestApp(yaml: string | null, env: Record<string, string> = {}, timeoutMs?: number) {
   let logs = "";
   const stream = new Writable({ write: (chunk, _encoding, done) => ((logs += String(chunk)), done()) });
-  const app = Fastify({ logger: { level: "trace", stream } });
+  const app: FastifyInstance = Fastify({ logger: { level: "trace", stream } });
   registerProfileRoutes(app, { profiles: yaml === null ? null : parseProfilesConfig(yaml, env) }, timeoutMs);
   return { app, logs: () => logs };
+}
+
+/** Polls a server's status, as the page does, until its check is done. */
+async function settledStatus(app: FastifyInstance, name: string): Promise<McpServerStatus> {
+  return vi.waitFor(async () => {
+    const status = (await app.inject(`/api/mcp-servers/${name}/status`)).json<McpServerStatus>();
+    expect(status.status).not.toBe("checking");
+    return status;
+  }, 3000);
 }
 
 const configFor = (kubernetes: string, broken = "http://127.0.0.1:1/mcp") => `
@@ -92,7 +101,7 @@ describe("profile routes", () => {
     const server = await startMcp();
     const { app } = buildTestApp(configFor(server.url), ENV);
 
-    expect((await app.inject("/api/mcp-servers/kubernetes/status")).json<McpServerStatus>()).toEqual({
+    expect(await settledStatus(app, "kubernetes")).toEqual({
       status: "reachable",
       tools: [
         { name: "pods_list", description: "Lists pods", readOnly: true, policies: { sre: "allow", trusting: "allow" } },
@@ -102,23 +111,26 @@ describe("profile routes", () => {
     });
   });
 
-  it("shows why a server is unreachable, while the others still answer", async () => {
+  it("answers at once while servers hang, and then shows why they are unreachable", async () => {
     const server = await startMcp();
     const hanging = await startMcp({ hang: true });
-    const { app } = buildTestApp(configFor(server.url, hanging.url), ENV, 200);
+    const { app } = buildTestApp(configFor(server.url, hanging.url), ENV, 500);
 
-    const answered: string[] = [];
-    const [broken, ok] = await Promise.all(
-      ["broken", "kubernetes"].map(async (name) => {
-        const status = (await app.inject(`/api/mcp-servers/${name}/status`)).json<McpServerStatus>();
-        answered.push(name);
-        return status;
-      }),
-    );
+    expect((await app.inject("/api/mcp-servers/broken/status")).json()).toEqual({ status: "checking" });
+    expect((await settledStatus(app, "kubernetes")).status).toBe("reachable");
+    expect((await app.inject("/api/mcp-servers/broken/status")).json()).toEqual({ status: "checking" });
+    expect(await settledStatus(app, "broken")).toEqual({ status: "unreachable", error: "the server did not answer within 0.5s" });
+  });
 
-    expect(broken).toEqual({ status: "unreachable", error: "the server did not answer within 0.2s" });
-    expect(ok!.status).toBe("reachable");
-    expect(answered).toEqual(["kubernetes", "broken"]);
+  it("checks a server again on request", async () => {
+    const server = await startMcp();
+    const { app } = buildTestApp(configFor(server.url), ENV);
+    await settledStatus(app, "kubernetes");
+    await server.stop();
+
+    expect((await app.inject("/api/mcp-servers/kubernetes/status")).json<McpServerStatus>().status).toBe("reachable");
+    expect((await app.inject({ method: "POST", url: "/api/mcp-servers/kubernetes/status" })).json()).toEqual({ status: "checking" });
+    expect((await settledStatus(app, "kubernetes")).status).toBe("unreachable");
   });
 
   it("answers 404 for a server that isn't configured", async () => {
@@ -130,9 +142,11 @@ describe("profile routes", () => {
     const server = await startMcp({ accept: () => false, rejection: (headers) => `bad token ${headers.authorization}` });
     const { app, logs } = buildTestApp(configFor(server.url), ENV);
 
-    const bodies = await Promise.all(
-      ["/api/profiles", "/api/mcp-servers/kubernetes/status", "/api/mcp-servers/broken/status"].map(async (url) => (await app.inject(url)).body),
-    );
+    const bodies = [
+      (await app.inject("/api/profiles")).body,
+      JSON.stringify(await settledStatus(app, "kubernetes")),
+      JSON.stringify(await settledStatus(app, "broken")),
+    ];
 
     expect(server.requests[0]!.headers.authorization).toBe("Bearer mcp-secret");
     expect(logs()).toContain("MCP server kubernetes is unreachable");
