@@ -1,6 +1,5 @@
-import type { Delegation, HitlRequestPart } from "@hermano/shared"
-import { ArrowLeft, CheckCheck, Send } from "lucide-react"
-import { useState, type FormEvent } from "react"
+import type { Delegation, HitlRequest } from "@hermano/shared"
+import { ArrowLeft, CheckCheck } from "lucide-react"
 import { Link, useParams } from "react-router"
 import { ConversationView } from "@/components/conversation-view"
 import { HitlRequestForm } from "@/components/hitl-form"
@@ -8,47 +7,9 @@ import { DelegationReport, DelegationTokens } from "@/components/delegation-repo
 import { SLOT_REASON, StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
-import { Textarea } from "@/components/ui/textarea"
 import { agentNameOf } from "@/lib/format"
-import { useApproveAllRemaining, useDelegationConversation, useReplyToDelegation } from "@/lib/queries"
+import { useApproveAllRemaining, useDelegationConversation } from "@/lib/queries"
 import { YOLO_WARNING } from "@/lib/yolo"
-
-/** Where you answer an agent that is waiting for input; the reply continues the same task. */
-function ReplyBox({ delegationId }: { delegationId: number }) {
-  const [text, setText] = useState("")
-  const reply = useReplyToDelegation(delegationId)
-
-  function handleSubmit(e: FormEvent) {
-    e.preventDefault()
-    if (!text.trim()) return
-    reply.mutate(text, { onSuccess: () => setText("") })
-  }
-
-  return (
-    <form onSubmit={handleSubmit} className="mt-6 flex flex-col gap-2 rounded-xl border border-primary/50 p-3">
-      <label htmlFor="reply" className="text-sm font-medium">
-        The agent is waiting for your reply
-      </label>
-      <Textarea
-        id="reply"
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        placeholder="Write your reply…"
-        disabled={reply.isPending}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) e.currentTarget.form?.requestSubmit()
-        }}
-      />
-      {reply.isError && <p className="text-sm text-destructive">{reply.error.message}</p>}
-      <div className="flex items-center gap-3">
-        <Button type="submit" disabled={reply.isPending || !text.trim()}>
-          <Send className="size-4" /> Send reply
-        </Button>
-        <span className="text-xs text-muted-foreground">Ctrl/Cmd + Enter to send</span>
-      </div>
-    </form>
-  )
-}
 
 /** Approves what the agent is waiting on, if it's a tool approval, and everything it asks to approve for the rest of the run. */
 function ApproveAllButton({ delegationId }: { delegationId: number }) {
@@ -59,7 +20,7 @@ function ApproveAllButton({ delegationId }: { delegationId: number }) {
         variant="outline"
         disabled={approveAll.isPending}
         onClick={() => {
-          if (window.confirm(`Approve this and every later tool approval in this run without asking again? Questions and sign-in links still wait for you. ${YOLO_WARNING}`)) {
+          if (window.confirm(`Approve this and every later tool approval in this run without asking again? Questions still wait for you. ${YOLO_WARNING}`)) {
             approveAll.mutate()
           }
         }}
@@ -72,7 +33,7 @@ function ApproveAllButton({ delegationId }: { delegationId: number }) {
 }
 
 /** Identifies a request, so that answering one leaves what was filled in for the others alone. */
-function requestKey(request: HitlRequestPart): string {
+function requestKey(request: HitlRequest): string {
   return `${request.type}:${request.type === "approval_request" ? request.tools.map((tool) => tool.id).join() : request.id}`
 }
 
@@ -113,7 +74,6 @@ export function DelegationChatPage() {
         <HitlRequestForm key={requestKey(request)} delegationId={delegation.id} request={request} />
       ))}
       {pendingRequests.length > 1 && <p className="mt-4 text-sm text-muted-foreground">The agent continues once all of these are answered.</p>}
-      {delegation.state === "awaiting_input" && pendingRequests.length === 0 && <ReplyBox delegationId={delegation.id} />}
 
       {running && delegation.state !== "pending" && !delegation.yolo && <ApproveAllButton delegationId={delegation.id} />}
       {running && delegation.yolo && <p className="mt-4 text-sm text-muted-foreground">Yolo mode is on: tool approvals are approved automatically.</p>}

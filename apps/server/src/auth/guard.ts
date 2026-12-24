@@ -15,10 +15,9 @@ const PUBLIC_ROUTES = new Set([
   "/auth/login",
   "/auth/callback",
   "/auth/logout",
-  // Alertmanager and agents can never hold a session cookie or perform the
-  // OIDC dance: these two check their own bearer tokens in their handlers.
+  // Alertmanager can never hold a session cookie or perform the OIDC dance:
+  // the handler checks its own, optional bearer token.
   "/api/webhook",
-  "/mcp",
 ]);
 
 /**

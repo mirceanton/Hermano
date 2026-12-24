@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { and, asc, eq, inArray } from "drizzle-orm";
 import type { ChatCompletionAssistantMessageParam, ChatCompletionUserMessageParam } from "openai/resources/chat/completions";
 import type { ConversationPart, HitlToolDecision } from "@hermano/shared";
-import { buildHitlResponse, InvalidDecisionError } from "../a2a/hitl.js";
 import type { DbClient } from "../db/client.js";
 import { agentRunMessages, agentRuns, agentRunToolCalls, delegationEntries, type AgentRunToolCallRow } from "../db/schema.js";
 import { appendConversationEntries } from "../delegate/conversation.js";
@@ -10,8 +9,9 @@ import { addTokenUsage, finishWithReport, markAwaitingInput, markResumed, markRu
 import { answersText, decisionText } from "./approval.js";
 import { answersResult } from "./ask.js";
 import { capResult } from "./context.js";
+import { checkAnswers, checkDecisions } from "./decisions.js";
 import { parseArguments, type LlmTurn } from "./llm.js";
-import { approvalRequest, callsAwaitingInput, questionRequest, toRequests } from "./requests.js";
+import { callsAwaitingInput, questionRequest, toRequests } from "./requests.js";
 import type { ServerStatus } from "./tools.js";
 
 /**
@@ -161,7 +161,7 @@ function recordAnswer(db: DbClient, delegationId: number, call: AgentRunToolCall
  * InvalidDecisionError, storing nothing, unless every call is decided exactly once.
  */
 export function saveDecisions(db: DbClient, delegationId: number, calls: AgentRunToolCallRow[], decisions: HitlToolDecision[], author: string): void {
-  buildHitlResponse(approvalRequest(calls), { type: "tool_approval", decisions });
+  checkDecisions(calls, decisions);
   db.transaction(() => {
     for (const { id, approved, reason } of decisions) {
       db.update(agentRunToolCalls)
@@ -180,17 +180,12 @@ export function saveDecisions(db: DbClient, delegationId: number, calls: AgentRu
  * answered, with its own choices if it has any.
  */
 export function saveAnswers(db: DbClient, delegationId: number, call: AgentRunToolCallRow, answers: string[][], author: string): void {
-  const request = questionRequest(call);
-  buildHitlResponse(request, { type: "ask_user", answers });
-  request.questions.forEach(({ choices }, i) => {
-    const picks = answers[i]!;
-    if (choices.length > 0 && picks.some((pick) => !choices.includes(pick))) throw new InvalidDecisionError(`question ${i + 1} has an answer that isn't one of its choices`);
-    if (new Set(picks).size < picks.length) throw new InvalidDecisionError(`question ${i + 1} has the same answer twice`);
-  });
+  const { questions } = questionRequest(call);
+  checkAnswers(questions, answers);
   db.transaction(() => {
     db.update(agentRunToolCalls).set({ decidedBy: author, decidedAt: new Date() }).where(eq(agentRunToolCalls.id, call.id)).run();
-    recordAnswer(db, delegationId, call, answersText(request.questions, answers), author);
-    saveCallResult(db, delegationId, call, answersResult(request.questions, answers));
+    recordAnswer(db, delegationId, call, answersText(questions, answers), author);
+    saveCallResult(db, delegationId, call, answersResult(questions, answers));
   });
 }
 

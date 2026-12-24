@@ -4,15 +4,13 @@ import { describe, expect, it } from "vitest";
 import { alerts, delegations } from "../db/schema.js";
 import { createTestDb } from "../db/test-helpers.js";
 import {
-  cancelRunningDelegation,
   getDelegationStats,
   getLatestDelegation,
+  finishWithReport,
   markDispatchFailed,
-  markDispatched,
+  markCancelled,
+  markRunStarted,
   markManualDelegation,
-  recordAgentReport,
-  ReportRejectedError,
-  NoCancellableDelegationError,
   recordDelegationOutcome,
   markAwaitingInput,
   markResumed,
@@ -41,7 +39,7 @@ function createAlert(db: ReturnType<typeof createTestDb>, fingerprint = "fp1") {
 function startManualDelegation(db: ReturnType<typeof createTestDb>) {
   const alert = createAlert(db);
   markManualDelegation(db, alert.id);
-  return alert;
+  return getLatestDelegation(db, alert.id)!;
 }
 
 const TIMEOUTS = { dispatchTimeoutMs: 60_000, awaitingInputTimeoutMs: 60_000 };
@@ -49,14 +47,13 @@ const TIMEOUTS = { dispatchTimeoutMs: 60_000, awaitingInputTimeoutMs: 60_000 };
 describe("delegation state transitions", () => {
   it("starts pending with no outcome", () => {
     const db = createTestDb();
-    const alert = startManualDelegation(db);
-    expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "pending", outcome: null });
+    expect(startManualDelegation(db)).toMatchObject({ state: "pending", outcome: null });
   });
 
   it("snapshots yolo on a manual delegation only when asked", () => {
     const db = createTestDb();
     const plain = startManualDelegation(db);
-    expect(getLatestDelegation(db, plain.id)!.ruleSnapshot).toEqual({ name: "manual" });
+    expect(plain.ruleSnapshot).toEqual({ name: "manual" });
 
     const otherDb = createTestDb();
     const yolo = createAlert(otherDb);
@@ -66,70 +63,53 @@ describe("delegation state transitions", () => {
 
   it("pending -> running on dispatch", () => {
     const db = createTestDb();
-    const alert = startManualDelegation(db);
-    markDispatched(db, alert.id, "run-1");
-    expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "running", outcome: null, runId: "run-1" });
+    const { id, alertId } = startManualDelegation(db);
+    markRunStarted(db, id);
+    expect(getLatestDelegation(db, alertId)).toMatchObject({ state: "running", outcome: null });
   });
 
   it("pending -> finished/dispatch_failed when dispatch fails", () => {
     const db = createTestDb();
-    const alert = startManualDelegation(db);
-    markDispatchFailed(db, alert.id, "boom");
-    expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "finished", outcome: "dispatch_failed", summary: "boom" });
+    const { id, alertId } = startManualDelegation(db);
+    markDispatchFailed(db, id, "boom");
+    expect(getLatestDelegation(db, alertId)).toMatchObject({ state: "finished", outcome: "dispatch_failed", summary: "boom" });
   });
 
   it.each(["resolved", "failed", "timed_out"] as const)("running -> finished/%s when the run ends", (outcome) => {
     const db = createTestDb();
-    const alert = startManualDelegation(db);
-    markDispatched(db, alert.id, "run-1");
-    expect(recordDelegationOutcome(db, alert.id, outcome, "done")).toBe(true);
-    expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "finished", outcome, summary: "done" });
+    const { id, alertId } = startManualDelegation(db);
+    markRunStarted(db, id);
+    expect(recordDelegationOutcome(db, id, outcome, "done")).toBe(true);
+    expect(getLatestDelegation(db, alertId)).toMatchObject({ state: "finished", outcome, summary: "done" });
   });
 
   it("does not record an outcome for a delegation that isn't running", () => {
     const db = createTestDb();
-    const alert = startManualDelegation(db);
-    expect(recordDelegationOutcome(db, alert.id, "resolved", "done")).toBe(false);
-    expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "pending", outcome: null });
+    const { id, alertId } = startManualDelegation(db);
+    expect(recordDelegationOutcome(db, id, "resolved", "done")).toBe(false);
+    expect(getLatestDelegation(db, alertId)).toMatchObject({ state: "pending", outcome: null });
   });
 
   it("running -> finished/cancelled on cancel, and a second cancel has nothing to cancel", () => {
     const db = createTestDb();
-    const alert = startManualDelegation(db);
-    markDispatched(db, alert.id, "run-1");
-    cancelRunningDelegation(db, alert.id, "cancelled by user");
-    expect(getLatestDelegation(db, alert.id)).toMatchObject({ state: "finished", outcome: "cancelled" });
-    expect(() => cancelRunningDelegation(db, alert.id, "again")).toThrow(NoCancellableDelegationError);
+    const { id, alertId } = startManualDelegation(db);
+    markRunStarted(db, id);
+    expect(markCancelled(db, id, "cancelled by user")).toBe(true);
+    expect(getLatestDelegation(db, alertId)).toMatchObject({ state: "finished", outcome: "cancelled" });
+    expect(markCancelled(db, id, "again")).toBe(false);
   });
 
-  it("a delegation that already holds an agent report keeps it when cancelled or swept", () => {
+  it("the first outcome of a delegation stands", () => {
     const db = createTestDb();
-    const cancelled = createAlert(db, "fp-cancelled");
-    const swept = createAlert(db, "fp-swept");
-    const old = new Date(Date.now() - 3_600_000);
-    const base = { ruleSnapshot: { name: "manual" }, delegatedAt: old, createdAt: old, state: "running" as const, dispatchedAt: old };
-    const a = db.insert(delegations).values({ ...base, alertId: cancelled.id, runId: "run-1" }).returning().get();
-    const b = db.insert(delegations).values({ ...base, alertId: swept.id, runId: "run-2" }).returning().get();
-    recordAgentReport(db, a.delegationToken!, { outcome: "resolved", summary: "fixed" });
-    recordAgentReport(db, b.delegationToken!, { outcome: "needs_human", summary: "stuck" });
+    const { id, alertId } = startManualDelegation(db);
+    markRunStarted(db, id);
+    expect(finishWithReport(db, id, { outcome: "mitigated", summary: "scaled up", actionsTaken: [] })).toBe(true);
 
-    cancelRunningDelegation(db, cancelled.id, "cancelled by user");
-    sweepStaleDelegations(db, 60_000, TIMEOUTS);
-
-    expect(getLatestDelegation(db, cancelled.id)).toMatchObject({ state: "finished", outcome: "resolved", summary: "fixed" });
-    expect(getLatestDelegation(db, swept.id)).toMatchObject({ state: "finished", outcome: "needs_human", summary: "stuck" });
-  });
-
-  it("refuses to record Hermano's own outcome over an agent report, and refuses a second report", () => {
-    const db = createTestDb();
-    const alert = startManualDelegation(db);
-    markDispatched(db, alert.id, "run-1");
-    const token = getLatestDelegation(db, alert.id)!.delegationToken!;
-    recordAgentReport(db, token, { outcome: "mitigated", summary: "scaled up", actionsTaken: [] });
-
-    expect(recordDelegationOutcome(db, alert.id, "unreported", "no report")).toBe(false);
-    expect(() => recordAgentReport(db, token, { outcome: "failed", summary: "no" })).toThrow(ReportRejectedError);
-    expect(getLatestDelegation(db, alert.id)).toMatchObject({ outcome: "mitigated", actionsTaken: null });
+    expect(finishWithReport(db, id, { outcome: "failed", summary: "no" })).toBe(false);
+    expect(recordDelegationOutcome(db, id, "unreported", "no report")).toBe(false);
+    expect(markDispatchFailed(db, id, "boom")).toBe(false);
+    expect(markCancelled(db, id, "cancelled by user")).toBe(false);
+    expect(getLatestDelegation(db, alertId)).toMatchObject({ outcome: "mitigated", summary: "scaled up", actionsTaken: null });
   });
 
   it("the sweeper honours a delegation's own timeouts over the global ones", () => {
@@ -138,12 +118,12 @@ describe("delegation state transitions", () => {
     const base = { delegatedAt: old, createdAt: old };
     const running = (fp: string, ruleSnapshot: { name: string; dispatchTimeoutMs?: number }) => {
       const alert = createAlert(db, fp);
-      db.insert(delegations).values({ ...base, ruleSnapshot, alertId: alert.id, state: "running", runId: fp, dispatchedAt: old }).run();
+      db.insert(delegations).values({ ...base, ruleSnapshot, alertId: alert.id, state: "running", dispatchedAt: old }).run();
       return alert;
     };
     const waiting = (fp: string, ruleSnapshot: { name: string; awaitingInputTimeoutMs?: number }) => {
       const alert = createAlert(db, fp);
-      db.insert(delegations).values({ ...base, ruleSnapshot, alertId: alert.id, state: "awaiting_input", runId: fp, dispatchedAt: old, awaitingSince: old }).run();
+      db.insert(delegations).values({ ...base, ruleSnapshot, alertId: alert.id, state: "awaiting_input", dispatchedAt: old, awaitingSince: old }).run();
       return alert;
     };
     const longRun = running("fp-long-run", { name: "slow", dispatchTimeoutMs: 7_200_000 });
@@ -153,9 +133,9 @@ describe("delegation state transitions", () => {
     const globalWait = waiting("fp-global-wait", { name: "plain" });
 
     // The global timeouts (30m) have passed for everything but what a rule gave more time.
-    const result = sweepStaleDelegations(db, 60_000, { dispatchTimeoutMs: 1_800_000, awaitingInputTimeoutMs: 1_800_000 });
+    const result = sweepStaleDelegations(db, { dispatchTimeoutMs: 1_800_000, awaitingInputTimeoutMs: 1_800_000 });
 
-    expect(result).toEqual({ failed: 0, timedOut: 3 });
+    expect(result.map((row) => row.alertId).sort()).toEqual([shortRun.id, globalRun.id, globalWait.id]);
     expect(getLatestDelegation(db, longRun.id)!.state).toBe("running");
     expect(getLatestDelegation(db, shortRun.id)).toMatchObject({ state: "finished", outcome: "timed_out" });
     expect(getLatestDelegation(db, globalRun.id)).toMatchObject({ state: "finished", outcome: "timed_out" });
@@ -163,23 +143,7 @@ describe("delegation state transitions", () => {
     expect(getLatestDelegation(db, globalWait.id)).toMatchObject({ state: "finished", outcome: "timed_out" });
   });
 
-  it("the sweeper finishes stale pending rows as dispatch_failed and stale running rows as timed_out", () => {
-    const db = createTestDb();
-    const pendingAlert = createAlert(db, "fp-pending");
-    const runningAlert = createAlert(db, "fp-running");
-    const old = new Date(Date.now() - 3_600_000);
-    const base = { ruleSnapshot: { name: "manual" }, delegatedAt: old, createdAt: old };
-    db.insert(delegations).values({ ...base, alertId: pendingAlert.id, state: "pending" }).run();
-    db.insert(delegations)
-      .values({ ...base, alertId: runningAlert.id, state: "running", runId: "run-1", dispatchedAt: old })
-      .run();
-
-    expect(sweepStaleDelegations(db, 60_000, TIMEOUTS)).toEqual({ failed: 1, timedOut: 1 });
-    expect(getLatestDelegation(db, pendingAlert.id)).toMatchObject({ state: "finished", outcome: "dispatch_failed" });
-    expect(getLatestDelegation(db, runningAlert.id)).toMatchObject({ state: "finished", outcome: "timed_out" });
-  });
-
-  it("the sweeper leaves delegations to the built-in agent alone while they are pending or wait for a slot", () => {
+  it("the sweeper leaves delegations alone while they are pending or wait for a slot", () => {
     const db = createTestDb();
     const old = new Date(Date.now() - 3_600_000);
     const base = { ruleSnapshot: { name: "rule", profile: "sre" }, delegatedAt: old, createdAt: old };
@@ -187,7 +151,7 @@ describe("delegation state transitions", () => {
     db.insert(delegations).values({ ...base, alertId: createAlert(db, "fp-queued").id, state: "running", dispatchedAt: old, queuedSince: new Date() }).run();
     db.insert(delegations).values({ ...base, alertId: createAlert(db, "fp-running").id, state: "running", dispatchedAt: old }).run();
 
-    expect(sweepStaleDelegations(db, 60_000, TIMEOUTS)).toEqual({ failed: 0, timedOut: 1 });
+    expect(sweepStaleDelegations(db, TIMEOUTS)).toMatchObject([{ outcome: "timed_out", summary: "gave up waiting for the agent to finish" }]);
   });
 });
 
@@ -236,24 +200,11 @@ describe("getDelegationStats", () => {
     expect(stats.successRate).toBeCloseTo(4 / 8);
   });
 
-  it("ignores outcomes reported by delegations that haven't finished", () => {
-    const db = createTestDb();
-    const { id } = createAlert(db);
-    addDelegation(db, id, "running", "resolved");
-    addDelegation(db, id, "awaiting_input", "needs_human");
-    addDelegation(db, id, "finished", "failed");
-
-    const stats = getDelegationStats(db);
-    expect(stats.outcomeCounts.resolved).toBe(0);
-    expect(stats.outcomeCounts.needs_human).toBe(0);
-    expect(stats.successRate).toBe(0);
-  });
-
-  it("counts delegations awaiting input, whatever outcome they have reported", () => {
+  it("counts delegations awaiting input", () => {
     const db = createTestDb();
     const { id } = createAlert(db);
     addDelegation(db, id, "awaiting_input");
-    addDelegation(db, id, "awaiting_input", "mitigated");
+    addDelegation(db, id, "awaiting_input");
     addDelegation(db, id, "running");
     addDelegation(db, id, "finished", "resolved");
 
@@ -267,7 +218,7 @@ describe("awaiting input", () => {
     const dispatchedAt = new Date(Date.now() - dispatchedAgoMs);
     return db
       .insert(delegations)
-      .values({ alertId: alert.id, ruleSnapshot: { name: "manual" }, state: "running", runId: "run-1", delegatedAt: dispatchedAt, dispatchedAt, createdAt: dispatchedAt })
+      .values({ alertId: alert.id, ruleSnapshot: { name: "manual" }, state: "running", delegatedAt: dispatchedAt, dispatchedAt, createdAt: dispatchedAt })
       .returning()
       .get();
   }
@@ -300,9 +251,9 @@ describe("awaiting input", () => {
     const waiting = runningDelegation(db, "fp-waiting");
     markAwaitingInput(db, waiting.id);
 
-    const result = sweepStaleDelegations(db, 60_000, { dispatchTimeoutMs: 30 * 60_000, awaitingInputTimeoutMs: 30 * 60_000 });
+    const result = sweepStaleDelegations(db, { dispatchTimeoutMs: 30 * 60_000, awaitingInputTimeoutMs: 30 * 60_000 });
 
-    expect(result.timedOut).toBe(2);
+    expect(result).toHaveLength(2);
     expect(getLatestDelegation(db, fresh.alertId)?.state).toBe("running");
     expect(getLatestDelegation(db, stale.alertId)).toMatchObject({ state: "finished", outcome: "timed_out" });
     expect(getLatestDelegation(db, waited.alertId)).toMatchObject({ state: "finished", outcome: "timed_out" });

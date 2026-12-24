@@ -18,6 +18,8 @@ export interface FakeMcpServerOptions {
   redirect?: (url: string, method: string) => string | undefined;
   /** The status to answer a request with instead of handling it, if any. */
   respond?: () => number | undefined;
+  /** How long it takes to answer a request; as fast as possible by default. */
+  latencyMs?: number;
   /** Accept connections but never answer. */
   hang?: boolean;
 }
@@ -46,6 +48,8 @@ export class FakeMcpServer {
         if (!res.writableEnded) this.dropped++;
       });
       if (this.options.hang) return;
+      const { latencyMs } = this.options;
+      if (latencyMs) await new Promise((resolve) => setTimeout(resolve, latencyMs));
       const status = this.options.respond?.();
       if (status) {
         res.writeHead(status).end();

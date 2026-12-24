@@ -13,6 +13,8 @@ const CONNECT_TIMEOUT_MS = 15_000;
 const MAX_CONNECT_DELAY_MS = 15_000;
 /** How long a run that continues waits for the rest of its servers once one is reachable. After a reboot, some take longer to start than others. */
 const STRAGGLER_GRACE_MS = 60_000;
+/** What is left for the last attempt within that time. A server that is up needs a moment to connect to, too. */
+const LAST_ATTEMPT_MS = 5_000;
 /** How long a server that couldn't be reached is left alone before a call of one of its tools tries again. */
 const RETRY_FOR_CALL_MS = 10_000;
 /** The same for the attempts that are made in the background, whether or not anything needs the server. */
@@ -104,7 +106,9 @@ export class RunTools {
   private async connectAll({ patient, missing = [], onWaiting }: ConnectOptions): Promise<void> {
     const since = Date.now();
     for (let attempt = 1; ; attempt++) {
-      await this.connectToMissing(patient ? since + STRAGGLER_GRACE_MS : Infinity);
+      // Those that come back together with the first one, however late, get a chance to connect as well.
+      const graceEnd = this.servers.some((server) => server.connection) ? since + STRAGGLER_GRACE_MS : Math.max(since + STRAGGLER_GRACE_MS, Date.now() + LAST_ATTEMPT_MS);
+      await this.connectToMissing(patient ? graceEnd : Infinity);
       this.signal.throwIfAborted();
       const unreachable = this.servers.filter((server) => !server.connection);
       if (unreachable.length === 0) return;
@@ -114,7 +118,9 @@ export class RunTools {
       if (!patient) throw new McpServerError(describeUnreachable(this.status()));
       onWaiting?.(this.status(), waited);
       const delay = backoffDelay(attempt, MAX_CONNECT_DELAY_MS);
-      await sleep(noneReachable ? delay : Math.min(delay, STRAGGLER_GRACE_MS - waited), this.signal);
+      const left = STRAGGLER_GRACE_MS - waited;
+      const untilLastAttempt = left - LAST_ATTEMPT_MS;
+      await sleep(noneReachable ? delay : untilLastAttempt > 0 ? Math.min(delay, untilLastAttempt) : left, this.signal);
     }
   }
 

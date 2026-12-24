@@ -67,12 +67,12 @@ export function truncate(s: string, max: number): string {
   return chars.slice(0, max).join("") + "…"
 }
 
-/** The agent a delegation went to, falling back to the legacy profile name that old history carries instead. */
+/** The profile a delegation went to, or in old history the agent. */
 export function agentNameOf(rule: RuleSnapshot): string | undefined {
   return rule.agent ?? rule.profile
 }
 
-/** The tokens a delegation used, e.g. "1,200 input · 300 output · 1,500 total". Null when there is nothing to say: nothing was used yet, or an A2A agent handled it. */
+/** The tokens a delegation used, e.g. "1,200 input · 300 output · 1,500 total". Null when there is nothing to say: nothing was used yet, or it is from before usage was recorded. */
 export function formatTokens({ inputTokens, outputTokens, totalTokens, tokensIncomplete }: Pick<Delegation, "inputTokens" | "outputTokens" | "totalTokens" | "tokensIncomplete">): string | null {
   if (totalTokens == null) return tokensIncomplete ? "Unknown: the LLM gateway doesn't report them" : null
   const count = (tokens: number | null) => (tokens == null ? "unknown" : `${tokensIncomplete ? "at least " : ""}${tokens.toLocaleString()}`)

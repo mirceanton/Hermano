@@ -12,19 +12,10 @@ services:
       # unset to accept any request, since Alertmanager can't do OIDC.
       # HERMANO_WEBHOOK_SHARED_SECRET: changeme
 
-      # A2A agent card URL of the default agent. Leave HERMANO_AGENT_URL unset
-      # to manage agents on the Settings page instead (with none, delegations
-      # end as dispatch_failed).
-      # HERMANO_AGENT_URL: http://agent.ai.svc.cluster.local:8080/.well-known/agent-card.json
-      # HERMANO_AGENT_TOKEN: changeme
-
-      # LLM connections, MCP servers and profiles for the built-in agent
+      # LLM connections, MCP servers and profiles for the agent
       # (mount the file too, e.g. ./hermano.yaml:/config/hermano.yaml:ro).
+      # Without it, delegations end as dispatch_failed.
       # HERMANO_CONFIG_FILE: /config/hermano.yaml
-
-      # Bearer token agents present to Hermano's MCP server at /mcp to report
-      # outcomes (report_outcome). Also settable on the Settings page.
-      # HERMANO_MCP_TOKEN: changeme
 
       # Alertmanager's read API — leave unset to rely solely on webhook
       # delivery for resolving alerts. When set, Hermano periodically

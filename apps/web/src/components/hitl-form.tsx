@@ -1,7 +1,7 @@
-import { escapeDeceptiveProse, type HitlDecision, type HitlQuestion, type HitlRequestPart, type HitlTool } from "@hermano/shared"
+import { escapeDeceptiveProse, type HitlDecision, type HitlQuestion, type HitlRequest, type HitlTool } from "@hermano/shared"
 import { Check, X } from "lucide-react"
 import { useId, useState, type ReactNode } from "react"
-import { SignInLink, ToolCallSummary } from "@/components/hitl-request"
+import { ToolCallSummary } from "@/components/hitl-request"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { useSubmitDecision } from "@/lib/queries"
@@ -135,12 +135,12 @@ function SubmitButton({ children, disabled, onClick }: { children: ReactNode; di
 }
 
 /**
- * Where you answer the structured request an agent is waiting on — Approve /
- * Reject for each tool call, an answer to each question, or Continue / Decline
- * for a sign-in link. Nothing can be submitted until the answer is complete;
- * if the agent turns the answer down, its error shows and the request stays.
+ * Where you answer the structured request the agent is waiting on — Approve /
+ * Reject for each tool call, or an answer to each question. Nothing can be
+ * submitted until the answer is complete; if it is turned down, the error
+ * shows and the request stays.
  */
-export function HitlRequestForm({ delegationId, request }: { delegationId: number; request: HitlRequestPart }) {
+export function HitlRequestForm({ delegationId, request }: { delegationId: number; request: HitlRequest }) {
   const submit = useSubmitDecision(delegationId)
   const send = (decision: HitlDecision) => submit.mutate(decision)
 
@@ -149,20 +149,6 @@ export function HitlRequestForm({ delegationId, request }: { delegationId: numbe
       <div className="text-sm font-medium">The agent is waiting for your {request.type === "question_request" ? "answer" : "decision"}</div>
       {request.type === "approval_request" && <ApprovalForm tools={request.tools} onSubmit={send} pending={submit.isPending} />}
       {request.type === "question_request" && <QuestionForm id={request.id} questions={request.questions} onSubmit={send} pending={submit.isPending} />}
-      {request.type === "sign_in_request" && (
-        <>
-          <SignInLink signIn={request} />
-          <p className="text-xs text-muted-foreground">Open the link and finish signing in there, then continue.</p>
-          <div className="flex gap-2">
-            <Button type="button" disabled={submit.isPending} onClick={() => send({ type: "sign_in", action: "continue" })}>
-              Continue
-            </Button>
-            <Button type="button" variant="outline" disabled={submit.isPending} onClick={() => send({ type: "sign_in", action: "decline" })}>
-              Decline
-            </Button>
-          </div>
-        </>
-      )}
       {submit.isError && <p className="text-sm text-destructive">{submit.error.message}</p>}
     </div>
   )

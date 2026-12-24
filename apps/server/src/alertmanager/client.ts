@@ -24,9 +24,7 @@ interface GettableAlert {
  * Minimal read-only HTTP client for Alertmanager's Alerts API
  * (GET /api/v2/alerts) — used only by reconcile/reconcile.ts to double-check
  * that alerts Hermano still considers active are actually still active per
- * Alertmanager, independent of webhook delivery (see issue #20). Unrelated
- * to A2aClient/a2a/client.ts, which talks to a completely different
- * service.
+ * Alertmanager, independent of webhook delivery (see issue #20).
  */
 export class AlertmanagerClient {
   private readonly baseUrl: string;

@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
 import type { MessageTemplatePreview } from "@hermano/shared";
-import { DEFAULT_MESSAGE_TEMPLATE, renderMessageTemplate, TEMPLATE_VARIABLES, templateVariables } from "../../a2a/template.js";
+import { DEFAULT_MESSAGE_TEMPLATE, renderMessageTemplate, TEMPLATE_VARIABLES, templateVariables } from "../../delegate/template.js";
 import { getAlertById, getLatestAlert } from "../../alerts/queries.js";
 import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";

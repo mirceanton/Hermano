@@ -1,6 +1,5 @@
 import { EventEmitter, once } from "node:events";
 import type { DelegationOutcome, HitlDecision } from "@hermano/shared";
-import { InvalidDecisionError } from "../a2a/hitl.js";
 import type { ParallelRunLimits, RunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AlertRow, DelegationRow } from "../db/schema.js";
@@ -87,14 +86,10 @@ export function submitRunDecision(db: DbClient, delegationId: number, decision: 
     const approvals = calls.filter((call) => !isQuestion(call));
     if (approvals.length === 0) throw new NoPendingRequestError();
     saveDecisions(db, delegationId, approvals, decision.decisions, author);
-  } else if (decision.type === "ask_user") {
-    // Without its ID, an answer could end up with a question asked since.
-    if (!decision.id) throw new InvalidDecisionError("the answer doesn't say which question it is for");
+  } else {
     const question = calls.find((call) => isQuestion(call) && String(call.id) === decision.id);
     if (!question) throw new NoPendingRequestError();
     saveAnswers(db, delegationId, question, decision.answers, author);
-  } else {
-    throw new InvalidDecisionError("the decision doesn't match what the agent asked");
   }
   activeRuns.get(delegationId)?.events.emit("answered");
 }
@@ -131,9 +126,9 @@ export interface BuiltinRunOptions {
   onAwaitingInput?: ((alert: AlertRow, delegationId: number, question: string) => void) | undefined;
 }
 
-/** Why a delegation to a profile can't start, or be resumed. */
-function missingProfileReason(name: string): string {
-  return `profile "${name}" doesn't exist in the config file`;
+/** Why a delegation can't start, or be resumed. Null when it was made without a profile: neither its rule named one nor was there a default. */
+function missingProfileReason(name: string | null): string {
+  return name === null ? "there was no default profile to handle the alert: define one in the config file (HERMANO_CONFIG_FILE)" : `profile "${name}" doesn't exist in the config file`;
 }
 
 /**
@@ -146,10 +141,10 @@ function missingProfileReason(name: string): string {
  */
 export async function runDelegation(db: DbClient, config: ProfilesConfig | null, alert: AlertRow, delegation: DelegationRow, opts: BuiltinRunOptions): Promise<void> {
   if (suspended.has(db)) return;
-  const profileName = delegation.ruleSnapshot.profile ?? "";
-  const profile = config?.profiles.get(profileName);
+  const profileName = delegation.ruleSnapshot.profile ?? null;
+  const profile = config?.profiles.get(profileName ?? "");
   const dispatchFailed = (reason: string) => {
-    if (markDispatchFailed(db, alert.id, reason, delegation.id)) opts.onOutcome?.(alert, "dispatch_failed", reason);
+    if (markDispatchFailed(db, delegation.id, reason)) opts.onOutcome?.(alert, "dispatch_failed", reason);
   };
   if (!config || !profile) {
     const reason = missingProfileReason(profileName);
@@ -276,7 +271,7 @@ function finish(db: DbClient, alert: AlertRow, delegationId: number, end: Exclud
 
 /** Records Hermano's own outcome for a run, unless the delegation has ended already. */
 function record(db: DbClient, alert: AlertRow, delegationId: number, outcome: DelegationOutcome, summary: string, opts: BuiltinRunOptions): void {
-  if (!recordDelegationOutcome(db, alert.id, outcome, summary, delegationId)) return;
+  if (!recordDelegationOutcome(db, delegationId, outcome, summary)) return;
   console.info(`delegate: the run for ${alert.fingerprint} ended (outcome=${outcome})`);
   opts.onOutcome?.(alert, outcome, summary);
 }

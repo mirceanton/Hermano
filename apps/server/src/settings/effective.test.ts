@@ -15,21 +15,20 @@ describe("effectiveDispatchConfig", () => {
   it("uses the DB value when the env var is unset", () => {
     const config = loadConfig(BASE_ENV);
     const db = createTestDb();
-    updateSettingsRow(db, { dispatchTimeoutMs: 120_000, awaitingInputTimeoutMs: 60_000, pollIntervalMs: 500 });
+    updateSettingsRow(db, { dispatchTimeoutMs: 120_000, awaitingInputTimeoutMs: 60_000 });
 
     const effective = effectiveDispatchConfig(config, getSettingsRow(db));
     expect(effective.dispatchTimeoutMs).toBe(120_000);
     expect(effective.awaitingInputTimeoutMs).toBe(60_000);
-    expect(effective.pollIntervalMs).toBe(500);
   });
 
   it("prefers the env var over a DB value when both are set", () => {
-    const config = loadConfig({ ...BASE_ENV, HERMANO_POLL_INTERVAL_MS: "1000" });
+    const config = loadConfig({ ...BASE_ENV, HERMANO_DISPATCH_TIMEOUT_MS: "1000" });
     const db = createTestDb();
-    updateSettingsRow(db, { pollIntervalMs: 500 });
+    updateSettingsRow(db, { dispatchTimeoutMs: 500 });
 
     const effective = effectiveDispatchConfig(config, getSettingsRow(db));
-    expect(effective.pollIntervalMs).toBe(1000);
+    expect(effective.dispatchTimeoutMs).toBe(1000);
   });
 
   it("prefers HERMANO_AWAITING_INPUT_TIMEOUT_MS over the Settings page", () => {
@@ -47,7 +46,6 @@ describe("effectiveDispatchConfig", () => {
     const effective = effectiveDispatchConfig(config, getSettingsRow(db));
     expect(effective.dispatchTimeoutMs).toBe(30 * 60_000);
     expect(effective.awaitingInputTimeoutMs).toBe(24 * 60 * 60_000);
-    expect(effective.pollIntervalMs).toBe(3_000);
   });
 });
 
