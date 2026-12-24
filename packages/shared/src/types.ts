@@ -12,7 +12,12 @@ export type HermanoDelegationOutcome = "timed_out" | "limit_exceeded" | "cancell
 /** How a finished delegation ended. Null until the delegation's state is `finished`. */
 export type DelegationOutcome = AgentDelegationOutcome | HermanoDelegationOutcome;
 
+/** Which limit on parallel runs keeps a run of the built-in agent waiting: the one on all runs, or the one on runs of the same rule. */
+export type ParallelRunLimit = "global" | "rule";
+
 export interface RuleSnapshot {
+  /** The rule's ID, which outlives the rule here. Absent for "manual" delegations and old history. */
+  id?: number;
   name: string;
   /** Absent for "manual" delegations (operator-triggered, not caused by any rule). */
   matchers?: LabelMap;
@@ -29,6 +34,8 @@ export interface RuleSnapshot {
   /** The rule's overrides of the turn and token limits, frozen at match time. Absent: the defaults apply. Only runs of the built-in agent are limited. */
   maxTurns?: number;
   maxTokens?: number;
+  /** The rule's message template at match time, which is used once the rule is deleted. Absent: the default applied. */
+  messageTemplate?: string;
 }
 
 /** How Hermano authenticates against an agent: not at all, a bearer token, fixed custom headers, or OAuth2 client credentials. */
@@ -181,6 +188,8 @@ export interface Delegation {
   /** Whether tool approvals are being approved automatically: the rule or manual delegation had yolo on, or a user turned it on mid-run. */
   yolo: boolean;
   state: DelegationState;
+  /** Why a `pending` or `running` delegation is waiting for its turn, to start or to continue after an answer. Null when it isn't. */
+  waitingForSlot: ParallelRunLimit | null;
   outcome: DelegationOutcome | null;
   runId: string | null;
   delegatedAt: number;
@@ -292,6 +301,8 @@ export interface DelegationLogEntry extends Delegation {
 export interface LatestDelegationSummary {
   id: number;
   state: DelegationState;
+  /** See Delegation. */
+  waitingForSlot: ParallelRunLimit | null;
   outcome: DelegationOutcome | null;
   ruleName: string;
   summary: string | null;
@@ -334,6 +345,7 @@ export interface RelatedEpisode {
   resolvedAt: number | null;
   timesFired: number;
   latestDelegationState: DelegationState | null;
+  latestDelegationWaitingForSlot: ParallelRunLimit | null;
   latestDelegationOutcome: DelegationOutcome | null;
 }
 

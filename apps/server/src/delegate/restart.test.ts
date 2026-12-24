@@ -9,9 +9,9 @@ import { alerts, delegations } from "../db/schema.js";
 import { createTestDb } from "../db/test-helpers.js";
 import type { FakeLlm, ScriptedTurn } from "../run/fake-llm.js";
 import { REPORT_REMINDER, UNKNOWN_RESULT } from "../run/prompt.js";
-import { partsOf, passTime, PUSHOVER_ENV, report, running, setup, startLlm, startMcp, stopTime, stubPushover, text, tool, toolResults, type SetupOptions } from "./builtin.test-helpers.js";
+import { partsOf, passTime, PUSHOVER_ENV, report, running, setup, startGatedLlm, startLlm, startMcp, stopTime, stubPushover, text, tool, toolResults, type SetupOptions } from "./builtin.test-helpers.js";
 import { suspendRuns } from "./builtin.js";
-import { resumeRunningDelegations } from "./delegate.js";
+import { resumeRunningDelegations, startSweeper } from "./delegate.js";
 
 const HOUR = 3_600_000;
 type App = ReturnType<typeof setup>;
@@ -43,13 +43,10 @@ function restartable(llm: FakeLlm, options: SetupOptions = {}) {
   return { first, start, kill };
 }
 
-/** Moves the delegation's times back, as if this much time had passed since. */
+/** Moves the times of all delegations back, as if this much time had passed since. */
 function pass(ms: number, { db }: App): void {
-  const row = db.select().from(delegations).get()!;
-  const back = (date: Date | null) => date && new Date(date.getTime() - ms);
-  db.update(delegations)
-    .set({ delegatedAt: back(row.delegatedAt)!, dispatchedAt: back(row.dispatchedAt), awaitingSince: back(row.awaitingSince) })
-    .run();
+  const times = ["delegated_at", "dispatched_at", "awaiting_since", "queued_since"];
+  db.$client.prepare(`UPDATE delegations SET ${times.map((column) => `${column} = ${column} - @ms`).join(", ")}`).run({ ms });
 }
 
 const askUser = (question: string, id?: string) => ({ name: "ask_user", args: { questions: [{ question }] }, id });
@@ -124,7 +121,8 @@ describe("a stop at any point where a run is saved", () => {
   function describePoint(app: App): string {
     const last = messages(app).at(-1);
     const lastCalls = calls(app).filter((call) => call.message_id === last?.id);
-    return [app.latest(1).state, last?.kind, ...lastCalls.map((call) => `${call.call_id}:${call.decision && call.state === "pending" ? call.decision : call.state}`)].filter(Boolean).join(" ");
+    const { state, queuedSince } = app.latest(1);
+    return [state, queuedSince && "queued", last?.kind, ...lastCalls.map((call) => `${call.call_id}:${call.decision && call.state === "pending" ? call.decision : call.state}`)].filter(Boolean).join(" ");
   }
 
   it("leads to the same conversation and calls as without it, with nothing done or asked twice", { timeout: 20_000 }, async () => {
@@ -184,6 +182,7 @@ describe("a stop at any point where a run is saved", () => {
       "running turn delete:pending allowed:done ask:pending denied:done restart:pending",
       "awaiting_input turn delete:pending allowed:done ask:pending denied:done restart:pending",
       "awaiting_input turn delete:pending allowed:done ask:done denied:done restart:pending",
+      "running queued turn delete:approved allowed:done ask:done denied:done restart:rejected",
       "running turn delete:approved allowed:done ask:done denied:done restart:rejected",
       "running turn delete:started allowed:done ask:done denied:done restart:rejected",
       "running turn delete:done allowed:done ask:done denied:done restart:rejected",
@@ -192,6 +191,7 @@ describe("a stop at any point where a run is saved", () => {
       "running reminder",
       "running turn scale:pending",
       "awaiting_input turn scale:pending",
+      "running queued turn scale:approved",
       "running turn scale:approved",
       "running turn scale:started",
       "running turn scale:done",
@@ -717,6 +717,160 @@ describe("a run whose MCP servers are slow to come back after a restart", () => 
     const app = start();
     await passTime(() => !!outcome(app), 2000);
     expect(app.latest(1)).toMatchObject({ outcome: "timed_out", summary: expect.stringContaining("HTTP 502 no upstream") });
+  });
+});
+
+describe("runs that wait for a slot during a restart", () => {
+  const OVER = { HERMANO_DISPATCH_TIMEOUT_MS: String(HOUR) };
+  const askWhere = { calls: [askUser("Where?")] };
+  const answerWhere = async (app: App, alertId: number) => expect((await app.answer(alertId, (await app.questions(alertId))[0]!.id, [["here"]])).statusCode).toBe(200);
+
+  it("continue those that were active first, then start the oldest, and never more than the limits allow", async () => {
+    const { llm, asking, answer } = await startGatedLlm();
+    const { first, start, kill } = restartable(llm, { env: { HERMANO_GLOBAL_MAX_PARALLEL_RUNS: "2" } });
+    first.addRule();
+    first.addRule({ name: "nodes", matchers: { alertname: "Node" } });
+    const asked = await first.fire("a-asked");
+    await asking("a-asked");
+    answer("a-asked", askWhere);
+    await first.awaitingInput(asked);
+    await first.fire("b-active");
+    await first.fire("c-active", "firing", "Node");
+    await first.fire("d-queued");
+    await first.fire("e-queued", "firing", "Node");
+    await asking("b-active", "c-active");
+    // Older than the active ones, but it has no slot.
+    await answerWhere(first, asked);
+    const statuses = { "a-asked": "running (waits: rule)", "b-active": "running", "c-active": "running", "d-queued": "pending (waits: rule)", "e-queued": "pending (waits: rule)" };
+    expect(await first.statuses()).toEqual(statuses);
+    kill();
+    answer("b-active");
+    answer("c-active");
+
+    const app = start();
+
+    expect(await app.statuses()).toEqual(statuses);
+    await asking("b-active", "c-active");
+    answer("b-active", report());
+    await asking("a-asked", "c-active");
+    answer("a-asked", report());
+    await asking("c-active", "d-queued");
+    answer("c-active", report());
+    await asking("d-queued", "e-queued");
+    expect(llm.requests).toHaveLength(8);
+  });
+
+  it("make those that were active wait too when the limits were lowered, without counting that towards the dispatch timeout", async () => {
+    const { llm, asking, answer } = await startGatedLlm();
+    const { first, start, kill } = restartable(llm, { env: { ...OVER, HERMANO_PER_RULE_MAX_PARALLEL_RUNS: "3" } });
+    first.addRule();
+    const ids = [await first.fire("a"), await first.fire("b"), await first.fire("c")];
+    await asking("a", "b", "c");
+    kill();
+    for (const fingerprint of ["a", "b", "c"]) answer(fingerprint);
+
+    const app = start({ env: { ...OVER, HERMANO_GLOBAL_MAX_PARALLEL_RUNS: "1", HERMANO_PER_RULE_MAX_PARALLEL_RUNS: "3" } });
+
+    expect(await app.statuses()).toEqual({ a: "running", b: "running (waits: global)", c: "running (waits: global)" });
+    await asking("a");
+    answer("a", report());
+    await asking("b");
+    pass(2 * HOUR, app);
+    // Only the time with a slot counts, so b is over its timeout, unlike c.
+    running.push({ stop: startSweeper(app.db, app.config, { intervalMs: 5 }) });
+    expect((await app.finished(ids[1]!)).outcome).toBe("timed_out");
+    answer("b");
+    await asking("c");
+    expect(app.latest(ids[2]!).dispatchPausedMs).toBeGreaterThanOrEqual(2 * HOUR);
+    answer("c", report());
+    expect((await app.finished(ids[2]!)).outcome).toBe("resolved");
+  });
+
+  it.each(["pending", "answered"])("doesn't count the wait towards the dispatch timeout, before, during and after the stop (%s)", async (kind) => {
+    const { llm, asking, answer } = await startGatedLlm();
+    const { first, start, kill } = restartable(llm, { env: OVER });
+    first.addRule();
+    const waiting = await first.fire("a");
+    if (kind === "answered") {
+      await asking("a");
+      answer("a", askWhere);
+      await first.awaitingInput(waiting);
+      const active = await first.fire("b");
+      await asking("b");
+      await answerWhere(first, waiting);
+      expect(await first.statuses()).toEqual({ a: "running (waits: rule)", b: "running" });
+      pass(2 * HOUR, first);
+      kill();
+      answer("b");
+      // Over its own timeout, so the slot is free at once.
+      const app = start();
+      expect((await app.finished(active)).outcome).toBe("timed_out");
+      await asking("a");
+      expect(app.latest(waiting)).toMatchObject({ state: "running", queuedSince: null });
+      expect(app.latest(waiting).dispatchPausedMs).toBeGreaterThanOrEqual(2 * HOUR);
+      answer("a", report());
+      expect((await app.finished(waiting)).outcome).toBe("resolved");
+      return;
+    }
+    const queued = await first.fire("b");
+    await asking("a");
+    pass(2 * HOUR, first);
+    kill();
+    answer("a");
+    const app = start();
+    expect((await app.finished(waiting)).outcome).toBe("timed_out");
+    await asking("b");
+    expect(app.latest(queued)).toMatchObject({ state: "running", queuedSince: null, dispatchPausedMs: 0 });
+    answer("b", report());
+    expect((await app.finished(queued)).outcome).toBe("resolved");
+  });
+
+  it("are cancelled when their alert resolved right before the stop, and the next one starts", async () => {
+    const { llm, asking, answer } = await startGatedLlm();
+    const { first, start, kill } = restartable(llm);
+    first.addRule();
+    await first.fire("a");
+    const resolved = await first.fire("b");
+    await first.fire("c");
+    await asking("a");
+    first.db.update(alerts).set({ resolvedAt: new Date() }).where(eq(alerts.id, resolved)).run();
+    kill();
+    answer("a");
+
+    const app = start();
+
+    expect(await app.statuses()).toEqual({ a: "running", b: "cancelled", c: "pending (waits: rule)" });
+    await asking("a");
+    answer("a", report());
+    await asking("c");
+  });
+
+  it("stay as they are when Hermano shuts down, which starts none of them", async () => {
+    const { llm, asking, answer } = await startGatedLlm();
+    const { first, start, kill } = restartable(llm);
+    first.addRule();
+    const asked = await first.fire("a");
+    await asking("a");
+    answer("a", askWhere);
+    await first.awaitingInput(asked);
+    await first.fire("b");
+    await first.fire("c");
+    await asking("b");
+    await answerWhere(first, asked);
+    const rows = first.db.select().from(delegations).all();
+
+    await suspendRuns(first.db);
+
+    expect(first.db.select().from(delegations).all()).toEqual(rows);
+    expect(llm.requests).toHaveLength(2);
+    kill();
+    answer("b");
+    const app = start();
+    for (const fingerprint of ["b", "a", "c"]) {
+      await asking(fingerprint);
+      answer(fingerprint, report());
+    }
+    await vi.waitFor(async () => expect(await app.statuses()).toEqual({ a: "resolved", b: "resolved", c: "resolved" }));
   });
 });
 

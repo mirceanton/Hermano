@@ -149,10 +149,10 @@ export function requestInput(db: DbClient, delegationId: number, calls: AgentRun
   });
 }
 
-/** Adds a person's answer to the conversation, and returns the delegation to `running` if that was the last thing it waited for. */
+/** Adds a person's answer to the conversation, and returns the delegation to `running` if that was the last thing it waited for. It then still needs a slot to continue. */
 function recordAnswer(db: DbClient, delegationId: number, call: AgentRunToolCallRow, text: string, author: string): void {
   appendConversationEntries(db, delegationId, [{ key: `run-decision:${call.id}`, kind: "decision", role: "user", author, parts: [{ type: "text", text }] }]);
-  if (callsAwaitingInput(db, delegationId).length === 0) markResumed(db, delegationId);
+  if (callsAwaitingInput(db, delegationId).length === 0) markResumed(db, delegationId, { needsSlot: true });
 }
 
 /**

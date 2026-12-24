@@ -207,21 +207,42 @@ export function markAwaitingInput(db: DbClient, delegationId: number): boolean {
 /**
  * Moves a delegation back from `awaiting_input` to `running` — the question
  * was answered. The time spent waiting is added to dispatchPausedMs so the
- * dispatch timeout doesn't count it. Returns false if it wasn't waiting.
+ * dispatch timeout doesn't count it. One that `needsSlot` to continue waits for it from
+ * now on (see markSlotAcquired). Returns false if it wasn't waiting for an answer.
  */
-export function markResumed(db: DbClient, delegationId: number): boolean {
+export function markResumed(db: DbClient, delegationId: number, { needsSlot = false } = {}): boolean {
   const now = Date.now();
   const rows = db
     .update(delegations)
     .set({
       state: "running",
       awaitingSince: null,
+      ...(needsSlot && { queuedSince: new Date(now) }),
       dispatchPausedMs: sql`${delegations.dispatchPausedMs} + ${now} - coalesce(${delegations.awaitingSince}, ${now})`,
     })
     .where(and(eq(delegations.id, delegationId), eq(delegations.state, "awaiting_input")))
     .returning()
     .all();
   return rows.length > 0;
+}
+
+/** Records that a delegation waits for a slot from now on, unless it does already: across a restart, it is still the same wait. */
+export function markQueued(db: DbClient, delegationId: number): void {
+  db.update(delegations)
+    .set({ queuedSince: new Date() })
+    .where(and(eq(delegations.id, delegationId), inArray(delegations.state, ["pending", "running"]), isNull(delegations.queuedSince)))
+    .run();
+}
+
+/** Records that a delegation has the slot it was waiting for, if it was. For a run that had started already, the wait is added to dispatchPausedMs: the dispatch timeout doesn't count it. */
+export function markSlotAcquired(db: DbClient, delegationId: number): void {
+  db.update(delegations)
+    .set({
+      queuedSince: null,
+      dispatchPausedMs: sql`${delegations.dispatchPausedMs} + case when ${delegations.dispatchedAt} is null then 0 else ${Date.now()} - ${delegations.queuedSince} end`,
+    })
+    .where(and(eq(delegations.id, delegationId), isNotNull(delegations.queuedSince)))
+    .run();
 }
 
 /**
@@ -286,8 +307,9 @@ export function addTokenUsage(db: DbClient, delegationId: number, { input, outpu
   return incomplete && !delegation.tokensIncomplete;
 }
 
-/** When a live delegation's task must be given up on: while running, dispatch time + dispatch timeout + time already spent waiting; while awaiting input, when it started waiting + the awaiting-input timeout. A rule's overrides take precedence over the global timeouts. */
+/** When a live delegation's task must be given up on: while running, dispatch time + dispatch timeout + time already spent waiting; while awaiting input, when it started waiting + the awaiting-input timeout; never while it waits for a slot. A rule's overrides take precedence over the global timeouts. */
 export function delegationDeadline(delegation: DelegationRow, globals: DelegationTimeouts): number {
+  if (delegation.queuedSince) return Infinity;
   const timeouts = delegationTimeouts(delegation, globals);
   if (delegation.state === "awaiting_input" && delegation.awaitingSince) {
     return delegation.awaitingSince.getTime() + timeouts.awaitingInputTimeoutMs;
@@ -491,9 +513,10 @@ function snapshotTimeout(key: "dispatchTimeoutMs" | "awaitingInputTimeoutMs", gl
 /**
  * Marks delegations stuck "pending" for longer than pendingGraceMs as
  * dispatch_failed (the process likely crashed between deciding to delegate
- * and ever sending the message), and delegations stuck "running" for longer
- * than the dispatch timeout (not counting time awaiting input), or "awaiting_input"
- * for longer than the awaiting-input timeout, as timed_out — a restart-recovery net: in normal
+ * and ever sending the message), except those of the built-in agent: they may be waiting for a slot, and
+ * their runs keep to the deadline themselves. Delegations stuck "running" for longer
+ * than the dispatch timeout (not counting time awaiting input or a slot), or "awaiting_input"
+ * for longer than the awaiting-input timeout, are marked as timed_out — a restart-recovery net: in normal
  * operation the dispatch worker resolves its own row directly once its
  * task finishes. A delegation's own timeouts (from its rule snapshot) win over
  * the global ones given here.
@@ -515,17 +538,18 @@ export function sweepStaleDelegations(
       summary: "dispatch never completed (server restart?)",
       completedAt: now,
     })
-    .where(and(eq(delegations.state, "pending"), lt(delegations.delegatedAt, new Date(now.getTime() - pendingGraceMs))))
+    .where(and(eq(delegations.state, "pending"), sql`json_extract(${delegations.ruleSnapshot}, '$.profile') is null`, lt(delegations.delegatedAt, new Date(now.getTime() - pendingGraceMs))))
     .returning()
     .all();
 
-  // Time spent awaiting input doesn't count towards the dispatch timeout.
+  // Time spent awaiting input or a slot doesn't count towards the dispatch timeout.
   const timedOutRows = db
     .update(delegations)
     .set({ state: "finished", ...unlessReported("timed_out", "gave up waiting for the agent's task to finish"), completedAt: now })
     .where(
       and(
         eq(delegations.state, "running"),
+        isNull(delegations.queuedSince),
         sql`${delegations.dispatchedAt} + ${delegations.dispatchPausedMs} + ${snapshotTimeout("dispatchTimeoutMs", timeouts.dispatchTimeoutMs)} < ${now.getTime()}`,
       ),
     )
