@@ -39,6 +39,10 @@ export function buildApp(db: DbClient, config: Config): FastifyInstance {
   registerSettingsRoutes(app, db, config);
   registerMessageTemplateRoutes(app, db, config);
 
+  // Catches every other API path, so that the auth guard treats them like any
+  // API route and they never fall through to the SPA.
+  app.all("/api/*", async (_request, reply) => reply.code(404).send({ error: "not found" }));
+
   if (config.staticWebDir) {
     registerStaticSpa(app, config.staticWebDir);
   }

@@ -21,8 +21,8 @@ function bearerMatches(request: FastifyRequest, expected: string): boolean {
  * Hermano's MCP server over Streamable HTTP at /mcp, guarded by the global
  * MCP bearer token (HERMANO_MCP_TOKEN, else the Settings page). It's
  * stateless — a fresh server and transport per request — as its only tool
- * needs no session. It sits outside /api/, so OIDC never gates it: agents
- * can't log in, the bearer token is their credential.
+ * needs no session. The auth guard lists it as public, so OIDC never gates
+ * it: agents can't log in, the bearer token is their credential.
  */
 export function registerMcpRoute(app: FastifyInstance, db: DbClient, config: Config): void {
   app.post("/mcp", async (request, reply) => {
