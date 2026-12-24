@@ -1,15 +1,20 @@
 import type { DbClient } from "../db/client.js";
 import type { AgentRunToolCallRow } from "../db/schema.js";
-import type { OutcomeReport } from "../delegate/queries.js";
+import { getDelegation, yoloAuthor, type OutcomeReport } from "../delegate/queries.js";
 import { McpServerError } from "../mcp/client.js";
+import { approvalQuestion } from "./approval.js";
 import { parseArguments, type LlmClient } from "./llm.js";
 import { REPORT_REMINDER } from "./prompt.js";
 import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
-import { loadRun, markCallStarted, saveCallResult, saveReport, saveTurn, saveUserMessage, toMessages, type RunState } from "./store.js";
+import { loadRun, markCallStarted, requestApproval, saveCallResult, saveDecisions, saveReport, saveTurn, saveUserMessage, toMessages, type RunState } from "./store.js";
 import type { RunTools } from "./tools.js";
 
-/** How a run ended by itself. A reported outcome has already been stored with the delegation. */
-export type RunEnd = { type: "reported"; report: OutcomeReport } | { type: "unreported"; summary: string };
+/**
+ * Why the loop stopped by itself. A reported outcome has already been stored
+ * with the delegation. A run awaiting input continues, by running the loop
+ * again, once a person has answered: `question` is what they were asked.
+ */
+export type RunEnd = { type: "reported"; report: OutcomeReport } | { type: "unreported"; summary: string } | { type: "awaiting_input"; question: string };
 
 export interface RunContext {
   db: DbClient;
@@ -24,6 +29,7 @@ export interface RunContext {
  * Runs the built-in agent on a delegation whose run has been started. Every
  * round takes the one step that follows from what is stored, and stores its
  * result: a tool call that has none yet, else another turn of the model.
+ * Calls that need a person's approval wait until nothing else is left to run.
  */
 export async function runLoop(ctx: RunContext): Promise<RunEnd> {
   const { db, delegationId, llm, tools, signal } = ctx;
@@ -33,11 +39,16 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
     const last = run.steps.at(-1);
 
     if (last?.kind === "turn") {
-      const call = last.calls.find(({ state }) => state !== "done");
+      const open = callsToFinish(last.calls);
+      const call = open.find((candidate) => !mustAsk(ctx, candidate));
       if (call) {
         const report = await executeCall(ctx, call);
         if (report) return { type: "reported", report };
         continue;
+      }
+      if (open.length > 0) {
+        requestApproval(db, delegationId, open);
+        return { type: "awaiting_input", question: approvalQuestion(open) };
       }
       if (last.calls.length === 0) {
         if (run.steps.some((step) => step.kind === "reminder")) return { type: "unreported", summary: lastWords(run) };
@@ -52,6 +63,20 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
   }
 }
 
+/** The calls of a turn to finish next. Those from a report on have to wait for the ones before it, since a report ends the run. */
+function callsToFinish(calls: AgentRunToolCallRow[]): AgentRunToolCallRow[] {
+  const open = calls.filter((call) => call.state !== "done");
+  const reportIndex = open.findIndex((call) => call.name === REPORT_TOOL_NAME);
+  return reportIndex === -1 ? open : open.slice(0, Math.max(reportIndex, 1));
+}
+
+/** Whether a person has to approve a call first. Not one that would fail anyway: nobody should be asked about it. */
+function mustAsk({ db, delegationId, tools }: RunContext, call: AgentRunToolCallRow): boolean {
+  if (call.name === REPORT_TOOL_NAME || call.decision || call.argumentsRedacted || !parseArguments(call.arguments)) return false;
+  const access = tools.access(call.name);
+  return "needsApproval" in access && access.needsApproval && !yoloAuthor(getDelegation(db, delegationId));
+}
+
 /** Executes a tool call and stores its result; an error is a result too, for the model to react to. Returns the report if the call ended the run. */
 async function executeCall({ db, delegationId, tools, signal }: RunContext, call: AgentRunToolCallRow): Promise<OutcomeReport | null> {
   const fail = (error: string) => {
@@ -59,6 +84,8 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
     return null;
   };
 
+  if (call.decision === "rejected") return fail(`a person rejected this call; it was not made.${call.decisionReason ? ` Reason: ${call.decisionReason}` : ""}`);
+  // The current policy applies, even to a call approved earlier.
   const access = call.name === REPORT_TOOL_NAME ? null : tools.access(call.name);
   if (access && "refused" in access) return fail(access.refused);
   const args = parseArguments(call.arguments);
@@ -73,6 +100,11 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
     return parsed.report;
   }
 
+  if (access.needsApproval && call.decision !== "approved") {
+    const author = yoloAuthor(getDelegation(db, delegationId));
+    if (!author) throw new Error(`the call of ${call.name} has not been approved`);
+    saveDecisions(db, delegationId, [call], [{ id: String(call.id), approved: true }], author);
+  }
   markCallStarted(db, call.id);
   let result: string;
   try {

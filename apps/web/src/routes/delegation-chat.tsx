@@ -11,6 +11,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Textarea } from "@/components/ui/textarea"
 import { agentNameOf } from "@/lib/format"
 import { useApproveAllRemaining, useDelegationConversation, useReplyToDelegation } from "@/lib/queries"
+import { YOLO_WARNING } from "@/lib/yolo"
 
 /** Where you answer an agent that is waiting for input; the reply continues the same task. */
 function ReplyBox({ delegationId }: { delegationId: number }) {
@@ -58,7 +59,7 @@ function ApproveAllButton({ delegationId }: { delegationId: number }) {
         variant="outline"
         disabled={approveAll.isPending}
         onClick={() => {
-          if (window.confirm("Approve this and every later tool approval in this run without asking again? Questions and sign-in links still wait for you.")) {
+          if (window.confirm(`Approve this and every later tool approval in this run without asking again? Questions and sign-in links still wait for you. ${YOLO_WARNING}`)) {
             approveAll.mutate()
           }
         }}

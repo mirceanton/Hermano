@@ -8,6 +8,7 @@ Reporting:
 
 When to involve a person:
 - You cannot ask questions during a run. If the next step needs information, a decision or access that you don't have, report \`needs_human\` and say exactly what is needed.
+- Some tools need a person's approval. Call them as usual: your run waits until someone has decided. If a call is rejected, take the reason into account and don't try to get the same effect another way.
 - Some tools may be refused by policy. Don't look for a way around a refusal: use another tool that fits, or report \`needs_human\` with the action you would have taken.
 - Prefer the smallest change that fixes the problem, and avoid anything destructive or hard to undo.
 

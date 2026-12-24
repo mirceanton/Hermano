@@ -277,7 +277,7 @@ export const agentRunMessages = sqliteTable(
   }),
 );
 
-/** The tool calls of a model turn, executed one at a time in id order. */
+/** The tool calls of a model turn, executed one at a time: those that need a person's approval after the rest, otherwise in id order. */
 export const agentRunToolCalls = sqliteTable(
   "agent_run_tool_calls",
   {
@@ -296,6 +296,13 @@ export const agentRunToolCalls = sqliteTable(
     state: text("state", { enum: ["pending", "started", "done"] })
       .notNull()
       .default("pending"),
+    // Set when a person was asked to approve the call; it waits for them until there is a decision.
+    approvalRequestedAt: integer("approval_requested_at", { mode: "timestamp_ms" }),
+    // The decision on the call: a person's, or an approval by yolo mode, which nobody was asked for. An approval doesn't override a policy of `deny`.
+    decision: text("decision", { enum: ["approved", "rejected"] }),
+    decisionReason: text("decision_reason"),
+    decidedBy: text("decided_by"),
+    decidedAt: integer("decided_at", { mode: "timestamp_ms" }),
     // What the model is told, once the call is done.
     result: text("result"),
     startedAt: integer("started_at", { mode: "timestamp_ms" }),

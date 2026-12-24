@@ -1,12 +1,13 @@
 import ReactMarkdown from "react-markdown"
 
-// A URL up to whitespace or a closing bracket, not already part of a markdown link or autolink.
-const BARE_URL = /(?<![(<[])https?:\/\/[^\s<>)\]]+/g
+// Inline code, which is left alone, or a URL up to whitespace or a closing bracket, not already part of a markdown link or autolink.
+const CODE_OR_BARE_URL = /(`+)[^]*?\1(?!`)|(?<![(<[])https?:\/\/[^\s<>)\]]+/g
 const TRAILING_PUNCTUATION = /[.,;:!?]+$/
 
 /** Turns bare URLs into markdown autolinks, which react-markdown renders as links, leaving trailing punctuation outside. */
 function linkifyBareUrls(text: string): string {
-  return text.replace(BARE_URL, (url) => {
+  return text.replace(CODE_OR_BARE_URL, (url) => {
+    if (url.startsWith("`")) return url
     const trailing = TRAILING_PUNCTUATION.exec(url)?.[0] ?? ""
     return `<${url.slice(0, url.length - trailing.length)}>${trailing}`
   })
