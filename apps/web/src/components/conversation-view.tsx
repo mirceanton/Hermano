@@ -34,7 +34,8 @@ function Part({ part }: { part: ConversationPart }) {
           <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground uppercase">
             <Wrench className="size-3" /> Result: <code className="normal-case">{part.name || "unknown"}</code>
           </div>
-          <Json value={part.result} />
+          {/* A person's answers are repeated with the questions, which the model wrote. */}
+          <Json value={part.result} exact={part.name === "ask_user"} />
         </div>
       )
     case "approval_request":

@@ -235,8 +235,8 @@ export interface HitlToolDecision {
 /** A person's complete answer to a human-in-the-loop request. */
 export type HitlDecision =
   | { type: "tool_approval"; decisions: HitlToolDecision[] }
-  /** One answer (a list of picks) per question, in the order asked. */
-  | { type: "ask_user"; answers: string[][] }
+  /** One answer (a list of picks) per question, in the order asked. `id` is the question request's: the built-in agent needs it, as it can have several open. */
+  | { type: "ask_user"; id?: string | undefined; answers: string[][] }
   | { type: "sign_in"; action: "continue" | "decline" };
 
 /** What an entry in a delegation's conversation is: an A2A message, a note from Hermano, a human's reply to the agent, or a decision on a human-in-the-loop request. */
@@ -263,6 +263,8 @@ export interface DelegationConversation {
   alertName: string;
   fingerprint: string;
   entries: ConversationEntry[];
+  /** What a person has to answer before the agent continues, each on its own. Empty unless the delegation awaits input; also then if the agent asked in plain text. */
+  pendingRequests: HitlRequestPart[];
 }
 
 /** The Delegations-log-page projection: a Delegation joined against its parent alert. */
