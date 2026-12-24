@@ -1,9 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import type { ConversationPart, DelegationConversation, DelegationRule } from "@hermano/shared";
+import type { AlertDetail, ConversationPart, DelegationConversation, DelegationRule } from "@hermano/shared";
 import { createAgent, NO_AUTH } from "../agents/queries.js";
 import { FakeA2aServer } from "../a2a/fake-server.js";
 import { delegations } from "../db/schema.js";
-import { REPORT_REMINDER } from "../run/prompt.js";
+import { updateRule } from "../rules/queries.js";
+import { LIMIT_RESULT, REPORT_REMINDER } from "../run/prompt.js";
 import { partsOf, PUSHOVER_ENV, report, running, setup, started, startLlm, startMcp, stubPushover, text, tool, toolResults } from "./builtin.test-helpers.js";
 import { startSweeper } from "./delegate.js";
 
@@ -874,6 +875,109 @@ describe("stopping a run", () => {
     expect((await finished(alertId)).outcome).toBe("timed_out");
     await vi.waitFor(() => expect(llm.aborted).toBe(1));
     expect(onOutcome).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("the limits of a run", () => {
+  const list = { calls: [{ name: "k8s__list" }] };
+  const listServer = () => startMcp({ tools: [tool("list")], onCall: () => text("ok") });
+
+  it("stop it once it has taken the most turns allowed, without the calls of the last one", async () => {
+    const pushes = stubPushover();
+    const mcp = await listServer();
+    const llm = await startLlm(list, { calls: [{ name: "k8s__list" }, { name: "ask_user", args: { questions: [{ question: "Go on?" }] } }] });
+    const { run, conversation } = setup(llm, { servers: { k8s: { url: mcp.url } }, env: { ...PUSHOVER_ENV, HERMANO_MAX_TURNS: "2" } });
+
+    const { alertId, delegation } = await run();
+
+    expect(delegation).toMatchObject({ outcome: "limit_exceeded", summary: "the run was stopped because it reached the limit of 2 turns" });
+    expect(llm.requests).toHaveLength(2);
+    expect(mcp.calls).toHaveLength(1);
+    expect(partsOf(await conversation(alertId), "tool_result").map((part) => part.type === "tool_result" && part.result)).toEqual(["ok", LIMIT_RESULT, LIMIT_RESULT]);
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
+    expect(pushes[0]!.get("priority")).toBe("1");
+    expect(pushes[0]!.get("message")).toMatch(/stopped at a limit[^]*2 turns/);
+  });
+
+  it("stop it once it has used the most tokens allowed, input and output of all turns together", async () => {
+    const mcp = await listServer();
+    const usage = { prompt_tokens: 900, completion_tokens: 100 };
+    const llm = await startLlm({ ...list, usage }, { ...list, usage: { ...usage, completion_tokens: 99 } }, { ...list, usage });
+    const { run, app } = setup(llm, { servers: { k8s: { url: mcp.url } }, env: { HERMANO_MAX_TOKENS: "2000" } });
+
+    const { alertId, delegation } = await run();
+
+    expect(delegation).toMatchObject({ outcome: "limit_exceeded", summary: "the run was stopped because it reached the limit of 2,000 tokens" });
+    expect(llm.requests).toHaveLength(3);
+    expect((await app.inject({ url: `/api/alerts/${alertId}` })).json<AlertDetail>().delegations[0]).toMatchObject({ inputTokens: 2700, outputTokens: 299, totalTokens: 2999, tokensIncomplete: false });
+  });
+
+  it("can be overridden by the rule, whose values are those of when it matched", async () => {
+    const overrides = [
+      [{ maxTurns: 2 }, "2 turns"],
+      [{ maxTokens: 30 }, "30 tokens"],
+      [{ maxTurns: 2, maxTokens: 30 }, "2 turns and 30 tokens"],
+    ] as const;
+    for (const [override, limit] of overrides) {
+      const mcp = await listServer();
+      const llm = await startLlm(() => {
+        updateRule(s.db, 1, { maxTurns: 40, maxTokens: 4000 });
+        return list;
+      }, list);
+      const s = setup(llm, { servers: { k8s: { url: mcp.url } } });
+      s.addRule(override);
+
+      expect(await s.finished(await s.fire())).toMatchObject({ outcome: "limit_exceeded", summary: expect.stringMatching(new RegExp(`${limit}$`)) });
+    }
+  });
+
+  it("let a report in the last turn count", async () => {
+    const llm = await startLlm(report());
+    const { run } = setup(llm, { env: { HERMANO_MAX_TURNS: "1", HERMANO_MAX_TOKENS: "1" } });
+
+    expect((await run()).delegation).toMatchObject({ outcome: "resolved", summary: "Fixed it" });
+  });
+
+  it("don't let a report claim calls of the last turn that weren't made", async () => {
+    const mcp = await listServer();
+    const llm = await startLlm({ calls: [{ name: "k8s__list" }, ...report().calls, { name: "ask_user", args: { questions: [{ question: "OK?" }] } }] });
+    const { run, conversation } = setup(llm, { servers: { k8s: { url: mcp.url } }, env: { HERMANO_MAX_TURNS: "1" } });
+
+    const { alertId, delegation } = await run();
+
+    expect(delegation).toMatchObject({ outcome: "resolved", summary: expect.stringMatching(/^Fixed it\n\nNote from Hermano: .*not made: `k8s__list`, `ask_user`\.$/) });
+    expect(mcp.calls).toEqual([]);
+    expect(partsOf(await conversation(alertId), "tool_result").map((part) => part.type === "tool_result" && part.result)).toEqual([LIMIT_RESULT, LIMIT_RESULT, "Outcome recorded."]);
+  });
+
+  it("stop it after a last turn with an invalid report, or without any call", async () => {
+    for (const turn of [report({ outcome: "great" }), { content: "All done." }]) {
+      const { run } = setup(await startLlm(turn), { env: { HERMANO_MAX_TURNS: "1" } });
+      expect((await run()).delegation).toMatchObject({ outcome: "limit_exceeded" });
+    }
+  });
+
+  it("don't include tokens when the gateway reports none, which is logged once", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const mcp = await listServer();
+    const llm = await startLlm({ ...list, usage: null }, { ...list, usage: null }, { ...report(), usage: null });
+    const { run, latest } = setup(llm, { servers: { k8s: { url: mcp.url } }, env: { HERMANO_MAX_TOKENS: "1" } });
+
+    const { alertId, delegation } = await run();
+
+    expect(delegation.outcome).toBe("resolved");
+    expect(latest(alertId)).toMatchObject({ inputTokens: null, outputTokens: null, totalTokens: null, tokensIncomplete: true });
+    const warnings = warn.mock.calls.map(([message]) => String(message)).filter((message) => message.includes("token usage"));
+    warn.mockRestore();
+    expect(warnings).toHaveLength(1);
+  });
+
+  it("apply to the tokens that are reported when some are missing", async () => {
+    const mcp = await listServer();
+    const llm = await startLlm({ ...list, usage: null }, { ...list, usage: { prompt_tokens: 40, completion_tokens: null } }, { ...list, usage: { prompt_tokens: 50, completion_tokens: 10 } });
+    const { run } = setup(llm, { servers: { k8s: { url: mcp.url } }, env: { HERMANO_MAX_TOKENS: "100" } });
+
+    expect((await run()).delegation).toMatchObject({ outcome: "limit_exceeded", inputTokens: 90, outputTokens: 10, totalTokens: 100, tokensIncomplete: true });
   });
 });
 

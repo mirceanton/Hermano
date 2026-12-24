@@ -48,3 +48,28 @@ describe("a rule's profile", () => {
     expect((await patch(id, { name: "renamed", profile: "gone" })).json()).toMatchObject({ name: "renamed", profile: "gone" });
   });
 });
+
+describe("a rule's timeouts and limits", () => {
+  const fields = ["dispatchTimeoutMs", "awaitingInputTimeoutMs", "maxTurns", "maxTokens"] as const;
+
+  it.each(fields)("can override %s, and go back to the default", async (field) => {
+    const { post, patch } = setup();
+    expect((await post({ matchers: { plain: "yes" } })).json()).toMatchObject({ [field]: null });
+
+    const rule = (await post({ [field]: 5 })).json<DelegationRule>();
+    expect(rule[field]).toBe(5);
+    expect((await patch(rule.id, { name: "renamed" })).json()).toMatchObject({ [field]: 5 });
+    expect((await patch(rule.id, { [field]: 6 })).json()).toMatchObject({ [field]: 6 });
+    expect((await patch(rule.id, { [field]: null })).json()).toMatchObject({ [field]: null });
+  });
+
+  it.each(fields)("must have a positive whole number as %s", async (field) => {
+    const { post, patch } = setup();
+    const { id } = (await post({})).json<DelegationRule>();
+
+    for (const value of [0, -1, 1.5, "5", 1e300]) {
+      expect((await post({ matchers: { c: "d" }, [field]: value })).statusCode).toBe(400);
+      expect((await patch(id, { [field]: value })).json()).toEqual({ error: expect.stringContaining("must be positive whole numbers") });
+    }
+  });
+});

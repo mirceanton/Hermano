@@ -19,7 +19,7 @@ describe("parseQuestions", () => {
     expect(parseQuestions(args)).toEqual({ error: expect.stringMatching(/^the questions were not accepted:[^]*(10|2000|20|200)\b/) });
   });
 
-  it.each([[["only"]], [["same", "same"]], [["a b", "a\u00A0b"]], [["\u26A0", "\u26A0\uFE0F"]]])("refuses choices that leave nothing to choose from: %j", (values) => {
+  it.each([[["only"]], [["same", "same"]], [["a b", "a\u00A0b"]], [["\u26A0", "\u26A0\uFE0F"]], [["caf\u00E9", "cafe\u0301"]]])("refuses choices that leave nothing to choose from: %j", (values) => {
     expect(parseQuestions(choices(...values))).toEqual({ error: expect.stringContaining("at least two different choices") });
   });
 

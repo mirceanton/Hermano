@@ -138,7 +138,7 @@ describe("pushover/notify", () => {
       expect(body.get("message")).toContain("fixed it");
     });
 
-    it.each(["failed", "timed_out", "unreported", "dispatch_failed"] as const)("always sends a %s outcome at high priority", async (outcome) => {
+    it.each(["failed", "timed_out", "limit_exceeded", "unreported", "dispatch_failed"] as const)("always sends a %s outcome at high priority", async (outcome) => {
       const db = createTestDb();
       const config = loadConfig(BASE_ENV);
       updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
@@ -211,6 +211,7 @@ describe("pushover/notify", () => {
       ["failed", "1"],
       ["unreported", "1"],
       ["timed_out", "1"],
+      ["limit_exceeded", "1"],
       ["dispatch_failed", "1"],
       ["mitigated", "0"],
     ] as const)("notifies %s at priority %s even with notifyOnCompleted off", async (outcome, priority) => {

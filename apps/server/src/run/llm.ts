@@ -26,6 +26,12 @@ export interface LlmToolCall {
   argumentsRedacted: boolean;
 }
 
+/** The tokens of one turn as reported by the gateway; null where it reported none. */
+export interface TokenUsage {
+  input: number | null;
+  output: number | null;
+}
+
 /** One response of the model. */
 export interface LlmTurn {
   /** The message to send back as part of the conversation. */
@@ -33,6 +39,7 @@ export interface LlmTurn {
   text: string;
   reasoning: string;
   toolCalls: LlmToolCall[];
+  usage: TokenUsage;
 }
 
 export interface LlmRequest {
@@ -86,7 +93,7 @@ export class LlmClient {
       throw this.error(typeof reported === "string" ? reported : "the response contains no message");
     }
     const offered = new Set(request.tools.map((tool) => (tool.type === "function" ? tool.function.name : "")));
-    return toTurn(raw, this.redact, offered);
+    return { ...toTurn(raw, this.redact, offered), usage: toUsage(response.usage) };
   }
 
   private error(message: string): LlmError {
@@ -151,7 +158,16 @@ function redactArguments(raw: unknown, redact: (text: string) => string): Pick<L
   return after === JSON.stringify(parsed) && redact(json) === json ? { arguments: json, argumentsRedacted: false } : { arguments: after, argumentsRedacted: true };
 }
 
-function toTurn(raw: ChatCompletionMessage, redact: (text: string) => string, offered: Set<string>): LlmTurn {
+/** What a gateway says about a turn's usage, which may be nothing or nonsense. No turn has an empty input, so a count of 0 there is a placeholder, as is one of 0 for the output then. */
+function toUsage(usage: unknown): TokenUsage {
+  const { prompt_tokens, completion_tokens } = isObject(usage) ? usage : {};
+  const count = (value: unknown) => (Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : null);
+  const input = count(prompt_tokens) || null;
+  const output = count(completion_tokens);
+  return { input, output: input == null ? output || null : output };
+}
+
+function toTurn(raw: ChatCompletionMessage, redact: (text: string) => string, offered: Set<string>): Omit<LlmTurn, "usage"> {
   const callIds = new Set<string>();
   const calls = (Array.isArray(raw.tool_calls) ? raw.tool_calls : [])
     .filter((call) => isObject(call) && "function" in call && isObject(call.function))

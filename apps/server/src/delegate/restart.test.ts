@@ -143,6 +143,10 @@ describe("a stop at any point where a run is saved", () => {
     const expected = await contents(uninterrupted);
     expect(mcp.calls.map((call) => call.name)).toEqual(["allowed", "delete", "scale", "delete"]);
 
+    // Each turn counts once, whichever process it was saved by.
+    const tokens = { inputTokens: 10 * script.length, outputTokens: 5 * script.length, totalTokens: 15 * script.length, tokensIncomplete: false };
+    expect(uninterrupted.latest(alertId)).toMatchObject(tokens);
+
     const points: string[] = [];
     for (const database of saves) {
       const app = setup(llm, { ...options, databasePath: databaseFile(database) });
@@ -161,7 +165,7 @@ describe("a stop at any point where a run is saved", () => {
       expect(await contents(app), point).toEqual(
         expected.map((entry) => ({ ...entry, parts: entry.parts.map((part) => (part.type === "tool_result" && part.id === interrupted ? { ...part, result: UNKNOWN_RESULT } : part)) })),
       );
-      expect(app.latest(alertId), point).toMatchObject({ outcome: "mitigated", summary: "Fixed it" });
+      expect(app.latest(alertId), point).toMatchObject({ outcome: "mitigated", summary: "Fixed it", ...tokens });
       expect(llm.requests, point).toHaveLength(script.length - turnsBefore);
       const madeBefore = callsBefore.filter((call) => call.state !== "pending").map((call) => call.call_id);
       const made = ["allowed", "delete", "scale", "delete-2"].filter((id) => !madeBefore.includes(id));
@@ -339,6 +343,38 @@ describe("a run that another process continues too", () => {
     expect(first.latest(alertId)).toMatchObject({ state: "running", outcome: null });
     expect(llm.requests).toHaveLength(1);
     expect(pushes).toEqual([]);
+  });
+});
+
+describe("the limits of a run that was restarted", () => {
+  it("count the turns and tokens from before, but not the turn that wasn't saved", async () => {
+    const mcp = await startMcp({ tools: [tool("list")], onCall: () => text("ok") });
+    const list = { calls: [{ name: "k8s__list" }] };
+    for (const [env, limit] of [[{ HERMANO_MAX_TURNS: "3" }, "3 turns"], [{ HERMANO_MAX_TOKENS: "45" }, "45 tokens"]] as const) {
+      const llm = await startLlm(list, list, hang, list, list);
+      const { first, start, kill } = restartable(llm, { servers: { k8s: { url: mcp.url } }, env });
+      first.addRule();
+      const alertId = await first.fire();
+      await vi.waitFor(() => expect(llm.requests).toHaveLength(3));
+      kill();
+
+      expect(await start().finished(alertId)).toMatchObject({ outcome: "limit_exceeded", summary: expect.stringContaining(limit), totalTokens: 45 });
+      expect(llm.requests).toHaveLength(4);
+    }
+  });
+
+  it("apply before another turn is requested when they were lowered meanwhile, though not to what a rule set", async () => {
+    for (const maxTurns of [undefined, 10]) {
+      const llm = await startLlm({ content: "Done, I think." }, hang, report());
+      const { first, start, kill } = restartable(llm);
+      first.addRule({ maxTurns });
+      const alertId = await first.fire();
+      await vi.waitFor(() => expect(llm.requests).toHaveLength(2));
+      kill();
+
+      expect((await start({ env: { HERMANO_MAX_TURNS: "1" } }).finished(alertId)).outcome).toBe(maxTurns ? "resolved" : "limit_exceeded");
+      expect(llm.requests).toHaveLength(maxTurns ? 3 : 2);
+    }
   });
 });
 

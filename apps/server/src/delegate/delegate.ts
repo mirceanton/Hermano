@@ -191,7 +191,7 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
 function runOnProfile(db: DbClient, config: Config, alert: AlertRow, delegation: DelegationRow, opts: DispatchOptions): void {
   const run = async () => {
     const prompt = renderDelegationBody(db, alert, delegation, opts.publicUrl ?? "");
-    await runDelegation(db, config.profiles, alert, delegation, { prompt, timeouts: globalTimeouts(opts), onOutcome: opts.onOutcome, onAwaitingInput: opts.onAwaitingInput });
+    await runDelegation(db, config.profiles, alert, delegation, { prompt, timeouts: globalTimeouts(opts), limits: config.limits, onOutcome: opts.onOutcome, onAwaitingInput: opts.onAwaitingInput });
   };
   void run().catch((err) => {
     console.error(`delegate: unexpected error running alert ${alert.fingerprint}`, err);

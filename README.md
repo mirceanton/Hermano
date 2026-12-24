@@ -57,6 +57,8 @@ All configuration options are exposed via environment variables — see `apps/se
 | `HERMANO_MCP_TOKEN` | *(unset)* | Bearer token agents must present to Hermano's MCP server at `/mcp`. While unset (here and on the Settings page), the MCP server rejects every request — see [Reporting outcomes over MCP](#mcp-endpoint-and-token) |
 | `HERMANO_DISPATCH_TIMEOUT_MS` | `1800000` (30m) | How long to poll a dispatched task before giving up and marking it `timed_out` (the agent is also asked to cancel the task) |
 | `HERMANO_AWAITING_INPUT_TIMEOUT_MS` | `86400000` (24h) | How long a delegation may wait for your reply to the agent's question before its task is cancelled and the delegation marked `timed_out` — see [Answering an agent's question](#human-input) |
+| `HERMANO_MAX_TURNS` | `50` | How many turns (model responses) a run of the built-in agent may take before it is stopped as `limit_exceeded` — see [Limits](#limits) |
+| `HERMANO_MAX_TOKENS` | `1000000` | How many tokens, input and output of all turns together, a run of the built-in agent may use before it is stopped as `limit_exceeded` — see [Limits](#limits) |
 | `HERMANO_POLL_INTERVAL_MS` | `3000` | How often to poll a dispatched task's status |
 | `HERMANO_ALERTMANAGER_URL` | *(unset = disabled)* | Alertmanager's own API root, e.g. `http://alertmanager.monitoring.svc.cluster.local:9093`. Unset = alerts are resolved solely via webhook delivery; set = a periodic job also reconciles against Alertmanager's live alert list — see [Alert Archival on Resolution](#alert-archival-on-resolution) |
 | `HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` | `300000` (5m) | How often the reconciliation job above polls Alertmanager |
@@ -68,7 +70,7 @@ All configuration options are exposed via environment variables — see `apps/se
 | `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` | `false` | Whether a successful fix also sends a (low-priority) Pushover notification — see [Notifying you via Pushover](#notifying-you-via-pushover) |
 | `LOG_LEVEL` | `info` | `fatal` / `error` / `warn` / `info` / `debug` / `trace` |
 
-All of the above except `HERMANO_DATABASE_PATH`/`HERMANO_CONFIG_FILE`/`HERMANO_PORT`/`STATIC_WEB_DIR`/`LOG_LEVEL`/`HERMANO_WEBHOOK_SHARED_SECRET`/`HERMANO_ALERTMANAGER_URL`/`HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` (and `OIDC_*`, which requires a restart) are also editable from the in-app Settings page — an environment variable, when set, always takes priority over whatever's saved there.
+All of the above except `HERMANO_DATABASE_PATH`/`HERMANO_CONFIG_FILE`/`HERMANO_PORT`/`STATIC_WEB_DIR`/`LOG_LEVEL`/`HERMANO_MAX_TURNS`/`HERMANO_MAX_TOKENS`/`HERMANO_WEBHOOK_SHARED_SECRET`/`HERMANO_ALERTMANAGER_URL`/`HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` (and `OIDC_*`, which requires a restart) are also editable from the in-app Settings page — an environment variable, when set, always takes priority over whatever's saved there.
 
 The Settings page has these sections: **General** (public URL), **Dispatch** (dispatch timeout, awaiting-input timeout, poll interval), **Agents**, **Single Sign-On (OIDC)**, **Pushover**, **Message template** (default template) and **MCP server** (MCP token).
 
@@ -199,6 +201,7 @@ How a run works:
 - A call of a tool whose policy is `ask` waits for your approval (see [Human input](#human-input)). When the model makes several calls at once, those that need no approval run first, then you are asked about the rest together, along with any questions. The model continues once every call has a result; a rejected call returns your reason to it.
 - `deny` always holds: neither an approval nor [yolo mode](#yolo-mode) overrides it, and the policy is checked again when an approved call is executed.
 - A model that stops without reporting is reminded once. If it stops again, the run ends as `unreported` with its last message as the summary.
+- A run that reaches its turn or token limit is stopped as `limit_exceeded`, see [Limits](#limits).
 - The [dispatch timeout](#timeouts) and a cancel from the dashboard stop the run, along with the LLM request or tool call in progress.
 - If one of the profile's MCP servers can't be reached at the start, the delegation ends as `dispatch_failed`. It can already be cancelled while connecting. If the LLM can't be reached or refuses a request, it ends as `failed`.
 - A restart of Hermano doesn't end a run. It continues from its last saved step, and one that waits for you still does, with the approvals and answers you already gave. The original timeouts apply, so the time Hermano was down counts; only a delegation that was still `pending` gets the full dispatch timeout once it starts. A tool call that was in progress is never made again: the model is told that its result is unknown and that it should check the current state. The system prompt and model stay those the run started with, while credentials and the tool policy come from the current config file. If the profile is no longer in the file, the run ends as `failed`.
@@ -262,7 +265,7 @@ Outcome values the agent can set:
 | `needs_human` | The agent can't proceed without a person |
 | `failed` | The agent tried and couldn't fix it |
 
-Hermano sets the remaining outcomes itself: `timed_out`, `cancelled`, `dispatch_failed` and `unreported` (the task ended without a report; the agent's last message becomes the summary).
+Hermano sets the remaining outcomes itself: `timed_out`, `limit_exceeded` (a run of the built-in agent reached a [limit](#limits)), `cancelled`, `dispatch_failed` and `unreported` (the task ended without a report; the agent's last message becomes the summary).
 
 - Each delegation gets its own random token, not its database ID. Reports for delegations that are no longer running or awaiting input, and unknown tokens, get a tool error saying why.
 - The **first report wins**. It is recorded straight away, even while the task is still running. Hermano keeps tracking the task until it ends (and still cancels it at the timeout), but the reported outcome and summary stand.
@@ -376,19 +379,32 @@ The flow, entirely inside one background worker per delegated alert:
 
 Both timeouts are global (environment or Settings → Dispatch) and each rule can override them. On expiry Hermano calls `CancelTask` and finishes the delegation as `timed_out`. After a restart Hermano re-attaches to running tasks; if the agent no longer knows a task, the existing sweeper times it out.
 
+### Limits
+
+A run of the built-in agent that goes in circles is also stopped by a limit. These don't apply to A2A agents.
+
+- **Turns** (`HERMANO_MAX_TURNS`, default 50): a turn is one response of the model.
+- **Tokens** (`HERMANO_MAX_TOKENS`, default 1,000,000): input and output tokens as reported by the LLM gateway, summed over all turns. Every turn sends the whole conversation again, so its input counts each time.
+
+Each rule can override both; empty means the default. A rule's values are frozen onto the delegation when the rule matches, while the defaults are always the current ones. Manual delegations use the defaults.
+
+A run that reaches a limit ends as `limit_exceeded`, with the limit named in the summary. The limit is checked after each turn, so the last one may exceed the token limit. If that turn contains a valid `report_outcome`, the report still counts and the run ends with its outcome. Any other tool calls in that turn are not made, which the conversation says, and so does the summary of such a report.
+
+A delegation shows its input, output and total tokens. If the gateway doesn't report usage, they show as unknown, the token limit doesn't apply, and a warning is logged. If it only reports some of it, the counts are shown as a minimum, and the limit applies to what was reported.
+
 ## Notifying you via Pushover
 
 If you're already pushing Alertmanager notifications straight to [Pushover](https://pushover.net), point it at Hermano instead (`HERMANO_PUSHOVER_API_TOKEN`/`HERMANO_PUSHOVER_USER_KEY`, or the Settings page) and let Hermano decide what actually deserves a push:
 
 - **An alert fires that matches no delegation rule** → pushed immediately (nobody, human or agent, is on it) — and pushed again when it **resolves**, the same as AlertManager's own direct notifications would.
-- **A delegation gets an outcome** (when the agent reports one, or when the task ends without a report): `needs_human`, `failed`, `unreported`, `timed_out` or `dispatch_failed` → always pushed at high priority, since it needs you; `mitigated` → always pushed at normal priority; `cancelled` is never pushed. `resolved` and `no_action_needed` → only pushed (at low priority) if `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` (or the Settings-page toggle) is on — off by default, since the point of delegating is *not* getting paged for things the agent already handled. The agent's reported summary, root cause, actions taken and follow-up are included.
+- **A delegation gets an outcome** (when the agent reports one, or when the task ends without a report): `needs_human`, `failed`, `unreported`, `timed_out`, `limit_exceeded` or `dispatch_failed` → always pushed at high priority, since it needs you; `mitigated` → always pushed at normal priority; `cancelled` is never pushed. `resolved` and `no_action_needed` → only pushed (at low priority) if `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` (or the Settings-page toggle) is on — off by default, since the point of delegating is *not* getting paged for things the agent already handled. The agent's reported summary, root cause, actions taken and follow-up are included.
 - **A delegation is waiting for your input** (the agent asked a question) → always pushed at high priority, linking to the delegation's reply view.
 - **An alert fires again after previously being marked `resolved` or `mitigated`** → always pushed, whether that's the same episode that never actually stopped firing, or a brand-new episode sometime after the alert fully resolved. Either way, the fix didn't hold.
 | Outcome | Priority | When sent |
 | --- | --- | --- |
 | `resolved`, `no_action_needed` | low (-1) | only if "notify on completed" is on |
 | `mitigated` | normal (0) | always |
-| `needs_human`, `failed`, `unreported`, `timed_out`, `dispatch_failed` | high (1) | always |
+| `needs_human`, `failed`, `unreported`, `timed_out`, `limit_exceeded`, `dispatch_failed` | high (1) | always |
 | `cancelled` | none | never |
 | awaiting input | high (1) | always, linking to the reply view |
 
@@ -403,7 +419,7 @@ Hermano used to delegate to Hermes through its Runs API. That is gone, and so ar
 - **Environment variables** were renamed, with no aliases: `HERMANO_HERMES_AGENT_URL` → `HERMANO_AGENT_URL`, `HERMANO_HERMES_AGENT_API_KEY` → `HERMANO_AGENT_TOKEN`, `HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS` → `HERMANO_DISPATCH_TIMEOUT_MS`, `HERMANO_HERMES_POLL_INTERVAL_MS` → `HERMANO_POLL_INTERVAL_MS`. Hermano refuses to start while any `HERMANO_HERMES_*` variable is set. New: `HERMANO_AWAITING_INPUT_TIMEOUT_MS` and `HERMANO_MCP_TOKEN`.
 - **Discarded:** Hermes profiles (every rule moves to the default agent, so add your agent(s) again or set `HERMANO_AGENT_URL`), the Hermes URL and key saved on the Settings page, and the system-prompt override. The saved dispatch timeout and poll interval carry over. Until an agent exists, alerts that match a rule end as `dispatch_failed` ("no default agent configured").
 - **History** is converted: `completed` → `resolved`; `failed` without a run ID → `dispatch_failed`; `failed` with a run ID → `failed`; `timed_out` and `cancelled` unchanged; in-flight `pending`/`dispatched` → `cancelled` ("abandoned during the move to A2A"). Summaries are kept, and past delegations keep the profile name stored with them.
-- Token usage is no longer tracked.
+- Token usage is only tracked for [profiles](#limits), not for A2A agents.
 
 ### Hermes support
 

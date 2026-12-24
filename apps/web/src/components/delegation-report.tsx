@@ -1,5 +1,6 @@
 import type { Delegation } from "@hermano/shared"
 import { SummaryMarkdown } from "@/components/summary-markdown"
+import { formatTokens } from "@/lib/format"
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -10,9 +11,10 @@ function Section({ title, children }: { title: string; children: React.ReactNode
   )
 }
 
-/** A delegation's report: the summary, then whichever optional sections the agent filled in. */
-export function DelegationReport({ delegation }: { delegation: Pick<Delegation, "summary" | "rootCause" | "actionsTaken" | "followUp"> }) {
+/** A delegation's report: the summary, then whichever optional sections the agent filled in, and the tokens it used. */
+export function DelegationReport({ delegation }: { delegation: Delegation }) {
   const { summary, rootCause, actionsTaken, followUp } = delegation
+  const tokens = formatTokens(delegation)
 
   return (
     <div className="flex flex-col gap-4">
@@ -36,6 +38,11 @@ export function DelegationReport({ delegation }: { delegation: Pick<Delegation, 
       {followUp && (
         <Section title="Follow-up">
           <SummaryMarkdown text={followUp} />
+        </Section>
+      )}
+      {tokens && (
+        <Section title="Tokens">
+          <p className="text-sm">{tokens}</p>
         </Section>
       )}
     </div>

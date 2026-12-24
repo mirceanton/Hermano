@@ -1,3 +1,4 @@
+import type { RunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AgentRunToolCallRow } from "../db/schema.js";
 import { getDelegation, yoloAuthor, type OutcomeReport } from "../delegate/queries.js";
@@ -5,7 +6,8 @@ import { McpServerError } from "../mcp/client.js";
 import { inputQuestion } from "./approval.js";
 import { ASK_TOOL, parseQuestions } from "./ask.js";
 import { parseArguments, type LlmClient } from "./llm.js";
-import { REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
+import { reachedLimits } from "./limits.js";
+import { LIMIT_RESULT, REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
 import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
 import { isQuestion, isValidQuestion } from "./requests.js";
 import { loadRun, markCallStarted, requestInput, saveCallResult, saveDecisions, saveReport, saveTurn, saveUserMessage, toMessages, type RunState } from "./store.js";
@@ -16,7 +18,7 @@ import type { RunTools } from "./tools.js";
  * with the delegation. A run awaiting input continues, by running the loop
  * again, once a person has answered: `question` is what they were asked.
  */
-export type RunEnd = { type: "reported"; report: OutcomeReport } | { type: "unreported"; summary: string } | { type: "awaiting_input"; question: string };
+export type RunEnd = { type: "reported"; report: OutcomeReport } | { type: "unreported" | "limit_exceeded"; summary: string } | { type: "awaiting_input"; question: string };
 
 /** Another process, which should have been stopped first, is running the same delegation. It is that one's to finish. */
 export class RunTakenOverError extends Error {}
@@ -26,6 +28,7 @@ export interface RunContext {
   delegationId: number;
   llm: LlmClient;
   tools: RunTools;
+  limits: RunLimits;
   /** Stops the run, including a request in flight; its reason is thrown. Nothing is stored after that. */
   signal: AbortSignal;
 }
@@ -36,21 +39,40 @@ export interface RunContext {
  * result: a tool call that has none yet, else another turn of the model. So it
  * also continues a run that was interrupted by a restart, whatever it was doing.
  * Questions, and calls that need a person's approval, wait until nothing else is left to run.
+ * Once a limit is reached, all that still counts is a report in the last turn.
  */
 export async function runLoop(ctx: RunContext): Promise<RunEnd> {
-  const { db, delegationId, llm, tools, signal } = ctx;
+  const { db, delegationId, llm, tools, limits, signal } = ctx;
   for (;;) {
     signal.throwIfAborted();
     const run = loadRun(db, delegationId);
     const last = run.steps.at(-1);
+    const turns = run.steps.filter((step) => step.kind === "turn").length;
+    const limit = reachedLimits(turns, getDelegation(db, delegationId)?.totalTokens ?? null, limits);
 
-    if (last?.kind === "turn") {
-      // Any call started below gets a result before the next round, so this one was in progress when Hermano stopped. It may have taken effect: it must never be made again.
-      const interrupted = last.calls.find((call) => call.state === "started");
-      if (interrupted) {
-        saveCallResult(db, delegationId, interrupted, UNKNOWN_RESULT);
+    const calls = last?.kind === "turn" ? last.calls : [];
+    // Any call started below gets a result before the next round, so this one was in progress when Hermano stopped. It may have taken effect: it must never be made again.
+    const interrupted = calls.find((call) => call.state === "started");
+    if (interrupted) {
+      saveCallResult(db, delegationId, interrupted, UNKNOWN_RESULT);
+      continue;
+    }
+
+    if (limit) {
+      // The model won't see any result, so nothing is run. A report comes last, since it ends the run.
+      const open = calls.filter((call) => call.state !== "done");
+      const call = open.find((candidate) => candidate.name !== REPORT_TOOL_NAME) ?? open[0];
+      if (!call) return { type: "limit_exceeded", summary: `the run was stopped because it reached the limit of ${limit}` };
+      if (call.name !== REPORT_TOOL_NAME) {
+        saveCallResult(db, delegationId, call, LIMIT_RESULT);
         continue;
       }
+      const report = await executeCall(ctx, call, calls);
+      if (report) return { type: "reported", report };
+      continue;
+    }
+
+    if (last?.kind === "turn") {
       const open = callsToFinish(last.calls);
       const call = open.find((candidate) => !mustAsk(ctx, candidate));
       if (call) {
@@ -71,7 +93,9 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
 
     const turn = await llm.complete({ model: run.model, messages: toMessages(run), tools: [REPORT_TOOL, ASK_TOOL, ...tools.definitions()] }, signal);
     signal.throwIfAborted();
-    saveTurn(db, delegationId, turn);
+    if (saveTurn(db, delegationId, turn)) {
+      console.warn(`delegate: the LLM gateway didn't report the token usage of a turn of delegation ${delegationId}; the token limit only counts what it does report`);
+    }
   }
 }
 
@@ -117,12 +141,16 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
   if (access && call.argumentsRedacted) return fail("the arguments contained one of Hermano's own credentials, which must not be passed to tools; the tool was not called");
 
   if (!access) {
+    // At a limit, the other calls were not made. The report may take them for granted, so it says so.
+    const skipped = turn.filter((other) => other.result === LIMIT_RESULT);
     // The report was written without knowing the answer, which the model would never get to see.
-    if (turn.some(isValidQuestion)) return fail("the outcome was not recorded: you asked a question in the same turn; read the answer first, then report");
+    if (skipped.length === 0 && turn.some(isValidQuestion)) return fail("the outcome was not recorded: you asked a question in the same turn; read the answer first, then report");
     const parsed = parseReport(args);
     if ("error" in parsed) return fail(parsed.error);
-    if (!saveReport(db, delegationId, call, parsed.report)) throw new Error("the delegation ended before its report was recorded");
-    return parsed.report;
+    const report = { ...parsed.report };
+    if (skipped.length > 0) report.summary += `\n\nNote from Hermano: the run reached its limit, so these calls requested along with this report were not made: ${skipped.map(({ name }) => `\`${name}\``).join(", ")}.`;
+    if (!saveReport(db, delegationId, call, report)) throw new Error("the delegation ended before its report was recorded");
+    return report;
   }
 
   if (access.needsApproval && call.decision !== "approved") {
