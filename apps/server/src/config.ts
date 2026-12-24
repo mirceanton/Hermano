@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { loadProfilesConfig, type ProfilesConfig } from "./profiles/config.js";
 
 const envSchema = z.object({
   HERMANO_DATABASE_PATH: z
@@ -17,6 +18,9 @@ const envSchema = z.object({
   HERMANO_AGENT_OAUTH_CLIENT_SECRET: z.string().min(1).optional(),
   HERMANO_AGENT_OAUTH_SCOPE: z.string().min(1).optional(),
   HERMANO_AGENT_OAUTH_AUDIENCE: z.string().min(1).optional(),
+  // YAML file defining LLM connections, MCP servers and profiles, read once
+  // at startup. Unset, none are defined.
+  HERMANO_CONFIG_FILE: z.string().min(1).optional(),
   // Bearer token agents must present to Hermano's MCP server (/mcp). Can also
   // be set on the Settings page; this env var wins. Unset everywhere, the
   // MCP server rejects every request.
@@ -124,6 +128,8 @@ export type Config = {
   webhookSharedSecret: string | null;
   /** null when HERMANO_AGENT_URL is unset: agents are then managed from the Settings page only. */
   envAgent: EnvAgentConfig | null;
+  /** The parsed HERMANO_CONFIG_FILE; null when unset. */
+  profiles: ProfilesConfig | null;
   /** HERMANO_MCP_TOKEN: null when unset (the Settings-page value, if any, is then used instead). */
   mcpToken: string | null;
   dispatch: DispatchConfig;
@@ -242,6 +248,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     port: parsed.HERMANO_PORT,
     webhookSharedSecret: parsed.HERMANO_WEBHOOK_SHARED_SECRET ?? null,
     envAgent,
+    profiles: parsed.HERMANO_CONFIG_FILE ? loadProfilesConfig(parsed.HERMANO_CONFIG_FILE, env) : null,
     mcpToken: parsed.HERMANO_MCP_TOKEN ?? null,
     dispatch: {
       dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,
