@@ -147,7 +147,7 @@ Worth knowing:
 ## Profiles
 
 > [!NOTE]
-> The built-in agent that runs profiles is being built and will replace delegating over A2A. For now, a run interrupted by a restart ends as `failed`, even while it waits for you.
+> The built-in agent that runs profiles is being built and will replace delegating over A2A.
 
 A **profile** is an agent that Hermano runs itself: it calls the LLM, runs the MCP tools the LLM asks for, feeds the results back, and finishes when the LLM reports an outcome. No other agent runtime is needed.
 
@@ -201,6 +201,8 @@ How a run works:
 - A model that stops without reporting is reminded once. If it stops again, the run ends as `unreported` with its last message as the summary.
 - The [dispatch timeout](#timeouts) and a cancel from the dashboard stop the run, along with the LLM request or tool call in progress.
 - If one of the profile's MCP servers can't be reached at the start, the delegation ends as `dispatch_failed`. It can already be cancelled while connecting. If the LLM can't be reached or refuses a request, it ends as `failed`.
+- A restart of Hermano doesn't end a run. It continues from its last saved step, and one that waits for you still does, with the approvals and answers you already gave. The original timeouts apply, so the time Hermano was down counts; only a delegation that was still `pending` gets the full dispatch timeout once it starts. A tool call that was in progress is never made again: the model is told that its result is unknown and that it should check the current state. The system prompt and model stay those the run started with, while credentials and the tool policy come from the current config file. If the profile is no longer in the file, the run ends as `failed`.
+- Only one instance of Hermano may run on a database: a second one would continue the same runs. On Kubernetes, use a single replica with `strategy: { type: Recreate }`, as a rolling update starts the new pod before it stops the old one.
 - Every message, tool call and result is stored and shown in the delegation's conversation, with credentials from the config file blanked out of tool results and the model's output. A tool call whose arguments contain one is refused.
 
 What counts as a credential:

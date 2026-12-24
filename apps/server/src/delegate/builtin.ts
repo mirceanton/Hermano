@@ -6,7 +6,7 @@ import type { AlertRow, DelegationRow } from "../db/schema.js";
 import type { ProfileConfig, ProfilesConfig } from "../profiles/config.js";
 import type { OutcomeDetails } from "../pushover/notify.js";
 import { LlmClient } from "../run/llm.js";
-import { runLoop, type RunEnd } from "../run/loop.js";
+import { runLoop, RunTakenOverError, type RunEnd } from "../run/loop.js";
 import { buildSystemPrompt } from "../run/prompt.js";
 import { callsAwaitingInput, isQuestion } from "../run/requests.js";
 import { saveAnswers, saveDecisions, startRun } from "../run/store.js";
@@ -30,10 +30,16 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 
 class RunTimeoutError extends Error {}
 
+/** Why runs stop when Hermano does. They have not ended: the next start resumes them. */
+class ShutdownError extends Error {}
+
 interface ActiveRun {
   /** Stops the run. */
   controller: AbortController;
-  /** Emits "answered" when a person has answered something the run is waiting for. The answer itself is in the database. */
+  /**
+   * Emits "answered" when a person has answered something the run is waiting for (the answer itself
+   * is in the database), and "stopped" once the run does nothing anymore.
+   */
   events: EventEmitter;
 }
 
@@ -43,6 +49,22 @@ const activeRuns = new Map<number, ActiveRun>();
 /** Stops the run of a delegation that has been finished by something else (cancelled, swept). Does nothing if there is none. */
 export function stopRun(delegationId: number): void {
   activeRuns.get(delegationId)?.controller.abort(new Error("the delegation has ended"));
+}
+
+/** The databases of apps that are shutting down, on which no run may start anymore. */
+const suspended = new WeakSet<DbClient>();
+
+/**
+ * Stops every run for a shutdown of Hermano, without an outcome, and resolves
+ * once they have stopped. Each is left as it was last saved, to be resumed by the next start,
+ * and so is any delegation dispatched from now on.
+ */
+export async function suspendRuns(db: DbClient): Promise<void> {
+  suspended.add(db);
+  const runs = [...activeRuns.values()];
+  const stopped = runs.map(({ events }) => once(events, "stopped"));
+  for (const { controller } of runs) controller.abort(new ShutdownError("Hermano is shutting down"));
+  await Promise.all(stopped);
 }
 
 /**
@@ -101,23 +123,29 @@ export interface BuiltinRunOptions {
   onAwaitingInput?: ((alert: AlertRow, delegationId: number, question: string) => void) | undefined;
 }
 
-/** Why a delegation to a profile can't start. */
+/** Why a delegation to a profile can't start, or be resumed. */
 function missingProfileReason(name: string): string {
   return `profile "${name}" doesn't exist in the config file`;
 }
 
 /**
- * Handles a pending delegation with the built-in agent loop, from connecting
- * to the profile's MCP servers to the outcome. Whatever
- * goes wrong becomes the delegation's outcome, unless the delegation was ended meanwhile.
+ * Handles a delegation with the built-in agent loop, from connecting to the
+ * profile's MCP servers to the outcome. One that isn't pending is resumed after
+ * a restart: it continues, or keeps waiting for a person, from what is stored, with
+ * the deadline it already had. Whatever goes wrong becomes the delegation's
+ * outcome, unless the delegation was ended meanwhile or Hermano is shutting down.
  */
 export async function runDelegation(db: DbClient, config: ProfilesConfig | null, alert: AlertRow, delegation: DelegationRow, opts: BuiltinRunOptions): Promise<void> {
+  if (suspended.has(db)) return;
   const profileName = delegation.ruleSnapshot.profile ?? "";
   const profile = config?.profiles.get(profileName);
   const dispatchFailed = (reason: string) => {
     if (markDispatchFailed(db, alert.id, reason, delegation.id)) opts.onOutcome?.(alert, "dispatch_failed", reason);
   };
-  if (!config || !profile) return dispatchFailed(missingProfileReason(profileName));
+  if (!config || !profile) {
+    const reason = missingProfileReason(profileName);
+    return delegation.state === "pending" ? dispatchFailed(reason) : record(db, alert, delegation.id, "failed", reason, opts);
+  }
 
   const controller = new AbortController();
   const { signal } = controller;
@@ -130,20 +158,23 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
     return current.dispatchedAt ? delegationDeadline(current, opts.timeouts) : connectingSince + delegationTimeouts(current, opts.timeouts).dispatchTimeoutMs;
   });
   try {
-    let end = await runUntilItStops(db, config, profile, alert, delegation.id, signal, opts);
-    while (end?.type === "awaiting_input") {
-      opts.onAwaitingInput?.(alert, delegation.id, end.question);
-      deadline.recheck();
+    for (;;) {
+      // Comes first because a resumed run may be waiting already, which was notified when it started to.
       await untilAnswered(db, delegation.id, active);
       deadline.recheck();
-      end = await runUntilItStops(db, config, profile, alert, delegation.id, signal, opts);
+      const end = await runUntilItStops(db, config, profile, alert, delegation.id, signal, opts);
+      if (end?.type !== "awaiting_input") {
+        if (end) finish(db, alert, delegation.id, end, opts);
+        return;
+      }
+      opts.onAwaitingInput?.(alert, delegation.id, end.question);
+      deadline.recheck();
     }
-    if (end) finish(db, alert, delegation.id, end, opts);
   } catch (err) {
     const current = getDelegation(db, delegation.id);
     const started = current?.dispatchedAt != null;
     if (signal.aborted) {
-      // Anything but the deadline means that the delegation has already been finished.
+      // Anything but the deadline means that the delegation has already been finished, or is to be resumed by the next start.
       if (!(signal.reason instanceof RunTimeoutError)) return;
       if (!started) dispatchFailed("gave up connecting to the MCP servers: the dispatch timeout passed");
       else if (current.state === "awaiting_input") record(db, alert, delegation.id, "timed_out", "gave up waiting for input: no reply was given in time", opts);
@@ -151,12 +182,17 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
       return;
     }
     const reason = describe(err, config);
+    if (err instanceof RunTakenOverError) {
+      console.error(`delegate: stopped running alert ${alert.fingerprint}: ${reason}. Only one instance of Hermano may use a database`);
+      return;
+    }
     console.error(`delegate: running alert ${alert.fingerprint} with profile ${profileName} failed: ${reason}`);
     if (started) record(db, alert, delegation.id, "failed", reason, opts);
     else dispatchFailed(reason);
   } finally {
     deadline.stop();
     if (activeRuns.get(delegation.id) === active) activeRuns.delete(delegation.id);
+    active.events.emit("stopped");
   }
 }
 
@@ -183,7 +219,9 @@ async function runUntilItStops(
     const llm = new LlmClient(config.llms.get(profile.llm)!, config.redact);
     return await runLoop({ db, delegationId, llm, tools, signal });
   } finally {
-    void tools.close();
+    const closed = tools.close();
+    // The process is about to end, and the servers should still be told that the call in progress and the session are over.
+    if (signal.reason instanceof ShutdownError) await closed;
   }
 }
 
