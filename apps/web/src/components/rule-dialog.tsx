@@ -6,6 +6,7 @@ import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, Di
 import { Input } from "@/components/ui/input"
 import { TemplateEditor } from "@/components/template-editor"
 import { useCreateRule, useAgents, useProfiles, useSettings, useUpdateRule } from "@/lib/queries"
+import { YOLO_WARNING } from "@/lib/yolo"
 
 /** An empty field means "use the global timeout" (null); anything but a positive whole number is NaN. */
 function parseTimeout(value: string): number | null {
@@ -180,7 +181,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
             <span>
               Yolo mode
               <span className="block text-xs text-muted-foreground">
-                Automatically approve the agent's tool approvals. Questions and sign-in links still wait for you.
+                Automatically approve the agent's tool approvals. Questions and sign-in links still wait for you. {YOLO_WARNING}
               </span>
             </span>
           </label>

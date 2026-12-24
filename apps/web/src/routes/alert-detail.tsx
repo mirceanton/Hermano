@@ -10,6 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { agentNameOf, formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
 import { useAlert, useCancelDelegation, useDelegateAlert } from "@/lib/queries"
 import { severityTextClass } from "@/lib/severity"
+import { YOLO_WARNING } from "@/lib/yolo"
 
 function DelegationDialog({ delegation, alertName, onClose }: { delegation: Delegation; alertName: string; onClose: () => void }) {
   const duration = formatDuration(delegation.delegatedAt, delegation.dispatchedAt, delegation.completedAt)
@@ -135,9 +136,15 @@ export function AlertDetailPage() {
 
         {canDelegate && !inFlight && (
           <div className="flex items-center gap-3">
-            <label className="flex items-center gap-2 text-sm" title="Automatically approve the agent's tool approvals. Questions and sign-in links still wait for you.">
-              <input type="checkbox" checked={yolo} onChange={(e) => setYolo(e.target.checked)} className="size-4 rounded border-input" />
-              Yolo mode
+            <label
+              className="flex max-w-xs items-start gap-2 text-sm"
+              title="Automatically approve the agent's tool approvals. Questions and sign-in links still wait for you."
+            >
+              <input type="checkbox" checked={yolo} onChange={(e) => setYolo(e.target.checked)} className="mt-0.5 size-4 shrink-0 rounded border-input" />
+              <span>
+                Yolo mode
+                <span className="block text-xs text-muted-foreground">{YOLO_WARNING}</span>
+              </span>
             </label>
             <Button disabled={delegateNow.isPending} onClick={() => delegateNow.mutate(yolo)}>
               {isRetryableOutcome(latest?.outcome) ? "Retry" : latest ? "Delegate again" : "Delegate now"}
