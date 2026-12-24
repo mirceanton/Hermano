@@ -1,8 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { AlertDetail, ConversationEntry, ConversationPart, DelegationConversation, DelegationRule } from "@hermano/shared";
-import { createAgent, NO_AUTH } from "../agents/queries.js";
-import { FakeA2aServer } from "../a2a/fake-server.js";
-import { FakeTokenEndpoint } from "../a2a/fake-token-endpoint.js";
+import { FakeTokenEndpoint } from "../mcp/fake-token-endpoint.js";
 import { delegations } from "../db/schema.js";
 import { updateRule } from "../rules/queries.js";
 import type { FakeLlm, ScriptedTurn } from "../run/fake-llm.js";
@@ -51,7 +49,7 @@ describe("a delegation to a profile", () => {
     await vi.waitFor(() => expect(mcp.sessions.size).toBe(0));
   });
 
-  it("sends the base prompt, the profile's prompt and the rendered template, without the token footer", async () => {
+  it("sends the base prompt, the profile's prompt and the rendered template", async () => {
     const llm = await startLlm(report());
     const { fire, finished, addRule } = setup(llm);
     addRule({ messageTemplate: "Look at {{alertName}}" });
@@ -349,7 +347,6 @@ describe("tool approvals", () => {
     }
     const url = `/api/delegations/${s.latest(alertId).id}`;
     expect((await s.app.inject({ method: "POST", url: `${url}/decision`, payload: { type: "ask_user", answers: [["yes"]] } })).statusCode).toBe(400);
-    expect((await s.app.inject({ method: "POST", url: `${url}/reply`, payload: { text: "go ahead" } })).statusCode).toBe(409);
     expect(s.latest(alertId).state).toBe("awaiting_input");
     expect(mcp.calls.map((call) => call.name)).toEqual(["delete"]);
 
@@ -887,18 +884,20 @@ describe("stopping a run", () => {
 
   it("stops when the sweeper finds it overdue", async () => {
     const llm = await startLlm({ hang: true });
-    const { addRule, fire, finished, db, config } = setup(llm);
+    const pushes = stubPushover();
+    const { addRule, fire, finished, db, config } = setup(llm, { env: PUSHOVER_ENV });
     addRule();
     const alertId = await fire();
     await vi.waitFor(() => expect(llm.requests).toHaveLength(1));
     db.update(delegations).set({ dispatchedAt: new Date(0) }).run();
-    const onOutcome = vi.fn();
 
-    running.push({ stop: startSweeper(db, config, { intervalMs: 5, onOutcome }) });
+    running.push({ stop: startSweeper(db, config, { intervalMs: 5 }) });
 
     expect((await finished(alertId)).outcome).toBe("timed_out");
     await vi.waitFor(() => expect(llm.aborted).toBe(1));
-    expect(onOutcome).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(pushes).toHaveLength(1);
   });
 });
 
@@ -1537,28 +1536,13 @@ describe("choosing what handles a delegation", () => {
     const created = await app.inject({ method: "POST", url: "/api/rules", payload });
 
     expect(created.statusCode).toBe(201);
-    expect(created.json<DelegationRule>()).toMatchObject({ profile: "sre", agentId: null });
+    expect(created.json<DelegationRule>()).toMatchObject({ profile: "sre" });
     expect((await finished(await fire())).ruleSnapshot.profile).toBe("sre");
   });
 
-  it("sends a rule's alerts to its agent even if there is a default profile, with the footer", async () => {
-    const llm = await startLlm();
-    const agent = await started(new FakeA2aServer());
-    const { addRule, fire, finished, db } = setup(llm, { env: { HERMANO_POLL_INTERVAL_MS: "10" } });
-    addRule({ agentId: createAgent(db, { name: "bot", cardUrl: agent.agentCardUrl, ...NO_AUTH }).id });
-
-    const delegation = await finished(await fire());
-
-    expect(delegation).toMatchObject({ outcome: "unreported", ruleSnapshot: { agent: "bot" } });
-    expect(delegation.ruleSnapshot.profile).toBeUndefined();
-    expect(agent.received[0]!.text).toContain("delegation_token");
-    expect(llm.requests).toEqual([]);
-  });
-
-  it("uses the default profile rather than the default agent for manual delegations", async () => {
+  it("uses the default profile for manual delegations", async () => {
     const llm = await startLlm(report());
-    const { app, db, fire, finished } = setup(llm);
-    createAgent(db, { name: "bot", cardUrl: "http://bot.test", ...NO_AUTH });
+    const { app, fire, finished } = setup(llm);
     const alertId = await fire();
 
     expect((await app.inject({ method: "POST", url: `/api/alerts/${alertId}/delegate` })).statusCode).toBe(200);

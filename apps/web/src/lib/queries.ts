@@ -1,12 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import type { AgentCreateInput, AgentUpdateInput, DelegationConversation, HitlDecision, LabelMap, SettingsUpdateInput } from "@hermano/shared"
+import type { DelegationConversation, HitlDecision, LabelMap, SettingsUpdateInput } from "@hermano/shared"
 import {
   cancelDelegation,
-  createAgent,
   createRule,
   approveAllRemaining,
   delegateAlert,
-  deleteAgent,
   deleteRule,
   fetchAlert,
   fetchAlerts,
@@ -16,16 +14,13 @@ import {
   fetchMcpServerStatus,
   fetchOverview,
   fetchProfiles,
-  fetchAgents,
   fetchRules,
   fetchSettings,
   fetchTemplateVariables,
   logout,
   previewMessageTemplate,
   recheckMcpServer,
-  replyToDelegation,
   submitDecision,
-  updateAgent,
   updateRule,
   updateSettings,
   type AlertFilters,
@@ -149,7 +144,7 @@ export function useDelegationConversation(id: number) {
   })
 }
 
-/** Responding to an agent resumes its delegation: show the updated conversation and refresh everything that reflects the state. */
+/** Responding to the agent resumes its delegation: show the updated conversation and refresh everything that reflects the state. */
 function useConversationMutation<T>(id: number, mutationFn: (variables: T) => Promise<DelegationConversation>) {
   const queryClient = useQueryClient()
   return useMutation({
@@ -161,10 +156,6 @@ function useConversationMutation<T>(id: number, mutationFn: (variables: T) => Pr
       void queryClient.invalidateQueries({ queryKey: ["overview"] })
     },
   })
-}
-
-export function useReplyToDelegation(id: number) {
-  return useConversationMutation(id, (text: string) => replyToDelegation(id, text))
 }
 
 export function useApproveAllRemaining(id: number) {
@@ -186,7 +177,7 @@ export function useRules() {
 export function useCreateRule() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (input: { name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }) => createRule(input),
+    mutationFn: (input: { name: string; matchers: LabelMap; enabled: boolean; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }) => createRule(input),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
     },
@@ -201,7 +192,7 @@ export function useUpdateRule() {
       patch,
     }: {
       id: number
-      patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }>
+      patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }>
     }) => updateRule(id, patch),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
@@ -215,43 +206,6 @@ export function useDeleteRule() {
     mutationFn: (id: number) => deleteRule(id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
-    },
-  })
-}
-
-export function useAgents() {
-  return useQuery({
-    queryKey: ["agents"],
-    queryFn: fetchAgents,
-  })
-}
-
-export function useCreateAgent() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: (input: AgentCreateInput) => createAgent(input),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["agents"] })
-    },
-  })
-}
-
-export function useUpdateAgent() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: ({ id, patch }: { id: number; patch: AgentUpdateInput }) => updateAgent(id, patch),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["agents"] })
-    },
-  })
-}
-
-export function useDeleteAgent() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: (id: number) => deleteAgent(id),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ["agents"] })
     },
   })
 }

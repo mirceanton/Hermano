@@ -6,13 +6,13 @@ export type DelegationState = "pending" | "running" | "awaiting_input" | "finish
 /** Outcomes the agent reports itself. */
 export type AgentDelegationOutcome = "resolved" | "mitigated" | "no_action_needed" | "needs_human" | "failed";
 
-/** Outcomes Hermano sets when the agent didn't (or couldn't) report one. */
+/** Outcomes Hermano sets itself: the agent didn't (or couldn't) report one. */
 export type HermanoDelegationOutcome = "timed_out" | "limit_exceeded" | "cancelled" | "dispatch_failed" | "unreported";
 
 /** How a finished delegation ended. Null until the delegation's state is `finished`. */
 export type DelegationOutcome = AgentDelegationOutcome | HermanoDelegationOutcome;
 
-/** Which limit on parallel runs keeps a run of the built-in agent waiting: the one on all runs, or the one on runs of the same rule. */
+/** Which limit on parallel runs keeps a run waiting: the one on all runs, or the one on runs of the same rule. */
 export type ParallelRunLimit = "global" | "rule";
 
 export interface RuleSnapshot {
@@ -21,9 +21,9 @@ export interface RuleSnapshot {
   name: string;
   /** Absent for "manual" delegations (operator-triggered, not caused by any rule). */
   matchers?: LabelMap;
-  /** Name of the agent this delegation was routed to, frozen at match time. Absent when it was routed to a profile, or nothing could handle it. */
+  /** Name of the remote agent that handled an old delegation. */
   agent?: string;
-  /** Name of the profile this delegation was routed to, frozen at match time. Old history also carries it, for the Hermes profiles that came before agents. */
+  /** Name of the profile this delegation was routed to, frozen at match time. Absent when there was none. The oldest history also carries it, for Hermes profiles. */
   profile?: string;
   /** Whether the rule (or the manual delegation) had yolo mode on: tool approvals are approved automatically. */
   yolo?: boolean;
@@ -31,65 +31,11 @@ export interface RuleSnapshot {
   dispatchTimeoutMs?: number;
   /** The rule's awaiting-input-timeout override (ms), frozen at match time. Absent: the global timeout applies. */
   awaitingInputTimeoutMs?: number;
-  /** The rule's overrides of the turn and token limits, frozen at match time. Absent: the defaults apply. Only runs of the built-in agent are limited. */
+  /** The rule's overrides of the turn and token limits, frozen at match time. Absent: the defaults apply. */
   maxTurns?: number;
   maxTokens?: number;
   /** The rule's message template at match time, which is used once the rule is deleted. Absent: the default applied. */
   messageTemplate?: string;
-}
-
-/** How Hermano authenticates against an agent: not at all, a bearer token, fixed custom headers, or OAuth2 client credentials. */
-export type AgentAuthType = "none" | "bearer" | "headers" | "oauth";
-
-/** An agent's auth as shown by the API. Secrets are never returned, only whether (or which of) them are set. */
-export type AgentAuth =
-  | { type: "none" }
-  | { type: "bearer"; tokenSet: boolean }
-  | { type: "headers"; headerNames: string[] }
-  | { type: "oauth"; tokenUrl: string; clientId: string; secretSet: boolean; scope: string | null; audience: string | null };
-
-/**
- * An A2A agent delegations are sent to, identified by the URL of its agent
- * card. Exactly one agent is the default: the one rules without an agent,
- * and manual delegations, use. The env-defined agent (`default (env)`) is
- * read-only and always the default.
- */
-export interface Agent {
-  id: number;
-  name: string;
-  /** The agent card URL. */
-  cardUrl: string;
-  auth: AgentAuth;
-  isDefault: boolean;
-  /** Defined by HERMANO_AGENT_URL / HERMANO_AGENT_TOKEN: read-only, always the default. */
-  isEnv: boolean;
-  createdAt: number;
-  updatedAt: number;
-}
-
-/** Auth as submitted when creating or editing an agent. */
-export type AgentAuthInput =
-  | { type: "none" }
-  /** `token` may be omitted when editing an agent that already has a bearer token, to keep it. */
-  | { type: "bearer"; token?: string }
-  /** Each header's `value` may be omitted when editing, to keep the stored value of the header of the same name. */
-  | { type: "headers"; headers: { name: string; value?: string }[] }
-  /** OAuth2 client credentials. `clientSecret` may be omitted when editing an agent that already uses them, to keep the stored one. Blank `scope` / `audience` mean unset. */
-  | { type: "oauth"; tokenUrl: string; clientId: string; clientSecret?: string; scope?: string; audience?: string };
-
-export interface AgentCreateInput {
-  name: string;
-  cardUrl: string;
-  auth?: AgentAuthInput;
-}
-
-export interface AgentUpdateInput {
-  name?: string;
-  cardUrl?: string;
-  /** Omit to keep the current auth as is. */
-  auth?: AgentAuthInput;
-  /** Only `true` is accepted: the default is changed by making another agent the default. */
-  isDefault?: true;
 }
 
 /** Whether the agent may call a tool on its own, only after a human approves, or not at all. */
@@ -159,9 +105,7 @@ export interface DelegationRule {
   name: string;
   matchers: LabelMap;
   enabled: boolean;
-  /** The agent matching alerts are routed to. With no profile either: the default profile, else the default agent. */
-  agentId: number | null;
-  /** Name of the profile that handles matching alerts, instead of an agent. It may be missing from the config file. */
+  /** Name of the profile that handles matching alerts; null = the default one. It may be missing from the config file. */
   profile: string | null;
   /** Overrides the default message template; null = use the default. */
   messageTemplate: string | null;
@@ -171,9 +115,9 @@ export interface DelegationRule {
   dispatchTimeoutMs: number | null;
   /** Overrides the global awaiting-input timeout (ms) for delegations from this rule; null = use the global value. */
   awaitingInputTimeoutMs: number | null;
-  /** Overrides the default turn limit for runs of the built-in agent from this rule; null = use the default. */
+  /** Overrides the default turn limit for runs from this rule; null = use the default. */
   maxTurns: number | null;
-  /** Overrides the default token limit for runs of the built-in agent from this rule; null = use the default. */
+  /** Overrides the default token limit for runs from this rule; null = use the default. */
   maxTokens: number | null;
   createdAt: number;
   updatedAt: number;
@@ -191,6 +135,7 @@ export interface Delegation {
   /** Why a `pending` or `running` delegation is waiting for its turn, to start or to continue after an answer. Null when it isn't. */
   waitingForSlot: ParallelRunLimit | null;
   outcome: DelegationOutcome | null;
+  /** The ID of the task on the remote agent that handled an old delegation. */
   runId: string | null;
   delegatedAt: number;
   dispatchedAt: number | null;
@@ -200,7 +145,7 @@ export interface Delegation {
   rootCause: string | null;
   actionsTaken: string[] | null;
   followUp: string | null;
-  /** Tokens used so far, as reported by the LLM gateway. Null when nothing was reported, as always for an A2A agent. */
+  /** Tokens used so far, as reported by the LLM gateway. Null when nothing was reported. */
   inputTokens: number | null;
   outputTokens: number | null;
   totalTokens: number | null;
@@ -215,9 +160,10 @@ export type ConversationPart =
   | { type: "reasoning"; text: string }
   | { type: "tool_call"; id: string; name: string; args: unknown }
   | { type: "tool_result"; id: string; name: string; result: unknown }
-  | HitlRequestPart;
+  | HitlRequest
+  | SignInRequestPart;
 
-/** A link an MCP server asks the person to open out of band, e.g. to sign in. */
+/** A link that a remote agent asked the person to open, e.g. to sign in. Only in old conversations. */
 export interface HitlSignIn {
   /** The MCP server that asked. */
   server: string;
@@ -225,13 +171,13 @@ export interface HitlSignIn {
   url: string;
 }
 
-/** One tool call awaiting a human decision (Kagent's human-in-the-loop extension). */
+/** One tool call awaiting a human decision. */
 export interface HitlTool {
   /** The approval's own ID, which a decision answers. */
   id: string;
   name: string;
   args: unknown;
-  /** Set when the call waits on a sign-in: approving it means the person finished at the link. */
+  /** Set when the call also waited for the person to sign in. Only in old conversations. */
   signIn?: HitlSignIn;
 }
 
@@ -243,11 +189,13 @@ export interface HitlQuestion {
   multiple: boolean;
 }
 
-/** What an agent that advertises Kagent's human-in-the-loop extension is waiting for. */
-export type HitlRequestPart =
+/** What the agent asks a person. `hint` and `askedBy` (a subagent) are only in old conversations. */
+export type HitlRequest =
   | { type: "approval_request"; tools: HitlTool[]; hint?: string; askedBy?: string }
-  | { type: "question_request"; id: string; questions: HitlQuestion[]; askedBy?: string }
-  | ({ type: "sign_in_request"; id: string } & HitlSignIn);
+  | { type: "question_request"; id: string; questions: HitlQuestion[]; askedBy?: string };
+
+/** A remote agent's request to sign in at a link. Only in old conversations. */
+export type SignInRequestPart = { type: "sign_in_request"; id: string } & HitlSignIn;
 
 /** One decision on a requested tool call; a rejection may say why. */
 export interface HitlToolDecision {
@@ -259,11 +207,10 @@ export interface HitlToolDecision {
 /** A person's complete answer to a human-in-the-loop request. */
 export type HitlDecision =
   | { type: "tool_approval"; decisions: HitlToolDecision[] }
-  /** One answer (a list of picks) per question, in the order asked. `id` is the question request's: the built-in agent needs it, as it can have several open. */
-  | { type: "ask_user"; id?: string | undefined; answers: string[][] }
-  | { type: "sign_in"; action: "continue" | "decline" };
+  /** One answer (a list of picks) per question, in the order asked. `id` is the question request's, as several can be open. */
+  | { type: "ask_user"; id: string; answers: string[][] };
 
-/** What an entry in a delegation's conversation is: an A2A message, a note from Hermano, a human's reply to the agent, or a decision on a human-in-the-loop request. */
+/** What an entry in a delegation's conversation is: a message to or from the agent, a note from Hermano, a person's decision on a request or answer to it, or (only in old conversations) a person's free-text reply. */
 export type ConversationEntryKind = "message" | "note" | "reply" | "decision";
 
 /** Who an entry is from: Hermano (`user`, the message it sent), the agent, or Hermano itself as a system note. */
@@ -277,7 +224,7 @@ export interface ConversationEntry {
   /** Who is responsible for the entry when a person is (e.g. a human reply); null otherwise. */
   author: string | null;
   parts: ConversationPart[];
-  /** When Hermano stored the entry: the A2A messages carry no timestamp of their own. */
+  /** When Hermano stored the entry. */
   at: number;
 }
 
@@ -287,8 +234,8 @@ export interface DelegationConversation {
   alertName: string;
   fingerprint: string;
   entries: ConversationEntry[];
-  /** What a person has to answer before the agent continues, each on its own. Empty unless the delegation awaits input; also then if the agent asked in plain text. */
-  pendingRequests: HitlRequestPart[];
+  /** What a person has to answer before the agent continues, each on its own. Empty unless the delegation awaits input. */
+  pendingRequests: HitlRequest[];
 }
 
 /** The Delegations-log-page projection: a Delegation joined against its parent alert. */
@@ -413,11 +360,10 @@ export interface SettingsResponse {
   };
   agent: {
     dispatchTimeoutMs: LockableField<number>;
-    /** How long a delegation may wait for a human reply before its task is cancelled. */
+    /** How long a delegation may wait for a human reply before its run is given up. */
     awaitingInputTimeoutMs: LockableField<number>;
-    pollIntervalMs: LockableField<number>;
   };
-  /** The default limits of the built-in agent's runs. Only set by environment variables. */
+  /** The default limits of runs. Only set by environment variables. */
   limits: {
     maxTurns: number;
     maxTokens: number;
@@ -427,11 +373,6 @@ export interface SettingsResponse {
     value: string;
     /** The built-in template, which "reset" restores. */
     builtIn: string;
-  };
-  mcp: {
-    tokenSet: boolean;
-    /** Set via HERMANO_MCP_TOKEN, so it can't be edited here. */
-    tokenLocked: boolean;
   };
   oidc: {
     /** Whole-integration lock: the three OIDC env vars are validated all-or-nothing, so there's no useful per-field lock. */
@@ -453,7 +394,7 @@ export interface SettingsResponse {
 export interface MessageTemplatePreview {
   alertId: number;
   alertName: string;
-  /** The rendered message body; the fixed outcome-reporting footer is appended on top of this when dispatching. */
+  /** The rendered message, as the agent gets it. */
   message: string;
 }
 
@@ -466,7 +407,6 @@ export interface SettingsUpdateInput {
   publicUrl?: string | null;
   dispatchTimeoutMs?: number | null;
   awaitingInputTimeoutMs?: number | null;
-  pollIntervalMs?: number | null;
   oidcIssuerUrl?: string | null;
   oidcClientId?: string | null;
   oidcClientSecret?: string | null;
@@ -474,7 +414,6 @@ export interface SettingsUpdateInput {
   pushoverApiToken?: string | null;
   pushoverUserKey?: string | null;
   pushoverNotifyOnCompleted?: boolean | null;
-  mcpToken?: string | null;
   /** null (or blank) resets to the built-in template. */
   messageTemplate?: string | null;
 }

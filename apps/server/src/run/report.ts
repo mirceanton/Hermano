@@ -1,11 +1,20 @@
 import type { ChatCompletionFunctionTool } from "openai/resources/chat/completions";
 import { z } from "zod";
-import { reportFields } from "../delegate/report.js";
 import type { OutcomeReport } from "../delegate/queries.js";
 
 export const REPORT_TOOL_NAME = "report_outcome";
 
-const reportSchema = z.object(reportFields);
+const reportSchema = z.object({
+  outcome: z
+    .enum(["resolved", "mitigated", "no_action_needed", "needs_human", "failed"])
+    .describe(
+      "How it went: resolved (fixed), mitigated (impact reduced, not fixed), no_action_needed (nothing to do), needs_human (a person must take over), failed (could not fix it).",
+    ),
+  summary: z.string().min(1).describe("What you found and did, in Markdown."),
+  root_cause: z.string().optional().describe("The root cause, if you found it."),
+  actions_taken: z.array(z.string()).optional().describe("The actions you took, one entry each."),
+  follow_up: z.string().optional().describe("Anything a human should still follow up on."),
+});
 
 /** The built-in tool a model ends its run with. */
 export const REPORT_TOOL: ChatCompletionFunctionTool = {

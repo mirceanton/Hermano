@@ -1,4 +1,4 @@
-import { and, count, desc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import type { RunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import {
@@ -13,7 +13,6 @@ import {
 import type { AgentDelegationOutcome, DelegationOutcome, DelegationOutcomeStats, DelegationState } from "@hermano/shared";
 import { matchRule } from "../rules/matcher.js";
 import type { TokenUsage } from "../run/llm.js";
-import { resolveTarget } from "./target.js";
 
 export class AlertNotFoundError extends Error {
   constructor() {
@@ -26,14 +25,6 @@ export class DelegationInFlightError extends Error {
   constructor() {
     super("delegation already in flight");
     this.name = "DelegationInFlightError";
-  }
-}
-
-/** Why an agent's outcome report was refused; the message goes straight back to the agent as the tool error. */
-export class ReportRejectedError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ReportRejectedError";
   }
 }
 
@@ -65,17 +56,9 @@ export class NoPendingRequestError extends Error {
   }
 }
 
-/** The agent couldn't be given a reply (unreachable, task unknown, message refused). */
-export class ReplyDeliveryError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "ReplyDeliveryError";
-  }
-}
-
 export class NoCancellableDelegationError extends Error {
   constructor() {
-    super("no dispatched delegation to cancel");
+    super("no delegation to cancel");
     this.name = "NoCancellableDelegationError";
   }
 }
@@ -124,10 +107,10 @@ function hasInFlightDelegation(db: DbClient, alertId: number): boolean {
  * actually dispatching the returned alert.
  *
  * It's not *caused* by a rule, but it is still *routed* by them: the profile
- * or agent comes from whichever enabled rule currently matches the alert, else the
- * default profile or agent. That keeps a retry of, say, an alert pinned to a specialist
- * agent from quietly landing on the default bot, and makes a retry after
- * fixing a rule's agent follow the fix. `yolo` turns on auto-approval of tool approvals. `defaultProfile` names the config file's default profile, if any.
+ * comes from whichever enabled rule currently matches the alert, else it is the
+ * default one. That keeps a retry of, say, an alert pinned to a specialist
+ * profile from quietly landing on the default one, and makes a retry after
+ * fixing a rule's profile follow the fix. `yolo` turns on auto-approval of tool approvals. `defaultProfile` names the config file's default profile, if any.
  */
 export function markManualDelegation(db: DbClient, alertId: number, opts: { yolo?: boolean; defaultProfile?: string | null } = {}): AlertRow {
   const alert = db
@@ -139,14 +122,13 @@ export function markManualDelegation(db: DbClient, alertId: number, opts: { yolo
   if (hasInFlightDelegation(db, alertId)) throw new DelegationInFlightError();
 
   const rule = matchRule(alert.labels, db.select().from(delegationRules).where(eq(delegationRules.enabled, true)).all());
-  const target = resolveTarget(db, rule, opts.defaultProfile ?? null);
+  const profile = rule?.profile ?? opts.defaultProfile;
 
   const now = new Date();
   db.insert(delegations)
     .values({
       alertId,
-      agentId: target.agentId,
-      ruleSnapshot: { name: "manual", ...target.snapshot, ...(opts.yolo && { yolo: true }) },
+      ruleSnapshot: { name: "manual", ...(profile && { profile }), ...(opts.yolo && { yolo: true }) },
       state: "pending",
       delegatedAt: now,
       createdAt: now,
@@ -156,14 +138,7 @@ export function markManualDelegation(db: DbClient, alertId: number, opts: { yolo
   return alert;
 }
 
-export function markDispatched(db: DbClient, alertId: number, taskId: string | null): void {
-  db.update(delegations)
-    .set({ state: "running", runId: taskId, dispatchedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "pending")))
-    .run();
-}
-
-/** Moves a pending delegation to `running` as its run with the built-in agent starts. Returns false if it isn't pending anymore. */
+/** Moves a pending delegation to `running` as its run starts. Returns false if it isn't pending anymore. */
 export function markRunStarted(db: DbClient, delegationId: number): boolean {
   const rows = db
     .update(delegations)
@@ -174,18 +149,7 @@ export function markRunStarted(db: DbClient, delegationId: number): boolean {
   return rows.length > 0;
 }
 
-/** Records that sending the message to the agent failed — a terminal outcome reached immediately, no dispatch ever happening. */
-export function markDispatchFailed(db: DbClient, alertId: number, reason: string, delegationId?: number): boolean {
-  const rows = db
-    .update(delegations)
-    .set({ state: "finished", outcome: "dispatch_failed", summary: reason, completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "pending"), ...(delegationId != null ? [eq(delegations.id, delegationId)] : [])))
-    .returning()
-    .all();
-  return rows.length > 0;
-}
-
-/** The states in which a delegation's task is live: it can still end, be cancelled or time out. */
+/** The states of a delegation whose run has started. */
 const LIVE_STATES = ["running", "awaiting_input"] as const;
 
 /**
@@ -284,7 +248,7 @@ export function delegationTimeouts(delegation: DelegationRow, globals: Delegatio
   };
 }
 
-/** The limits a run of the built-in agent is under: its rule's overrides, frozen in the snapshot at match time, else the given defaults. */
+/** The limits a delegation's run is under: its rule's overrides, frozen in the snapshot at match time, else the given defaults. */
 export function delegationLimits(delegation: DelegationRow, defaults: RunLimits): RunLimits {
   return {
     maxTurns: delegation.ruleSnapshot.maxTurns ?? defaults.maxTurns,
@@ -307,7 +271,7 @@ export function addTokenUsage(db: DbClient, delegationId: number, { input, outpu
   return incomplete && !delegation.tokensIncomplete;
 }
 
-/** When a live delegation's task must be given up on: while running, dispatch time + dispatch timeout + time already spent waiting; while awaiting input, when it started waiting + the awaiting-input timeout; never while it waits for a slot. A rule's overrides take precedence over the global timeouts. */
+/** When a live delegation must be given up on: while running, dispatch time + dispatch timeout + time already spent waiting; while awaiting input, when it started waiting + the awaiting-input timeout; never while it waits for a slot. A rule's overrides take precedence over the global timeouts. */
 export function delegationDeadline(delegation: DelegationRow, globals: DelegationTimeouts): number {
   if (delegation.queuedSince) return Infinity;
   const timeouts = delegationTimeouts(delegation, globals);
@@ -317,77 +281,38 @@ export function delegationDeadline(delegation: DelegationRow, globals: Delegatio
   return (delegation.dispatchedAt ?? delegation.delegatedAt).getTime() + timeouts.dispatchTimeoutMs + delegation.dispatchPausedMs;
 }
 
-/**
- * Finishes a live (running or awaiting input) delegation with an outcome once
- * the dispatch worker's poll loop for it finishes. Returns false if no row
- * was still live without an outcome for this alert — most likely because the
- * stale-delegation sweeper already resolved it first (a benign race), or
- * because the agent already reported one (see finishReportedDelegation).
- * A tracker passes its own `delegationId` so that, outliving its delegation
- * (cancelled, then retried), it can never close the alert's newer one.
- */
-export function recordDelegationOutcome(
-  db: DbClient,
-  alertId: number,
-  outcome: DelegationOutcome,
-  summary: string,
-  delegationId?: number,
-): boolean {
-  const rows = db
+/** Finishes a delegation in one of the given states. Returns false, storing nothing, if it isn't in one: something else has finished it first. */
+function finishDelegation(db: DbClient, delegationId: number, from: readonly DelegationState[], outcome: DelegationOutcome, summary: string, details: Partial<DelegationRow> = {}): boolean {
+  const { changes } = db
     .update(delegations)
-    .set({ state: "finished", outcome, summary, completedAt: new Date() })
-    .where(
-      and(
-        eq(delegations.alertId, alertId),
-        inArray(delegations.state, LIVE_STATES),
-        isNull(delegations.outcome),
-        ...(delegationId != null ? [eq(delegations.id, delegationId)] : []),
-      ),
-    )
-    .returning()
-    .all();
-  return rows.length > 0;
+    .set({ state: "finished", outcome, summary, ...details, completedAt: new Date() })
+    .where(and(eq(delegations.id, delegationId), inArray(delegations.state, from)))
+    .run();
+  return changes > 0;
 }
 
-/**
- * Finishes a running delegation whose agent already reported an outcome
- * over MCP, once its task has ended. The reported outcome and summary stand:
- * Hermano only closes the delegation. Returns false if no such row was running.
- */
-export function finishReportedDelegation(db: DbClient, alertId: number, delegationId?: number): boolean {
-  const rows = db
-    .update(delegations)
-    .set({ state: "finished", completedAt: new Date() })
-    .where(
-      and(
-        eq(delegations.alertId, alertId),
-        inArray(delegations.state, LIVE_STATES),
-        isNotNull(delegations.outcome),
-        ...(delegationId != null ? [eq(delegations.id, delegationId)] : []),
-      ),
-    )
-    .returning()
-    .all();
-  return rows.length > 0;
+/** Finishes a pending delegation whose run couldn't start. */
+export function markDispatchFailed(db: DbClient, delegationId: number, reason: string): boolean {
+  return finishDelegation(db, delegationId, ["pending"], "dispatch_failed", reason);
 }
 
-/** Finishes a live delegation with the outcome the built-in agent reported, which ends its run. Returns false if it had ended already. */
-export function finishWithReport(db: DbClient, delegationId: number, report: OutcomeReport): boolean {
-  const rows = db
-    .update(delegations)
-    .set({ state: "finished", ...reportColumns(report), completedAt: new Date() })
-    .where(and(eq(delegations.id, delegationId), inArray(delegations.state, LIVE_STATES)))
-    .returning()
-    .all();
-  return rows.length > 0;
+/** Finishes a live (running or awaiting input) delegation with an outcome of Hermano's own. */
+export function recordDelegationOutcome(db: DbClient, delegationId: number, outcome: DelegationOutcome, summary: string): boolean {
+  return finishDelegation(db, delegationId, LIVE_STATES, outcome, summary);
 }
 
-/** Hermano's own outcome and summary for a delegation ending, unless the agent already reported one: a report stands whatever happens to the task afterwards. */
-function unlessReported(outcome: DelegationOutcome, summary: string | null) {
-  return {
-    outcome: sql<DelegationOutcome>`coalesce(${delegations.outcome}, ${outcome})`,
-    summary: sql<string | null>`case when ${delegations.outcome} is null then ${summary} else ${delegations.summary} end`,
-  };
+/** Finishes a delegation that hasn't yet, whatever it is doing, as cancelled. */
+export function markCancelled(db: DbClient, delegationId: number, summary: string): boolean {
+  return finishDelegation(db, delegationId, ["pending", ...LIVE_STATES], "cancelled", summary);
+}
+
+/** Finishes a live delegation with the outcome the agent reported, which ends its run. */
+export function finishWithReport(db: DbClient, delegationId: number, { outcome, summary, rootCause, actionsTaken, followUp }: OutcomeReport): boolean {
+  return finishDelegation(db, delegationId, LIVE_STATES, outcome, summary, {
+    rootCause: rootCause ?? null,
+    actionsTaken: actionsTaken?.length ? actionsTaken : null,
+    followUp: followUp ?? null,
+  });
 }
 
 export interface OutcomeReport {
@@ -396,81 +321,6 @@ export interface OutcomeReport {
   rootCause?: string | undefined;
   actionsTaken?: string[] | undefined;
   followUp?: string | undefined;
-}
-
-function reportColumns(report: OutcomeReport) {
-  return {
-    outcome: report.outcome,
-    summary: report.summary,
-    rootCause: report.rootCause ?? null,
-    actionsTaken: report.actionsTaken?.length ? report.actionsTaken : null,
-    followUp: report.followUp ?? null,
-  };
-}
-
-/**
- * Records the outcome an agent reported for the delegation holding
- * `token`, straight away — the delegation stays in its state (the task may
- * still be running; the dispatch worker keeps tracking it). The first
- * report wins: a second one, one for a delegation that has finished, and an
- * unknown token are all refused with a ReportRejectedError.
- */
-export function recordAgentReport(db: DbClient, token: string, report: OutcomeReport): DelegationRow {
-  const row = db
-    .update(delegations)
-    .set(reportColumns(report))
-    .where(
-      and(
-        eq(delegations.delegationToken, token),
-        inArray(delegations.state, ["pending", "running", "awaiting_input"]),
-        isNull(delegations.outcome),
-      ),
-    )
-    .returning()
-    .get();
-  if (row) return row;
-
-  const existing = db.select().from(delegations).where(eq(delegations.delegationToken, token)).get();
-  if (!existing) throw new ReportRejectedError("unknown delegation_token");
-  if (existing.outcome != null && existing.state !== "finished") {
-    throw new ReportRejectedError("an outcome was already reported for this delegation; the first report wins");
-  }
-  throw new ReportRejectedError(
-    `this delegation has already finished (${existing.outcome ?? "no outcome"}); reports are only accepted while it is running`,
-  );
-}
-
-/**
- * Atomically finishes the alert's live (running or awaiting input) delegation with outcome "cancelled" —
- * mirrors recordDelegationOutcome's WHERE-guarded update so a race with the
- * dispatch worker's own poll-loop resolving the task first (e.g. it finishes
- * right as the operator clicks Cancel) is handled safely: zero rows matched
- * means there's nothing left to cancel, surfaced as NoCancellableDelegationError
- * rather than silently succeeding or crashing. `states` is given for a
- * delegation that can also be cancelled before it runs.
- */
-export function cancelRunningDelegation(db: DbClient, alertId: number, summary: string, states: DelegationState[] = [...LIVE_STATES]): DelegationRow {
-  const rows = db
-    .update(delegations)
-    .set({ state: "finished", ...unlessReported("cancelled", summary), completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), inArray(delegations.state, states)))
-    .returning()
-    .all();
-  const row = rows[0];
-  if (!row) throw new NoCancellableDelegationError();
-  return row;
-}
-
-/** Cancels the alert's delegation if it's waiting for input — what happens when the alert resolves first. A running delegation is left alone. Returns the cancelled row, or null if none was waiting. */
-export function cancelAwaitingDelegation(db: DbClient, alertId: number, summary: string, delegationId?: number): DelegationRow | null {
-  return (
-    db
-      .update(delegations)
-      .set({ state: "finished", ...unlessReported("cancelled", summary), completedAt: new Date() })
-      .where(and(eq(delegations.alertId, alertId), eq(delegations.state, "awaiting_input"), ...(delegationId != null ? [eq(delegations.id, delegationId)] : [])))
-      .returning()
-      .get() ?? null
-  );
 }
 
 export const DELEGATIONS_PAGE_SIZE = 25;
@@ -511,41 +361,18 @@ function snapshotTimeout(key: "dispatchTimeoutMs" | "awaitingInputTimeoutMs", gl
 }
 
 /**
- * Marks delegations stuck "pending" for longer than pendingGraceMs as
- * dispatch_failed (the process likely crashed between deciding to delegate
- * and ever sending the message), except those of the built-in agent: they may be waiting for a slot, and
- * their runs keep to the deadline themselves. Delegations stuck "running" for longer
- * than the dispatch timeout (not counting time awaiting input or a slot), or "awaiting_input"
- * for longer than the awaiting-input timeout, are marked as timed_out — a restart-recovery net: in normal
- * operation the dispatch worker resolves its own row directly once its
- * task finishes. A delegation's own timeouts (from its rule snapshot) win over
- * the global ones given here.
+ * Marks delegations stuck "running" for longer than the dispatch timeout (not
+ * counting time awaiting input or a slot), or "awaiting_input" for longer than
+ * the awaiting-input timeout, as timed_out. A delegation's own timeouts (from
+ * its rule snapshot) win over the global ones given here. Pending ones are left
+ * alone: they may be waiting for a slot. Returns the delegations it finished.
  */
-export function sweepStaleDelegations(
-  db: DbClient,
-  pendingGraceMs: number,
-  timeouts: DelegationTimeouts,
-  /** Called for every delegation the sweep finished, so the caller can notify and cancel the task. */
-  onSwept?: (row: DelegationRow) => void,
-): { failed: number; timedOut: number } {
+export function sweepStaleDelegations(db: DbClient, timeouts: DelegationTimeouts): DelegationRow[] {
   const now = new Date();
 
-  const failedRows = db
+  const running = db
     .update(delegations)
-    .set({
-      state: "finished",
-      outcome: "dispatch_failed",
-      summary: "dispatch never completed (server restart?)",
-      completedAt: now,
-    })
-    .where(and(eq(delegations.state, "pending"), sql`json_extract(${delegations.ruleSnapshot}, '$.profile') is null`, lt(delegations.delegatedAt, new Date(now.getTime() - pendingGraceMs))))
-    .returning()
-    .all();
-
-  // Time spent awaiting input or a slot doesn't count towards the dispatch timeout.
-  const timedOutRows = db
-    .update(delegations)
-    .set({ state: "finished", ...unlessReported("timed_out", "gave up waiting for the agent's task to finish"), completedAt: now })
+    .set({ state: "finished", outcome: "timed_out", summary: "gave up waiting for the agent to finish", completedAt: now })
     .where(
       and(
         eq(delegations.state, "running"),
@@ -556,9 +383,9 @@ export function sweepStaleDelegations(
     .returning()
     .all();
 
-  const awaitingTimedOutRows = db
+  const awaitingInput = db
     .update(delegations)
-    .set({ state: "finished", ...unlessReported("timed_out", "gave up waiting for input"), completedAt: now })
+    .set({ state: "finished", outcome: "timed_out", summary: "gave up waiting for input", completedAt: now })
     .where(
       and(
         eq(delegations.state, "awaiting_input"),
@@ -568,9 +395,7 @@ export function sweepStaleDelegations(
     .returning()
     .all();
 
-  for (const row of [...failedRows, ...timedOutRows, ...awaitingTimedOutRows]) onSwept?.(row);
-
-  return { failed: failedRows.length, timedOut: timedOutRows.length + awaitingTimedOutRows.length };
+  return [...running, ...awaitingInput];
 }
 
 /** Outcomes that count towards the success rate: the alert got dealt with, or turned out not to need dealing with. */
@@ -589,13 +414,7 @@ const NO_OUTCOMES: Record<DelegationOutcome, number> = {
   unreported: 0,
 };
 
-/**
- * Per-outcome counts, the success rate and the awaiting-input count. Only
- * `finished` delegations count towards outcomes: a delegation that's still
- * running or awaiting input may already carry a reported outcome, but it
- * isn't final until the task ends. The success rate is null until something
- * has finished.
- */
+/** Per-outcome counts, the success rate (null until something has finished) and the awaiting-input count. */
 export function getDelegationStats(db: DbClient): DelegationOutcomeStats {
   const outcomeCounts = { ...NO_OUTCOMES };
   let finished = 0;

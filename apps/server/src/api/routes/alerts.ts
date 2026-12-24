@@ -3,7 +3,7 @@ import type { AlertDetail, AlertListItem, Paginated } from "@hermano/shared";
 import { getAlertById, getAlertDetail, HISTORY_PAGE_SIZE, listActiveAlerts, listResolvedAlerts } from "../../alerts/queries.js";
 import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
-import { cancelDelegationWithEffectiveConfig, dispatchWithEffectiveConfig } from "../../delegate/delegate.js";
+import { cancelDelegation, dispatch } from "../../delegate/delegate.js";
 import { AlertNotFoundError, DelegationInFlightError, markManualDelegation, NoCancellableDelegationError } from "../../delegate/queries.js";
 import { defaultProfileName } from "../../profiles/config.js";
 
@@ -45,7 +45,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
 
     try {
       const delegatedAlert = markManualDelegation(db, id, { yolo: request.body?.yolo === true, defaultProfile: defaultProfileName(config.profiles) });
-      dispatchWithEffectiveConfig(db, config, [delegatedAlert]);
+      dispatch(db, config, [delegatedAlert]);
     } catch (err) {
       if (err instanceof AlertNotFoundError) {
         reply.code(404).send({ error: "alert not found" });
@@ -70,10 +70,10 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
     }
 
     try {
-      await cancelDelegationWithEffectiveConfig(db, id);
+      cancelDelegation(db, id);
     } catch (err) {
       if (err instanceof NoCancellableDelegationError) {
-        reply.code(409).send({ error: "no dispatched delegation to cancel" });
+        reply.code(409).send({ error: err.message });
         return;
       }
       throw err;

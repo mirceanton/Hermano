@@ -2,7 +2,7 @@ import { createServer, type RequestListener } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { FakeTokenEndpoint } from "../a2a/fake-token-endpoint.js";
+import { FakeTokenEndpoint } from "./fake-token-endpoint.js";
 import { parseProfilesConfig } from "../profiles/config.js";
 import { connectMcpServer, listMcpTools, McpServerError } from "./client.js";
 import { withImpatientFetch } from "../lib/patient-fetch.test-helpers.js";
