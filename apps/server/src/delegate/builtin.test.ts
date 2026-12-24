@@ -120,7 +120,7 @@ profiles:
       .at(-1)!;
   const decide = (alertId: number, decisions: HitlToolDecision[]) =>
     app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/decision`, payload: { type: "tool_approval", decisions } });
-  const approveAll = (alertId: number) => app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/approve-all` });
+  const approveAll = (alertId: number) => app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/approve-all`, payload: {} });
   /** The decisions shown in the conversation, as [who, what]. */
   const decisions = async (alertId: number) =>
     (await conversation(alertId)).filter((e) => e.kind === "decision").map((e) => [e.author, ...e.parts.map((p) => (p.type === "text" ? p.text : p.type))]);
@@ -431,7 +431,9 @@ describe("tool approvals", () => {
       "restart b done",
       "allowed c done",
     ]);
-    expect(await s.decisions(alertId)).toEqual([["Ada", "Rejected: k8s__delete\nReason: wrong namespace\nApproved: k8s__restart"]]);
+    expect(await s.decisions(alertId)).toEqual([
+      ["Ada", '1. Rejected: `k8s__delete {"ns":"a"}`\nReason: wrong namespace\n2. Approved: `k8s__restart {"ns":"b"}`'],
+    ]);
     expect(s.db.$client.prepare("SELECT name, decision, decision_reason, decided_by FROM agent_run_tool_calls WHERE decision IS NOT NULL").all()).toEqual([
       { name: "k8s__delete", decision: "rejected", decision_reason: "wrong namespace", decided_by: "Ada" },
       { name: "k8s__restart", decision: "approved", decision_reason: null, decided_by: "Ada" },
@@ -559,7 +561,68 @@ describe("tool approvals", () => {
     expect(llm.requests).toHaveLength(1);
   });
 
+  it("ends the run when the sweeper finds that it has waited too long", async () => {
+    const pushes = stubPushover();
+    const mcp = await startK8s();
+    const llm = await startLlm({ calls: [{ name: "k8s__delete" }] }, report());
+    const s = setup(llm, { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask", env: PUSHOVER_ENV });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    s.db.update(delegations).set({ awaitingSince: new Date(0) }).run();
+
+    running.push({ stop: startSweeper(s.db, s.config, { intervalMs: 5 }) });
+
+    expect(await s.finished(alertId)).toMatchObject({ outcome: "timed_out", summary: "gave up waiting for input" });
+    expect((await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }])).statusCode).toBe(409);
+    await vi.waitFor(() => expect(pushes).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(pushes.map((push) => push.get("title"))).toEqual([expect.stringContaining("needs your input"), expect.stringContaining("needs you")]);
+    expect(mcp.calls).toEqual([]);
+    expect(llm.requests).toHaveLength(1);
+  });
+
+  it.each(["the decision", "'Approve all remaining'"])("keeps the first answer when a decision and 'Approve all remaining' race and %s comes first", async (winner) => {
+    const mcp = await startK8s();
+    const llm = await startLlm({ calls: [{ name: "k8s__delete" }] }, { calls: [{ name: "k8s__restart" }] }, report());
+    const s = setup(llm, { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    const reject = [{ id: (await s.requested(alertId))[0]!.id, approved: false }];
+
+    const decisionFirst = winner === "the decision";
+    // Both have a body to parse, so they are handled in the order they are sent.
+    const answers = await Promise.all(decisionFirst ? [s.decide(alertId, reject), s.approveAll(alertId)] : [s.approveAll(alertId), s.decide(alertId, reject)]);
+
+    expect(answers.map((response) => response.statusCode)).toEqual([200, decisionFirst ? 200 : 409]);
+    expect((await s.finished(alertId)).outcome).toBe("resolved");
+    expect(mcp.calls.map((call) => call.name)).toEqual(decisionFirst ? ["restart"] : ["delete", "restart"]);
+    expect(await s.decisions(alertId)).toEqual([
+      ["Ada", `${decisionFirst ? "Rejected" : "Approved"}: \`k8s__delete {}\``],
+      ["auto-approve (turned on by Ada)", "Approved: `k8s__restart {}`"],
+    ]);
+  });
+
   describe("in yolo mode", () => {
+    it("covers the rest of a batch when it is turned on between two of its calls", async () => {
+      const mcp = await startMcp({
+        tools: ["allowed", "delete"].map(tool),
+        onCall: async (name) => {
+          if (name === "allowed") expect((await s.approveAll(1)).statusCode).toBe(200);
+          return text("ok");
+        },
+      });
+      const llm = await startLlm({ calls: [{ name: "k8s__delete" }, { name: "k8s__allowed" }] }, report());
+      const s = setup(llm, { servers: { k8s: { url: mcp.url, tools: "allowed: allow" } }, defaultPolicy: "ask" });
+
+      const { alertId, delegation } = await s.run();
+
+      expect(delegation).toMatchObject({ outcome: "resolved", dispatchPausedMs: 0 });
+      expect(mcp.calls.map((call) => call.name)).toEqual(["allowed", "delete"]);
+      expect(await s.decisions(alertId)).toEqual([["auto-approve (turned on by Ada)", "Approved: `k8s__delete {}`"]]);
+    });
+
     const batch = { calls: [{ name: "k8s__delete" }, { name: "k8s__denied" }, { name: "k8s__allowed" }] };
 
     it.each([
@@ -586,7 +649,7 @@ describe("tool approvals", () => {
       expect(delegation.outcome).toBe("mitigated");
       expect(mcp.calls.map((call) => call.name)).toEqual(["delete", "allowed"]);
       expect(toolResults(llm.requests[1]!.body.messages)[1]).toContain("not allowed by policy");
-      expect(await s.decisions(alertId)).toEqual([[author, "Approved: k8s__delete"]]);
+      expect(await s.decisions(alertId)).toEqual([[author, "Approved: `k8s__delete {}`"]]);
       // It never waited for anyone.
       expect(delegation.dispatchPausedMs).toBe(0);
       expect(partsOf(await s.conversation(alertId), "approval_request")).toEqual([]);
@@ -607,8 +670,8 @@ describe("tool approvals", () => {
       await s.finished(alertId);
       expect(mcp.calls.map((call) => call.name)).toEqual(["delete", "restart", "restart"]);
       expect(await s.decisions(alertId)).toEqual([
-        ["Ada", "Approved: k8s__delete\nApproved: k8s__restart"],
-        ["auto-approve (turned on by Ada)", "Approved: k8s__restart"],
+        ["Ada", "1. Approved: `k8s__delete {}`\n2. Approved: `k8s__restart {}`"],
+        ["auto-approve (turned on by Ada)", "Approved: `k8s__restart {}`"],
       ]);
     });
   });

@@ -155,6 +155,9 @@ export async function notifyDelegationOutcome(
   });
 }
 
+/** Longer questions are cut. */
+export const AWAITING_INPUT_MAX_LENGTH = 500;
+
 /**
  * The agent paused a delegation to ask a question. Always pushed at high priority,
  * linking to the delegation's chat view, which has the reply box. Called when a delegation
@@ -166,7 +169,7 @@ export async function notifyAwaitingInput(db: DbClient, config: Config, alert: A
 
   await client.send({
     title: `❓ ${alert.alertName} needs your input`,
-    message: `The agent is waiting for your reply.\n\n${truncate(question, 500)}`,
+    message: `The agent is waiting for your reply.\n\n${truncate(question, AWAITING_INPUT_MAX_LENGTH)}`,
     priority: 1,
     url: delegationUrl(publicUrl, delegationId),
     urlTitle: "Reply in Hermano",

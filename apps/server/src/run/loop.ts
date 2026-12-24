@@ -2,6 +2,7 @@ import type { DbClient } from "../db/client.js";
 import type { AgentRunToolCallRow } from "../db/schema.js";
 import { getDelegation, yoloAuthor, type OutcomeReport } from "../delegate/queries.js";
 import { McpServerError } from "../mcp/client.js";
+import { approvalQuestion } from "./approval.js";
 import { parseArguments, type LlmClient } from "./llm.js";
 import { REPORT_REMINDER } from "./prompt.js";
 import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
@@ -74,11 +75,6 @@ function mustAsk({ db, delegationId, tools }: RunContext, call: AgentRunToolCall
   if (call.name === REPORT_TOOL_NAME || call.decision || call.argumentsRedacted || !parseArguments(call.arguments)) return false;
   const access = tools.access(call.name);
   return "needsApproval" in access && access.needsApproval && !yoloAuthor(getDelegation(db, delegationId));
-}
-
-/** What a person is asked, for the notification. */
-function approvalQuestion(calls: AgentRunToolCallRow[]): string {
-  return `Approval needed:\n${calls.map((call) => `- ${call.name} ${call.arguments}`).join("\n")}`;
 }
 
 /** Executes a tool call and stores its result; an error is a result too, for the model to react to. Returns the report if the call ended the run. */

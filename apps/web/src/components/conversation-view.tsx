@@ -25,7 +25,7 @@ function Part({ part }: { part: ConversationPart }) {
           <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground uppercase">
             <Wrench className="size-3" /> Tool call: <code className="normal-case">{part.name || "unknown"}</code>
           </div>
-          <Json value={part.args} />
+          <Json value={part.args} exact />
         </div>
       )
     case "tool_result":

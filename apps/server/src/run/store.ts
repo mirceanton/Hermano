@@ -6,6 +6,7 @@ import type { DbClient } from "../db/client.js";
 import { agentRunMessages, agentRuns, agentRunToolCalls, type AgentRunToolCallRow } from "../db/schema.js";
 import { appendConversationEntries } from "../delegate/conversation.js";
 import { finishWithReport, markAwaitingInput, markResumed, markRunStarted, type OutcomeReport } from "../delegate/queries.js";
+import { decisionText } from "./approval.js";
 import { parseArguments, type LlmTurn } from "./llm.js";
 
 /**
@@ -130,7 +131,7 @@ export function pendingApprovals(db: DbClient, delegationId: number): AgentRunTo
  * InvalidDecisionError, storing nothing, unless every call is decided exactly once.
  */
 export function saveDecisions(db: DbClient, delegationId: number, calls: AgentRunToolCallRow[], decisions: HitlToolDecision[], author: string): void {
-  const { text } = buildHitlResponse(approvalRequest(calls), { type: "tool_approval", decisions });
+  buildHitlResponse(approvalRequest(calls), { type: "tool_approval", decisions });
   db.transaction(() => {
     for (const { id, approved, reason } of decisions) {
       db.update(agentRunToolCalls)
@@ -138,7 +139,7 @@ export function saveDecisions(db: DbClient, delegationId: number, calls: AgentRu
         .where(eq(agentRunToolCalls.id, Number(id)))
         .run();
     }
-    appendConversationEntries(db, delegationId, [{ key: `run-decision:${calls[0]!.id}`, kind: "decision", role: "user", author, parts: [{ type: "text", text }] }]);
+    appendConversationEntries(db, delegationId, [{ key: `run-decision:${calls[0]!.id}`, kind: "decision", role: "user", author, parts: [{ type: "text", text: decisionText(calls, decisions) }] }]);
     markResumed(db, delegationId);
   });
 }
