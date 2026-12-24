@@ -49,7 +49,7 @@ export function TemplateEditor({ value, onChange, fallback = "", placeholder, ru
             </li>
           ))}
         </ul>
-        <p className="mt-2">Unknown variables render as empty. The outcome-reporting footer is always appended and can't be edited.</p>
+        <p className="mt-2">Unknown variables render as empty.</p>
       </details>
 
       <div className="flex flex-col gap-1.5">

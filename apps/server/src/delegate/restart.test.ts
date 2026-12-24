@@ -18,6 +18,7 @@ type App = ReturnType<typeof setup>;
 
 const directories: string[] = [];
 afterEach(() => {
+  vi.restoreAllMocks();
   for (const directory of directories.splice(0)) rmSync(directory, { recursive: true });
 });
 
@@ -578,8 +579,9 @@ describe("a run whose MCP servers are slow to come back after a restart", () => 
   const outcome = (app: App) => app.latest(1).state === "finished" && app.latest(1).outcome;
 
   /** A run with servers k8s and grafana that was interrupted while it requested its second turn, and now has neither. */
-  async function interrupted() {
-    const [k8s, grafana] = [await startMcp({ tools: [tool("list")], onCall: () => text("pods") }), await startMcp({ tools: [tool("get")] })];
+  async function interrupted(latencyMs = 0) {
+    const k8s = await startMcp({ tools: [tool("list")], onCall: () => text("pods"), latencyMs });
+    const grafana = await startMcp({ tools: [tool("get")], latencyMs: latencyMs / 2 });
     const llm = await startLlm(LIST, hang, LIST, report());
     const { first, start, kill } = restartable(llm, { servers: { k8s: { url: k8s.url }, grafana: { url: grafana.url } } });
     first.addRule();
@@ -610,12 +612,31 @@ describe("a run whose MCP servers are slow to come back after a restart", () => 
     expect((await app.conversation(1)).filter((entry) => entry.kind === "note")).toEqual([]);
   });
 
+  // The servers take a moment to answer here, and the attempts to connect come as late as they can: after 1, 3, 7, 15, 30, 45, ... seconds.
+  it.each([
+    ["before the minute is over, but after an attempt that was meant to be the last but one", 5_000, 52_000],
+    ["together, when the minute is over already", 70_000, 70_000],
+  ])("doesn't leave out one that is back in time but takes a moment to connect to: %s", async (_when, grafanaBack, k8sBack) => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const { k8s, grafana, llm, start } = await interrupted(100);
+    const app = start();
+    const begin = Date.now();
+    await passTime(() => Date.now() - begin >= grafanaBack);
+    await grafana.start();
+    await passTime(() => Date.now() - begin >= k8sBack);
+    await k8s.start();
+    await passTime(() => llm.requests.length >= 3, 50);
+    await passTime(() => !!outcome(app));
+
+    expect(tools(llm)).toEqual(["report_outcome", "ask_user", "k8s__list", "grafana__get"]);
+  });
+
   it("goes on without the ones that aren't back after a minute, but only then", async () => {
     const { k8s, llm, start } = await interrupted();
     await k8s.start();
     const app = start();
 
-    expect(await passTime(() => llm.requests.length === 3)).toBeGreaterThanOrEqual(60_000);
+    expect(await passTime(() => llm.requests.length >= 3)).toBeGreaterThanOrEqual(60_000);
     await passTime(() => !!outcome(app));
 
     expect(outcome(app)).toBe("resolved");
@@ -629,7 +650,7 @@ describe("a run whose MCP servers are slow to come back after a restart", () => 
     const silent = await startMcp({ hang: true });
     const app = start({ servers: { k8s: { url: k8s.url }, grafana: { url: silent.url } } });
 
-    expect(await passTime(() => llm.requests.length === 3)).toBeLessThanOrEqual(62_000);
+    expect(await passTime(() => llm.requests.length >= 3)).toBeLessThanOrEqual(62_000);
     await passTime(() => !!outcome(app));
     expect(status(app)).toEqual(["grafana"]);
     expect(grafana.calls).toEqual([]);
@@ -645,7 +666,7 @@ describe("a run whose MCP servers are slow to come back after a restart", () => 
     app.db.$client.close();
 
     const next = start();
-    expect(await passTime(() => llm.requests.length === 3)).toBeLessThan(30_000);
+    expect(await passTime(() => llm.requests.length >= 3)).toBeLessThan(30_000);
     await passTime(() => !!outcome(next));
     expect((await next.conversation(1)).filter((entry) => entry.kind === "note")).toEqual([]);
   });

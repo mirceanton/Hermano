@@ -1,7 +1,7 @@
 import Fastify from "fastify";
 import { describe, expect, it } from "vitest";
 import type { DelegationRule, MessageTemplatePreview, SettingsResponse } from "@hermano/shared";
-import { DEFAULT_MESSAGE_TEMPLATE } from "../../a2a/template.js";
+import { DEFAULT_MESSAGE_TEMPLATE } from "../../delegate/template.js";
 import { loadConfig } from "../../config.js";
 import { alerts } from "../../db/schema.js";
 import { createTestDb } from "../../db/test-helpers.js";

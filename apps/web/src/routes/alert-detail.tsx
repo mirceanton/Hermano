@@ -93,8 +93,8 @@ export function AlertDetailPage() {
   const canDelegate = alert.resolvedAt == null
   const latest = alert.latestDelegation
   const awaitingInput = latest?.state === "awaiting_input"
-  // A built-in run can already be cancelled while it is queued or connects to its MCP servers; an A2A agent has no task to cancel yet.
-  const unstarted = alert.delegations.some((d) => d.id === latest?.id && d.state === "pending" && d.rule.profile != null)
+  // It is queued, or connects to its MCP servers.
+  const unstarted = latest?.state === "pending"
   const inFlight = latest?.state === "running" || awaitingInput || unstarted
 
   return (
@@ -125,7 +125,7 @@ export function AlertDetailPage() {
             variant="destructive"
             disabled={cancelDelegation.isPending}
             onClick={() => {
-              if (window.confirm(unstarted ? "Cancel this delegation before it starts?" : "Cancel this in-progress delegation? The agent will be asked to cancel its task.")) {
+              if (window.confirm(unstarted ? "Cancel this delegation before it starts?" : "Cancel this in-progress delegation?")) {
                 cancelDelegation.mutate()
               }
             }}
@@ -138,7 +138,7 @@ export function AlertDetailPage() {
           <div className="flex items-center gap-3">
             <label
               className="flex max-w-xs items-start gap-2 text-sm"
-              title="Automatically approve the agent's tool approvals. Questions and sign-in links still wait for you."
+              title="Automatically approve the agent's tool approvals. Questions still wait for you."
             >
               <input type="checkbox" checked={yolo} onChange={(e) => setYolo(e.target.checked)} className="mt-0.5 size-4 shrink-0 rounded border-input" />
               <span>

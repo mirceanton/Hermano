@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
-import type { HitlRequestPart } from "@hermano/shared";
+import type { HitlRequest } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
 import { agentRunMessages, agentRunToolCalls, type AgentRunToolCallRow } from "../db/schema.js";
 import { ASK_TOOL_NAME, parseQuestions } from "./ask.js";
@@ -11,8 +11,8 @@ import { parseArguments } from "./llm.js";
  * call is identified by its row: its own ID is only unique within a turn.
  */
 
-type QuestionRequest = Extract<HitlRequestPart, { type: "question_request" }>;
-type ApprovalRequest = Extract<HitlRequestPart, { type: "approval_request" }>;
+type QuestionRequest = Extract<HitlRequest, { type: "question_request" }>;
+type ApprovalRequest = Extract<HitlRequest, { type: "approval_request" }>;
 
 export function isQuestion(call: AgentRunToolCallRow): boolean {
   return call.name === ASK_TOOL_NAME;
@@ -38,7 +38,7 @@ export function approvalRequest(calls: AgentRunToolCallRow[]): ApprovalRequest {
 }
 
 /** The requests to make for calls, questions first. */
-export function toRequests(calls: AgentRunToolCallRow[]): HitlRequestPart[] {
+export function toRequests(calls: AgentRunToolCallRow[]): HitlRequest[] {
   const approvals = calls.filter((call) => !isQuestion(call));
   return [...calls.filter(isQuestion).map(questionRequest), ...(approvals.length > 0 ? [approvalRequest(approvals)] : [])];
 }

@@ -1,4 +1,4 @@
-/** OAuth2 client-credentials (RFC 6749 §4.4) access tokens for an agent, cached in memory. */
+/** OAuth2 client-credentials (RFC 6749 §4.4) access tokens for an MCP server, cached in memory. */
 
 /** Refresh this long before the token actually expires, so a call never starts with one about to lapse. */
 const REFRESH_MARGIN_MS = 60_000;
@@ -42,7 +42,7 @@ export class OAuthTokenProvider {
     return this.fetchShared();
   }
 
-  /** Drops the cached token after the agent rejected it; a no-op if a newer token has replaced it meanwhile. */
+  /** Drops the cached token after the server rejected it; a no-op if a newer token has replaced it meanwhile. */
   invalidate(rejectedToken: string): void {
     if (this.cached?.token === rejectedToken) this.cached = undefined;
   }
@@ -113,8 +113,8 @@ const providers = new Map<string, OAuthTokenProvider>();
 
 /**
  * The shared provider for these credentials. Clients are built per call, so the
- * token cache lives here, keyed on the full credentials: editing an agent's
- * settings therefore never reuses a token fetched with the old ones.
+ * token cache lives here, keyed on the full credentials: changed
+ * credentials therefore never reuse a token fetched with the old ones.
  */
 export function oauthProviderFor(credentials: OAuthClientCredentials): OAuthTokenProvider {
   const key = JSON.stringify([credentials.tokenUrl, credentials.clientId, credentials.clientSecret, credentials.scope ?? "", credentials.audience ?? ""]);

@@ -1,7 +1,5 @@
 import { eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
-import { FakeA2aServer } from "../a2a/fake-server.js";
-import { createAgent, NO_AUTH } from "../agents/queries.js";
 import { delegations } from "../db/schema.js";
 import { deleteRule, updateRule } from "../rules/queries.js";
 import type { FakeLlm } from "../run/fake-llm.js";
@@ -102,20 +100,6 @@ describe("the limits on parallel runs", () => {
     expect(await s.statuses()).toMatchObject({ b: "pending (waits: rule)", d: "pending (waits: rule)" });
     s.answerTurn("a", report());
     await s.asking("b", "c");
-  });
-
-  it("don't apply to A2A agents, which don't take slots either", async () => {
-    const agent = await started(new FakeA2aServer());
-    agent.behavior = "run-forever";
-    const s = await start({ global: 1 });
-    const { id } = createAgent(s.db, { name: "remote", cardUrl: agent.agentCardUrl, ...NO_AUTH });
-    s.addRule({ name: "remote", matchers: { alertname: "Remote" }, agentId: id });
-    await s.fire("built-in");
-    await s.asking("built-in");
-    await s.fire("remote-1", "firing", "Remote");
-    await s.fire("remote-2", "firing", "Remote");
-    await vi.waitFor(() => expect(agent.received).toHaveLength(2));
-    expect(Object.values(await s.statuses()).join()).not.toContain("waits");
   });
 
   it("free the slot of a run however it ends", async () => {
@@ -270,7 +254,8 @@ describe("a queued delegation", () => {
     const s = await start();
     updateSettingsRow(s.db, { dispatchTimeoutMs: HOUR });
     stopTime();
-    running.push({ stop: startSweeper(s.db, s.config, { intervalMs: 60_000 }) });
+    // Its interval is in real time, so that it runs all along.
+    running.push({ stop: startSweeper(s.db, s.config, { intervalMs: 1 }) });
     await s.fire("a");
     const queued = await s.fire("b");
     await s.asking("a");
@@ -290,6 +275,30 @@ describe("a queued delegation", () => {
 
     expect(s.latest(queued).outcome).toBe("timed_out");
     expect(took).toBeGreaterThan(5 * HOUR - 10 * 60_000);
+  });
+
+  it("is timed out by the sweeper once the timeout is lowered while it runs", async () => {
+    const s = await start();
+    updateSettingsRow(s.db, { dispatchTimeoutMs: 5 * HOUR });
+    stopTime();
+    running.push({ stop: startSweeper(s.db, s.config, { intervalMs: 1 }) });
+    await s.fire("a");
+    const queued = await s.fire("b");
+    await s.asking("a");
+    s.answerTurn("a", report());
+    await s.asking("b");
+
+    const startedAt = s.latest(queued).dispatchedAt!.getTime();
+    await passTime(() => Date.now() - startedAt > 2 * HOUR, 5 * 60_000);
+    expect(s.latest(queued).state).toBe("running");
+    updateSettingsRow(s.db, { dispatchTimeoutMs: 3 * HOUR });
+    await passTime(() => s.latest(queued).state === "finished", 5 * 60_000);
+
+    const { outcome, completedAt } = s.latest(queued);
+    expect(outcome).toBe("timed_out");
+    expect(completedAt!.getTime() - startedAt).toBeGreaterThan(3 * HOUR);
+    expect(completedAt!.getTime() - startedAt).toBeLessThan(4 * HOUR);
+    await vi.waitFor(() => expect(s.llm.aborted).toBe(1));
   });
 });
 

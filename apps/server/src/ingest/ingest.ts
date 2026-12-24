@@ -8,7 +8,6 @@ import {
   type AlertRow,
   type DelegationRow,
 } from "../db/schema.js";
-import { resolveTarget } from "../delegate/target.js";
 import { matchRule } from "../rules/matcher.js";
 import { isZeroTimestamp, type WebhookAlert, type WebhookPayload } from "./payload.js";
 
@@ -19,9 +18,8 @@ export interface IngestResult {
   /**
    * Every alert that just matched a delegation rule for the first time (a
    * pending Delegation row was created). The caller is responsible for
-   * actually dispatching these to the agent (an HTTP call, which does not
-   * belong inside this function's DB transactions) and recording the
-   * outcome.
+   * actually starting their runs, which does not belong inside this
+   * function's DB transactions.
    */
   newlyPending: AlertRow[];
   /** New episodes that, on creation, matched no delegation rule — nobody is watching these. Worth a Pushover push. */
@@ -43,7 +41,7 @@ type IngestTx = Parameters<Parameters<DbClient["transaction"]>[0]>[0];
  * deduplicated by fingerprint among currently-active episodes (each
  * notification also logs an alert_triggers row instead of just
  * incrementing a counter), and resolved alerts are marked resolved in
- * place. Dispatching newly-pending alerts to the agent, and pushing any
+ * place. Dispatching newly-pending alerts, and pushing any
  * Pushover notifications, is deliberately not done here — see
  * IngestResult's newlyPending/newlyUnmanaged/resolvedUnmanaged/recurrences.
  * `defaultProfile` names the config file's default profile, if any.
@@ -177,21 +175,20 @@ function applyFiring(
     const rule = matchRule(labels, enabledRules);
     if (rule) {
       matchedRule = true;
-      // The profile or agent is frozen onto the delegation (an agent by id for
-      // routing and by name for display) so a later edit to the rule, or to
-      // what is the default, can't change where an already-created delegation goes.
-      const target = resolveTarget(tx, rule, defaultProfile);
+      // The profile is frozen onto the delegation so a later edit to the rule, or to
+      // what is the default, can't change where an already-created delegation goes. One the
+      // rule names is kept even if it doesn't exist: the dispatch then fails with that reason.
+      const profile = rule.profile ?? defaultProfile;
       tx.insert(delegations)
         .values({
           alertId: alert.id,
           triggerId: trigger.id,
           ruleId: rule.id,
-          agentId: target.agentId,
           ruleSnapshot: {
             id: rule.id,
             name: rule.name,
             matchers: rule.matchers,
-            ...target.snapshot,
+            ...(profile && { profile }),
             ...(rule.yolo && { yolo: true }),
             ...(rule.dispatchTimeoutMs != null && { dispatchTimeoutMs: rule.dispatchTimeoutMs }),
             ...(rule.awaitingInputTimeoutMs != null && { awaitingInputTimeoutMs: rule.awaitingInputTimeoutMs }),

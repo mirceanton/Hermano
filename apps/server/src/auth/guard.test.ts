@@ -77,7 +77,7 @@ describe("auth guard in OIDC mode, without a session", () => {
     const open: string[] = [];
     for (const { method, url } of registeredRoutes) {
       const response = await app.inject({ method: method as "GET", url: url.replace(/:\w+/g, "1") });
-      // No webhook secret or MCP token is configured here, so any 401 is the guard's.
+      // No webhook secret is configured here, so any 401 is the guard's.
       if (response.statusCode !== 401) open.push(`${method} ${url}`);
     }
 
@@ -94,10 +94,6 @@ describe("auth guard in OIDC mode, without a session", () => {
         "HEAD /auth/callback",
         "POST /auth/logout",
         "POST /api/webhook",
-        "POST /mcp",
-        "GET /mcp",
-        "HEAD /mcp",
-        "DELETE /mcp",
         "GET /",
         "HEAD /",
         "GET /index.html",

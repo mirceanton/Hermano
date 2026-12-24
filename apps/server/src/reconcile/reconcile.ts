@@ -38,7 +38,7 @@ export async function reconcileActiveAlerts(db: DbClient, client: AlertmanagerCl
  * The entry point the periodic job (startReconciler, below) actually calls:
  * builds an AlertmanagerClient from the current config and hands off to
  * reconcileActiveAlerts (kept separately injectable-client for direct unit
- * testing with a fake, same split as delegate.ts's dispatchWithEffectiveConfig).
+ * testing with a fake).
  */
 export function reconcileWithEffectiveConfig(db: DbClient, config: Config): Promise<ReconcileResult> {
   const client = new AlertmanagerClient({ baseUrl: config.alertmanager.baseUrl });
@@ -65,10 +65,10 @@ export function startReconciler(db: DbClient, config: Config, opts: ReconcilerOp
     if (running) return;
     running = true;
     reconcileWithEffectiveConfig(db, config)
-      .then(async ({ resolved }) => {
+      .then(({ resolved }) => {
         if (resolved.length > 0) {
           console.info(`reconcile: marked ${resolved.length} alert(s) resolved (no longer active in alertmanager)`);
-          await cancelWaitingForResolvedAlerts(db, config, resolved);
+          cancelWaitingForResolvedAlerts(db, config, resolved);
         }
       })
       .catch((err) => {

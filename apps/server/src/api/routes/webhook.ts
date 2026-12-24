@@ -3,7 +3,7 @@ import type { WebhookIngestResult } from "@hermano/shared";
 import type { Config } from "../../config.js";
 import type { AlertRow } from "../../db/schema.js";
 import type { DbClient } from "../../db/client.js";
-import { cancelWaitingForResolvedAlerts, dispatchWithEffectiveConfig } from "../../delegate/delegate.js";
+import { cancelWaitingForResolvedAlerts, dispatch } from "../../delegate/delegate.js";
 import { processWebhook } from "../../ingest/ingest.js";
 import { webhookPayloadSchema } from "../../ingest/payload.js";
 import { defaultProfileName } from "../../profiles/config.js";
@@ -40,19 +40,13 @@ export function registerWebhookRoute(app: FastifyInstance, db: DbClient, config:
 
     const result = processWebhook(db, parsed.data, defaultProfileName(config.profiles));
 
-    if (result.newlyPending.length > 0) {
-      // Fire-and-forget: dispatching to the agent is an HTTP call that
-      // doesn't belong in the request/response cycle — Alertmanager just
-      // needs a prompt 200 for its own delivery bookkeeping.
-      dispatchWithEffectiveConfig(db, config, result.newlyPending);
-    }
+    // Fire-and-forget: the runs go on by themselves, outside the
+    // request/response cycle — Alertmanager just needs a prompt 200 for
+    // its own delivery bookkeeping.
+    dispatch(db, config, result.newlyPending);
 
     // A resolved alert leaves nothing to answer: cancel the delegations waiting for a human or for their turn.
-    if (result.resolvedAlerts.length > 0) {
-      void cancelWaitingForResolvedAlerts(db, config, result.resolvedAlerts).catch((err) => {
-        console.error("delegate: cancelling delegations that were queued or awaiting input for resolved alerts failed", err);
-      });
-    }
+    cancelWaitingForResolvedAlerts(db, config, result.resolvedAlerts);
 
     // Same fire-and-forget rationale applies to Pushover notifications.
     notifyAll(db, config, result.newlyUnmanaged, notifyUnmanagedFiring);

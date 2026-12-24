@@ -48,6 +48,12 @@ export async function until(condition: () => boolean): Promise<void> {
   }
 }
 
+/**
+ * How often the event loop has to go round after a step of time. The fakes run in this process, so requests
+ * to them only advance with it: counting its rounds gives them the same chance on a busy machine, which real time doesn't.
+ */
+const SETTLE_ROUNDS = 100;
+
 /** Lets time pass in small steps, with a moment after each for what it sets off, until the condition holds. Returns how much has passed. */
 export async function passTime(condition: () => boolean, stepMs = 500): Promise<number> {
   const start = Date.now();
@@ -56,7 +62,7 @@ export async function passTime(condition: () => boolean, stepMs = 500): Promise<
     if (performance.now() > giveUp) throw new Error(`still waiting for ${condition}`);
     vi.advanceTimersByTime(stepMs);
     const settled = performance.now() + 2;
-    while (performance.now() < settled) await new Promise((resolve) => setImmediate(resolve));
+    for (let round = 0; round < SETTLE_ROUNDS || performance.now() < settled; round++) await new Promise((resolve) => setImmediate(resolve));
   }
   return Date.now() - start;
 }
@@ -103,11 +109,13 @@ export interface SetupOptions {
   defaultPolicy?: string;
   env?: Record<string, string>;
   secrets?: Record<string, string>;
+  /** Whether there is a config file; without one, there are no profiles. */
+  configFile?: boolean;
   profile?: { name?: string; model?: string; systemPrompt?: string; contextLimit?: number };
 }
 
 /** The app with a config file whose only profile, `sre` unless named otherwise, uses the given LLM and MCP servers. */
-export function setup(llm: FakeLlm, { servers = {}, defaultPolicy = "allow", env = {}, secrets = {}, databasePath = ":memory:", profile = {} }: SetupOptions = {}) {
+export function setup(llm: FakeLlm, { servers = {}, defaultPolicy = "allow", env = {}, secrets = {}, databasePath = ":memory:", configFile = true, profile = {} }: SetupOptions = {}) {
   const entries = Object.entries(servers);
   const yaml = `
 llms:
@@ -125,7 +133,7 @@ profiles:
 `;
   const config: Config = {
     ...loadConfig({ HERMANO_DATABASE_PATH: "/data/hermano.sqlite3", ...env }),
-    profiles: parseProfilesConfig(yaml, { LLM_KEY: "llm-secret", ...secrets }),
+    profiles: configFile ? parseProfilesConfig(yaml, { LLM_KEY: "llm-secret", ...secrets }) : null,
   };
   const db = createDbClient(databasePath);
   runMigrations(db);
@@ -146,8 +154,8 @@ profiles:
     expect((await app.inject({ method: "POST", url: "/api/webhook", payload })).statusCode).toBe(200);
     return db.select().from(alerts).where(eq(alerts.fingerprint, fingerprint)).get()!.id;
   };
-  const addRule = (input: { name?: string; matchers?: LabelMap; profile?: string | null; agentId?: number | null; dispatchTimeoutMs?: number; awaitingInputTimeoutMs?: number; maxTurns?: number; maxTokens?: number; messageTemplate?: string; yolo?: boolean } = {}) =>
-    createRule(db, { name: "disks", matchers: { alertname: "Disk" }, enabled: true, agentId: null, ...input });
+  const addRule = (input: { name?: string; matchers?: LabelMap; profile?: string | null; dispatchTimeoutMs?: number; awaitingInputTimeoutMs?: number; maxTurns?: number; maxTokens?: number; messageTemplate?: string; yolo?: boolean } = {}) =>
+    createRule(db, { name: "disks", matchers: { alertname: "Disk" }, enabled: true, ...input });
   /** Delegates an alert by hand. */
   const delegate = async (alertId: number) => expect((await app.inject({ method: "POST", url: `/api/alerts/${alertId}/delegate`, payload: {} })).statusCode).toBe(200);
   const cancel = async (alertId: number) => (await app.inject({ method: "POST", url: `/api/alerts/${alertId}/delegation/cancel` })).statusCode;
