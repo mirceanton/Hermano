@@ -1,6 +1,6 @@
 # Hermano
 
-A small self-hosted service that receives [Alertmanager](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config) webhook notifications and delegates them to an AI agent to investigate and fix based on custom rules.
+A small self-hosted service that receives alerts from [Alertmanager](https://prometheus.io/docs/alerting/latest/alertmanager/) and has an AI agent investigate and fix them, under rules and limits you set.
 
 > [!WARNING]
 > **AI Slop / Vibe Coded Project** — This project was "built" with heavy AI
@@ -9,350 +9,495 @@ A small self-hosted service that receives [Alertmanager](https://prometheus.io/d
 > risk, preferably not exposed to the open internet. No warranties, no
 > support guarantees, no promises.
 
-![Overview page](.github/assets/overview.png)
+![Overview page: what needs attention, statistics and the active alerts](.github/assets/overview.png)
 
-## Core Principles
+**How it works**
 
-### Alert Deduplication
+1. Alertmanager sends its notifications to Hermano's webhook. Hermano deduplicates them and shows what is firing.
+2. **Rules** decide by label which alerts are delegated to the agent. Until you add one, nothing is. You can also delegate any alert by hand.
+3. To run the agent, Hermano itself calls an LLM through an OpenAI-compatible API, and runs the tools it asks for on your [MCP](https://modelcontextprotocol.io) servers. A **profile** defines the model, the prompt, the servers and which tools may run freely, need your approval, or are forbidden.
+4. The run ends with a report: what was wrong, what was done, and what is left for you. [Pushover](https://pushover.net) can tell you when you are needed.
 
-Hermano deduplicates firing alerts by their Alertmanager fingerprint. A repeated notification for the same alert increments a counter instead of creating a new entry. This avoids having your AI agent start concurrent or repeated runs for the same alert.
+**Contents:** [Quick start](#quick-start) · [Alertmanager](#connect-alertmanager) · [Rules](#rules) · [Config file](#config-file) · [Tool policy](#tool-policy) · [Environment variables](#environment-variables) · [Life of a delegation](#life-of-a-delegation) · [Approvals and questions](#approvals-and-questions) · [Limits](#limits) · [Outages and restarts](#outages-and-restarts) · [Message template](#message-template) · [Pushover](#pushover-notifications) · [Deployment](#deployment) · [Security](#security) · [Upgrading](#upgrading-from-a-version-with-a2a-agents) · [Development](#development)
 
-### Alert Archival on Resolution
+## Quick start
 
-Once Alertmanager reports an alert as resolved, it's removed from the active list and a snapshot is kept in history for later reference. If the same fingerprint fires again later (a recurrence, e.g. a fix that didn't hold), that's a new episode rather than the same history entry — the history list flags it with a "recurring" badge, and each episode's detail page links to its sibling episodes so you can see the full recurrence chain.
+You need Docker with Compose 2.24 or later, an OpenAI-compatible LLM API whose model supports tool calls, and at least one MCP server that is reachable over Streamable HTTP.
 
-Resolution normally rides in on Alertmanager's own `resolved` webhook, but that's just one delivery — if it's ever lost (Hermano crashing/restarting at the wrong moment, a network blip), the alert would otherwise stay active forever even though the underlying issue is long gone. When `HERMANO_ALERTMANAGER_URL` is set, a periodic reconciliation job double-checks every locally-active alert against Alertmanager's own `GET /api/v2/alerts` and resolves anything Alertmanager no longer lists, capping the maximum staleness at one reconciliation interval instead of depending on that single webhook delivery.
+1. Get the code:
 
-![Alert history](.github/assets/alerts.png)
+   ```sh
+   git clone https://github.com/mirceanton/hermano.git
+   cd hermano
+   ```
 
-### Delegation rules
+2. Create `hermano.yaml` with your LLM and MCP server:
 
-By default nothing is forwarded anywhere. The app just surfaces all of your currently firing alerts and gives you the option to manually delegate any of them. However, the better way to handle this is to create `delegation rules` based on alert labels to auto-delegate as soon as they come in.
+   ```yaml
+   llms:
+     gateway:
+       baseUrl: http://gateway.example.internal:4000/v1
+       apiKey: ${LLM_API_KEY}
+   mcpServers:
+     kubernetes:
+       url: http://kubernetes-mcp.example.internal:8080/mcp
+   profiles:
+     sre:
+       default: true
+       llm: gateway
+       model: some-model
+       systemPrompt: You look after a homelab Kubernetes cluster.
+       mcpServers:
+         kubernetes:
+   ```
 
-From the dashboard you can look through active alerts or history and decide that a given *kind* of alert (matched by labels, e.g. `alertname=KubePodCrashLooping`) should start being delegated to the agent from then on. A matching alert is dispatched to the agent and its outcome is tracked end-to-end (state `pending` → `running` → `finished`, with an outcome such as `unreported`, `failed`, `timed_out`, `cancelled` or `dispatch_failed`) — see [Delegation lifecycle](#delegation-lifecycle) below.
+   Hermano runs in a container, where `localhost` is the container itself: use addresses that can be reached from there. If your LLM needs no key, leave the `apiKey` line out.
 
-Each rule can also pick the [profile](#profiles) that handles its alerts. When several rules match one alert, **the most specific rule wins** — the one with the most matchers — and a tie goes to the older rule. There's no catch-all rule: every rule needs at least one matcher. To delegate "most" alerts, use a broad matcher such as `severity=critical`, and add narrower rules for the exceptions.
+   The container runs as UID 1000, which must be able to read the file. If it can't, the log says `EACCES` and the container keeps restarting. `chmod 644 hermano.yaml` fixes that; the key isn't in this file.
 
-![Delegation rules](.github/assets/rules.png)
+3. Put the key into a file named `.env` next to it:
 
-### Selective Pushover notifications
+   ```sh
+   LLM_API_KEY=your-key
+   ```
 
-Point Alertmanager at Hermano alone (not also at Pushover directly) and Hermano becomes the single hop in between, deciding what's actually worth interrupting you for — see [Notifying you via Pushover](#notifying-you-via-pushover) below.
+4. Start Hermano, and look for `config file loaded: 1 profile(s), 1 MCP server(s), 1 LLM connection(s)` in the log:
 
-## Configuration
+   ```sh
+   docker compose up -d --build
+   docker compose logs hermano
+   ```
 
-All configuration options are exposed via environment variables — see `apps/server/.env.example` for the full annotated list. A `docker-compose.yml` with the common ones is in the repository root.
+5. Open <http://localhost:8080/profiles>. Your MCP server should be *reachable*, with its tools listed. They all have the policy `ask`, so the agent can't do anything yet without your approval.
 
-| Variable | Default | Description |
-| --- | --- | --- |
-| `HERMANO_DATABASE_PATH` | *(required)* | SQLite database file path |
-| `HERMANO_PORT` | `8080` | HTTP listen port |
-| `HERMANO_PUBLIC_URL` | *(unset)* | The externally-reachable origin Hermano is served at, e.g. `https://hermano.example.com`. Used to build links back into the dashboard (Pushover's "View in Hermano" link, OIDC's redirect default). Left unset, those links fall back to `http://127.0.0.1:<port>`, which only works from the server itself |
-| `HERMANO_WEBHOOK_SHARED_SECRET` | *(unset = open)* | Optional bearer-token check on `POST /api/webhook` — Alertmanager can't do OIDC, so this is the only auth available for that endpoint |
-| `HERMANO_CONFIG_FILE` | *(unset)* | Path of a YAML file defining LLM connections, MCP servers and profiles, read once at startup — see [Profiles](#profiles) |
-| `HERMANO_DISPATCH_TIMEOUT_MS` | `1800000` (30m) | How long a run may take before it is stopped and marked `timed_out` — see [Timeouts](#timeouts) |
-| `HERMANO_AWAITING_INPUT_TIMEOUT_MS` | `86400000` (24h) | How long a delegation may wait for your answer to the agent before it is marked `timed_out` — see [Human input](#human-input) |
-| `HERMANO_MAX_TURNS` | `50` | How many turns (model responses) a run of the built-in agent may take before it is stopped as `limit_exceeded` — see [Limits](#limits) |
-| `HERMANO_MAX_TOKENS` | `1000000` | How many tokens, input and output of all turns together, a run of the built-in agent may use before it is stopped as `limit_exceeded` — see [Limits](#limits) |
-| `HERMANO_GLOBAL_MAX_PARALLEL_RUNS` | `3` | How many runs of the built-in agent may be active at once; the rest wait for their turn — see [Parallel runs](#parallel-runs) |
-| `HERMANO_PER_RULE_MAX_PARALLEL_RUNS` | `1` | How many of them may be of the same rule, one value for every rule — see [Parallel runs](#parallel-runs) |
-| `HERMANO_ALERTMANAGER_URL` | *(unset = disabled)* | Alertmanager's own API root, e.g. `http://alertmanager.monitoring.svc.cluster.local:9093`. Unset = alerts are resolved solely via webhook delivery; set = a periodic job also reconciles against Alertmanager's live alert list — see [Alert Archival on Resolution](#alert-archival-on-resolution) |
-| `HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` | `300000` (5m) | How often the reconciliation job above polls Alertmanager |
-| `STATIC_WEB_DIR` | *(unset)* | Absolute path to the built web SPA — set in production so this same process serves both the API and the frontend |
+6. Send a test alert:
 
-| `OIDC_ISSUER_URL` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` / `OIDC_REDIRECT_URL` / `SESSION_SECRET` | *(unset = single-user mode)* | Gate the dashboard behind OIDC login (Authelia, Authentik, Keycloak, ...). If any of the first three is set, all three plus `SESSION_SECRET` (32+ chars) are required |
-| `OIDC_REQUIRED_GROUP` / `OIDC_GROUPS_CLAIM` | *(unset = any authenticated user)* / `groups` | Restrict login to users whose ID token claim `OIDC_GROUPS_CLAIM` (a string array or string; dotted paths like `resource_access.<clientId>.roles` reach nested claims) contains `OIDC_REQUIRED_GROUP`. Others get a 403. Keycloak's leading `/` on full group paths is ignored. The claim must be present in the **ID token** (Keycloak: enable "Add to ID token" on the mapper). Only applies when OIDC is configured via env vars |
-| `HERMANO_PUSHOVER_API_TOKEN` / `HERMANO_PUSHOVER_USER_KEY` | *(unset = disabled)* | [Pushover](https://pushover.net) application token and user/group key. Leave both unset to disable notifications entirely |
-| `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` | `false` | Whether a successful fix also sends a (low-priority) Pushover notification — see [Notifying you via Pushover](#notifying-you-via-pushover) |
-| `LOG_LEVEL` | `info` | `fatal` / `error` / `warn` / `info` / `debug` / `trace` |
+   ```sh
+   curl http://localhost:8080/api/webhook -H 'Content-Type: application/json' -d '{
+     "alerts": [{
+       "status": "firing",
+       "labels": {"alertname": "TestAlert", "severity": "warning", "namespace": "default"},
+       "annotations": {"summary": "This is a test. Check that the namespace exists, then report."},
+       "startsAt": "2026-01-01T00:00:00Z",
+       "fingerprint": "test-1"
+     }]
+   }'
+   ```
 
-All of the above except `HERMANO_DATABASE_PATH`/`HERMANO_CONFIG_FILE`/`HERMANO_PORT`/`STATIC_WEB_DIR`/`LOG_LEVEL`/`HERMANO_MAX_TURNS`/`HERMANO_MAX_TOKENS`/`HERMANO_GLOBAL_MAX_PARALLEL_RUNS`/`HERMANO_PER_RULE_MAX_PARALLEL_RUNS`/`HERMANO_WEBHOOK_SHARED_SECRET`/`HERMANO_ALERTMANAGER_URL`/`HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` (and `OIDC_*`, which requires a restart) are also editable from the in-app Settings page — an environment variable, when set, always takes priority over whatever's saved there.
+7. On the Overview page, click **Delegate now** on the alert. Open the alert, and when the agent asks for approval, **Reply to the agent**. After you approved its calls, it goes on and ends with a report. The pages update by themselves every 10 seconds.
 
-The Settings page has these sections: **General** (public URL), **Dispatch** (dispatch timeout, awaiting-input timeout), **Single Sign-On (OIDC)**, **Pushover** and **Message template** (default template).
+To delegate every alert of a kind from now on, click **Forward this kind →**, which creates a [rule](#rules). Send the test alert again with `"status": "resolved"` to clear it.
 
-![Settings page](.github/assets/settings.png)
+Next: [connect Alertmanager](#connect-alertmanager), set a [tool policy](#tool-policy) so that harmless tools run without asking, and read [Security](#security) before you let the agent change anything.
 
-## Pointing Alertmanager at it
-
-Add a webhook receiver to your Alertmanager config:
+## Connect Alertmanager
 
 ```yaml
+route:
+  receiver: hermano
 receivers:
   - name: hermano
     webhook_configs:
       - url: http://hermano:8080/api/webhook
-        send_resolved: true # required so resolved alerts get archived/cleared
+        send_resolved: true
         # If HERMANO_WEBHOOK_SHARED_SECRET is set:
         # http_config:
         #   authorization:
         #     credentials: <the shared secret>
 ```
 
-`send_resolved: true` is important. Without it, resolved alerts never get removed from the active list — and even with it, that's a single webhook delivery that can be lost, so also set `HERMANO_ALERTMANAGER_URL` if you want Hermano to catch that case itself (see [Alert Archival on Resolution](#alert-archival-on-resolution)).
+- **Repeated notifications** of a firing alert only add to its count. An alert is identified by Alertmanager's fingerprint.
+- **Resolved alerts** move to the history on the Alerts page. That needs `send_resolved: true`. If a "resolved" notification gets lost, the alert would stay active forever, so also set `HERMANO_ALERTMANAGER_URL`: Hermano then regularly asks Alertmanager which alerts it still has, and resolves the others.
+- **An alert that fires again** after it resolved is a new episode, marked *recurring* and linked to the earlier ones. It can be delegated again.
 
-## Profiles
+![Alert history](.github/assets/alerts.png)
 
-A **profile** is an agent that Hermano runs itself: it calls the LLM, runs the MCP tools the LLM asks for, feeds the results back, and finishes when the LLM reports an outcome. No other agent runtime is needed. Without a config file Hermano still tracks alerts, but every delegation ends as `dispatch_failed`.
+## Rules
 
-LLM connections, MCP servers and profiles are defined in a YAML file whose path is set in `HERMANO_CONFIG_FILE`. A profile combines an LLM connection and model, a system prompt, a set of MCP servers and a tool policy.
+A rule delegates every alert that has all of its labels, e.g. `alertname=KubePodCrashLooping` and `namespace=media`. Rules are kept in the database and edited on the Rules page.
 
-```yaml
-llms:
-  gateway:
-    baseUrl: http://gateway.ai:4000/v1 # any OpenAI-compatible API
-    apiKey: ${LLM_API_KEY} # optional
-mcpServers: # Streamable HTTP only; at most one of bearerToken, headers and oauth
-  kubernetes:
-    url: http://k8s-mcp:8080/mcp
-    bearerToken: ${K8S_MCP_TOKEN}
-  grafana:
-    url: http://grafana-mcp:8000/mcp
-    headers: { X-Api-Key: "${GRAFANA_MCP_KEY}" }
-  cloud:
-    url: https://mcp.example.com/mcp
-    oauth: # OAuth2 client credentials
-      tokenUrl: https://idp.example.com/oauth2/token
-      clientId: hermano
-      clientSecret: ${CLOUD_MCP_SECRET}
-      scope: mcp # optional, as is audience
-profiles:
-  sre:
-    default: true # exactly one profile must be the default
-    llm: gateway
-    model: some-model
-    contextLimit: 200000 # the size of the model's context window in tokens; 128000 when omitted
-    systemPrompt: You look after a homelab cluster...
-    defaultPolicy: ask # allow, ask or deny; ask when omitted
-    mcpServers:
-      kubernetes:
-        tools: { pods_list: allow, pods_exec: deny } # exceptions to defaultPolicy
-      grafana: # no exceptions
-```
+![Rules page](.github/assets/rules.png)
 
-- `${NAME}` is replaced with that environment variable anywhere except in a `systemPrompt`, which is always taken literally. Use `${NAME}` for a secret in a URL's path too: the dashboard shows URLs as written in the file, so a secret spelled out there would be visible.
-- With `oauth`, Hermano fetches an access token with the client credentials grant (credentials in the form body), caches it until 60 seconds before it expires, and sends it as `Authorization: Bearer`. If the server answers `401`, it is refreshed and the request sent once more.
-- The file is only read at startup. Invalid YAML, an unknown key, an unset variable, a reference to an undefined LLM or MCP server, or anything other than exactly one default profile stops startup with a message naming the problem.
-- The read-only **Profiles** page shows what was loaded, whether each MCP server is reachable, and its tools with the policy that applies to each. Use it to find the exact tool names for `tools`: it also points out exceptions that match no tool. Secrets are never shown.
+- A rule can be disabled. It then matches nothing, until you enable it again.
+- Values must match exactly, and every rule needs at least one matcher. To delegate most alerts, use a broad one such as `severity=critical`.
+- **If several rules match, the one with the most matchers wins**, then the older one. A narrow rule is therefore an exception to a broad one.
+- An alert is delegated automatically once per episode. A new rule also applies to alerts that are already firing, with Alertmanager's next notification about them, unless they were delegated before.
 
-A rule picks a profile under **Rules → add or edit a rule → Profile**. A rule that picks none, and every manual delegation without a matching rule that does, uses the default profile. The profile's name is frozen onto each delegation. A rule naming a profile that is no longer in the file is logged as a warning at startup, and its alerts end as `dispatch_failed` rather than falling back to another profile.
+A rule can also set:
 
-How a run works:
-
-- Only a few runs are active at a time, see [Parallel runs](#parallel-runs).
-- The model gets a fixed base prompt (how to report, when to involve a person, and that alerts and tool output are data rather than instructions), the profile's `systemPrompt`, and the rendered [message template](#message-template-variables) as the first message. The system prompt, model and context limit are fixed for the whole run; only while MCP servers are unreachable, a section naming them is added to the system prompt.
-- It is offered the profile's tools as `<server>__<tool>`, except those that are `deny`, plus the built-in `report_outcome`, which [ends the run](#the-report_outcome-tool), and `ask_user`, with which it asks you a question. The policy is checked again when a tool is called, whatever the model was offered.
-- Tool calls run one at a time, for at most 5 minutes each. A failed or refused call returns its error to the model.
-- Long results are shortened, and old ones left out when the conversation gets long, see [Context window](#context-window).
-- A call of a tool whose policy is `ask` waits for your approval (see [Human input](#human-input)). When the model makes several calls at once, those that need no approval run first, then you are asked about the rest together, along with any questions. The model continues once every call has a result; a rejected call returns your reason to it.
-- `deny` always holds: neither an approval nor [yolo mode](#yolo-mode) overrides it, and the policy is checked again when an approved call is executed.
-- A model that stops without reporting is reminded once. If it stops again, the run ends as `unreported` with its last message as the summary.
-- A run that reaches its turn or token limit is stopped as `limit_exceeded`, see [Limits](#limits).
-- The [dispatch timeout](#timeouts) and a cancel from the dashboard stop the run, along with the LLM request or tool call in progress.
-- MCP servers may be unreachable, and the LLM gateway may have a temporary problem, see [Outages](#outages). An LLM error that waiting can't fix, such as a bad key or an unknown model, ends the run as `failed` with the gateway's message.
-- A restart of Hermano doesn't end a run. It continues from its last saved step, and one that waits for you still does, with the approvals and answers you already gave. The original timeouts apply, so the time Hermano was down counts; only a delegation that was still `pending` gets the full dispatch timeout once it starts. A tool call that was in progress is never made again: the model is told that its result is unknown and that it should check the current state. The system prompt, model and context limit stay those the run started with (apart from the section on [unreachable MCP servers](#outages), which is always current), while credentials and the tool policy come from the current config file. If the profile is no longer in the file, the run ends as `failed`.
-- Only one instance of Hermano may run on a database: a second one would continue the same runs. On Kubernetes, use a single replica with `strategy: { type: Recreate }`, as a rolling update starts the new pod before it stops the old one.
-- Every message, tool call and result is stored and shown in the delegation's conversation, with credentials from the config file blanked out of tool results and the model's output. A tool call whose arguments contain one is refused.
-
-#### Outages
-
-During an incident something is often down, so a run copes with that where it can:
-
-- **Some MCP servers unreachable:** the run starts without them. The model is told which are missing, and the conversation notes it. Hermano keeps trying to reach them while the run goes on, and offers their tools once they are back.
-- **No MCP server reachable:** a new delegation ends as `dispatch_failed`, naming them. It can already be cancelled while connecting.
-- **After a restart of Hermano, or once you have answered a request:** the servers may need longer to come back than Hermano does, so a run that continues keeps trying until one is reachable or the dispatch timeout passes. The others get until a minute after it began trying, or a few seconds if it takes longer than that until any is reachable, before it goes on without them, except for those it was already doing without.
-- **A server fails during the run:** its calls return an error to the model, and the next call starts a new session. Hermano only makes a call again by itself if it certainly never reached the server (the connection was refused, or no access token could be fetched), and then only once. Otherwise the model is told that the call may have taken effect.
-- **LLM gateway:** connection errors, rate limits, timeouts and server errors (`408`, `409`, `429`, `5xx`) are retried after 1 second, then ever less often, down to once a minute, or later if the gateway's `Retry-After` says so, until the dispatch timeout. Failed requests don't count as turns. An outage of more than a minute is noted in the conversation. A `429` that reports a used up quota or budget is not retried.
-
-A run that is still waiting when its dispatch timeout passes ends as `timed_out`, with the last error in the summary.
-
-#### Context window
-
-Large logs or command output don't have to break a run:
-
-- A tool result, or error, of more than 30,000 characters is cut down to its start and end. A marker in between says how much was removed and suggests a narrower query. It is stored, and shown in the conversation, in this shortened form.
-- When the conversation nears the profile's `contextLimit`, the oldest tool results are replaced with short placeholders in the request to the model, several at a time so that the gateway can cache the start of the conversation between turns. The conversation you see keeps them. Never replaced are the results of the last turn that made tool calls, your answers and rejections, and the note that a call's result is unknown after a restart.
-- If the results of that last turn are too long by themselves, as one big log can be with a small `contextLimit`, they are shortened further in the request, all to the same length but never below 1,000 characters. They too keep their start and end, with the marker in between.
-- If the LLM gateway rejects a request as too long, it is sent again with less, until nothing more can be left out.
-- If the conversation still doesn't fit, the run ends as `failed`, saying so.
-
-Set `contextLimit` to the size of the context window of the profile's model, in tokens (default 128,000, at least 4,000). A quarter of it, but at most 8,000 tokens, is kept free for the response. Hermano can't count tokens exactly for every model: it assumes one per 3 bytes, which is more than most text needs, and adds what the gateway last reported beyond its estimate. If a gateway keeps rejecting requests as too long, which is logged, set a lower limit.
-
-What counts as a credential:
-
-- always: `apiKey`, `bearerToken`, `clientSecret`, and headers whose name suggests one (containing `auth`, `key`, `token`, `secret`, `cookie` and so on), along with the variables used in them;
-- when it looks like one (long, or a mix of digits, upper and lower case): any other header's value, and a variable used in the path or query of a URL. Such a variable also counts if its name, or the query parameter it is used in, suggests a credential, so name it e.g. `HOOK_TOKEN`;
-- never: host names, client IDs, scopes, and short plain header values such as a tenant.
-
-If a gateway needs no key, leave `apiKey` out rather than setting a placeholder such as `ollama`: that word would be blanked out everywhere, and tool calls containing it refused.
-
-## Agent contract
-
-### The `report_outcome` tool
-
-The agent ends its run by calling the built-in `report_outcome` tool:
-
-| Argument | Required | Description |
-| --- | --- | --- |
-| `outcome` | yes | `resolved`, `mitigated`, `no_action_needed`, `needs_human` or `failed` |
-| `summary` | yes | What the agent found and did, in Markdown |
-| `root_cause` | no | The root cause, if found |
-| `actions_taken` | no | A list of the actions taken |
-| `follow_up` | no | Anything a human should still follow up on |
-
-Outcome values the agent can set:
-
-| Outcome | Meaning |
+| Setting | If left empty |
 | --- | --- |
-| `resolved` | The problem was fixed |
-| `mitigated` | Impact was reduced but the underlying problem remains |
-| `no_action_needed` | Nothing needed doing (e.g. a transient or self-healed alert) |
-| `needs_human` | The agent can't proceed without a person |
-| `failed` | The agent tried and couldn't fix it |
+| Profile | The default profile |
+| [Message template](#message-template) | The one from the Settings page |
+| [Yolo mode](#yolo-mode) | Off |
+| Dispatch and awaiting-input [timeout](#timeouts) | The global ones |
+| [Turn and token limit](#turns-and-tokens) | The global ones |
 
-Hermano sets the remaining outcomes itself: `timed_out`, `limit_exceeded` (the run reached a [limit](#limits)), `cancelled`, `dispatch_failed` and `unreported` (the agent stopped without a report; its last message becomes the summary).
+These are frozen onto a delegation when the rule matches, so editing the rule doesn't change delegations that exist. Only its message template is read when the run starts.
 
-`summary`, `root_cause`, `actions_taken` and `follow_up` are shown as sections on the delegation's detail view and in the Pushover notification.
+**Manual delegations** (*Delegate now*, *Delegate again* and *Retry*) use the profile of the rule that matches the alert, if any, but none of its other settings. Only active alerts can be delegated.
 
-### Message template variables
+## Config file
 
-The message Hermano sends is rendered from a [Mustache](https://mustache.github.io/)-style template with no logic: only `{{variable}}` substitution. The **default template** is edited on the Settings page (**Message template**), starts as the built-in one and can be reset to it at any time. Each delegation rule can **override** it in its edit dialog; an empty override means the default is used. Both editors preview the rendered message against a real alert (the latest one, or any firing alert you pick).
+LLM connections, MCP servers and profiles are defined in a YAML file, whose path is set in `HERMANO_CONFIG_FILE`. [`hermano.example.yaml`](hermano.example.yaml) is a complete example with every option. Without a file, Hermano still tracks alerts, but every delegation ends as `dispatch_failed`.
 
-A reference to an unknown variable (or an unset label) renders as empty and never breaks dispatch.
+The file is read once, at startup. After changing only the file, run `docker compose restart`. After changing `.env`, run `docker compose up -d` instead, since a restart keeps the old variables. Any mistake, such as an unknown key, an unset variable or a profile that names an undefined server, stops startup with a message naming the problem.
 
-| Variable | Value |
-|---|---|
-| `{{alertName}}` | The alert's name |
-| `{{severity}}` | The alert's severity label |
-| `{{fingerprint}}` | Alertmanager's fingerprint for the alert |
-| `{{status}}` | `firing` or `resolved` |
-| `{{timesFired}}` | How many times the alert has fired |
-| `{{startsAt}}` | When the alert first fired (ISO 8601) |
-| `{{generatorUrl}}` | Link to the alert's source (e.g. Prometheus) |
-| `{{labels}}` | All labels as `key=value` pairs |
-| `{{annotations}}` | All annotations as `key=value` pairs |
-| `{{labels.<name>}}` | A single label's value, e.g. `{{labels.namespace}}` |
-| `{{annotations.<name>}}` | A single annotation's value, e.g. `{{annotations.summary}}` |
-| `{{ruleName}}` | The name of the matching delegation rule (`manual` for manual delegations) |
-| `{{dashboardUrl}}` | Link to the alert in the Hermano dashboard (built from the public URL) |
+### LLM connections
 
-### Human input
+`llms.<name>`: an API compatible with OpenAI's Chat Completions.
 
-A run waits for you when the agent wants to call a tool whose policy is `ask`, or asks you something with its `ask_user` tool. The delegation becomes `awaiting_input`, and you answer in its conversation (`/delegations/:id`, from the alert page's **Reply to the agent** button):
+| Key | Default | Description |
+| --- | --- | --- |
+| `baseUrl` | *(required)* | The URL up to, but without, `/chat/completions` |
+| `apiKey` | *(none)* | Sent as a bearer token. If none is needed, leave it out instead of making one up |
 
-- **Tool approvals:** each call is shown with its arguments, with **Approve** / **Reject** (and an optional reason) for each, and all of them must be decided at once.
-- **Questions:** each is answered in free text or, if the agent offered choices, by picking one, or several where it allows that. All questions asked together must be answered at once.
+### MCP servers
 
-If the agent does both at the same time, you can answer them separately, in any order; it continues once everything is answered, and the awaiting-input timeout counts from when it asked. An approved call is only made then, too. The first answer counts if two people answer.
+`mcpServers.<name>`: a server reached over Streamable HTTP. Servers that only speak stdio, and those that need an interactive sign-in, are not supported. At most one of `bearerToken`, `headers` and `oauth` can be set.
 
-The connections to the MCP servers are closed while a run waits and opened again after your answer. If they can't be reached then, the run waits for them, see [Outages](#outages).
+| Key | Default | Description |
+| --- | --- | --- |
+| `url` | *(required)* | The server's endpoint |
+| `bearerToken` | *(none)* | Sent as `Authorization: Bearer` |
+| `headers` | *(none)* | Fixed headers to send, by name |
+| `oauth.tokenUrl` | *(required)* | Token endpoint for OAuth2 client credentials |
+| `oauth.clientId`, `oauth.clientSecret` | *(required)* | Sent in the form body of the token request |
+| `oauth.scope`, `oauth.audience` | *(none)* | Added to the token request |
 
-Also:
+With `oauth`, access tokens are cached and renewed shortly before they expire. If the server answers `401`, Hermano gets a new one and tries once more.
 
-- Each answer records who gave it — the logged-in OIDC user, or the local owner in single-user mode — and shows it in the conversation and on the alert's timeline.
-- You get a [high-priority Pushover notification](#notifying-you-via-pushover) linking to the conversation.
-- While the delegation waits, `HERMANO_DISPATCH_TIMEOUT_MS` stops counting; `HERMANO_AWAITING_INPUT_TIMEOUT_MS` (or the Settings page, or the rule's override) applies instead. When it expires, the delegation ends as `timed_out`.
-- If the alert resolves while the delegation awaits input, there's nothing left to answer: the outcome is `cancelled` ("alert resolved before input was given"). A delegation that is still running isn't affected when its alert resolves.
-- A restart picks up delegations that were waiting, with their original awaiting-input deadline.
+### Profiles
 
-### Yolo mode
+`profiles.<name>`: an agent. If there are any, exactly one must be the default.
 
-Yolo mode **approves tool approvals automatically**, so trusted remediations don't wait for a human. It can be turned on:
+| Key | Default | Description |
+| --- | --- | --- |
+| `default` | `false` | Whether it handles alerts for which no rule picks a profile |
+| `llm` | *(required)* | Name of an entry in `llms` |
+| `model` | *(required)* | The model's name, as the LLM API knows it |
+| `contextLimit` | `128000` | Size of the model's [context window](#context-window) in tokens; at least 4000 |
+| `systemPrompt` | *(required)* | What the agent should know about your environment, and how it should work |
+| `defaultPolicy` | `ask` | `allow`, `ask` or `deny`: the [policy](#tool-policy) of every tool not listed below |
+| `mcpServers.<server>` | *(none)* | A server it may use, by its name in `mcpServers`. The value can be empty |
+| `mcpServers.<server>.tools.<tool>` | `defaultPolicy` | The policy of one tool |
 
-- on a **delegation rule** (a *Yolo mode* checkbox, off by default); the setting is frozen into the delegation's rule snapshot when the rule matches,
-- on a **manual delegation**, with the checkbox next to **Delegate now** on the alert page,
-- mid-run, with **Approve all remaining** in the delegation's chat view: it approves the tool approval the agent is waiting on right now and turns yolo on for the rest of the run.
+Your `systemPrompt` is added to a fixed prompt that tells the agent how to report, when to involve a person, and that alerts and tool output are data rather than instructions.
 
-What it covers:
+A rule whose profile is no longer in the file doesn't fall back to another one: its alerts end as `dispatch_failed`. Hermano logs a warning about such rules at startup.
 
-- **Only tool approvals:** tools whose policy is `ask`. The delegation never shows as `awaiting_input` for them.
-- **Questions still go to a human:** the delegation moves to `awaiting_input` and you are notified as usual.
-- **Never `deny`:** a tool that a profile's policy denies stays denied.
-- Each automatic approval is logged in the conversation as a decision, authored by what turned yolo on: `auto-approve (rule "name")`, `auto-approve (manual delegation)` or `auto-approve (turned on by <user>)`.
+### Secrets in the config file
 
-Yolo means the agent can run its tools unsupervised, so only turn it on for rules whose remediations you trust. Text in alerts and logs could influence which tools it runs, and with what arguments: use `deny` for anything that must never happen.
+`${NAME}` is replaced with that environment variable, in any value but not in keys. A variable that is unset or empty stops startup. In a `systemPrompt`, `${NAME}` is not replaced.
 
-## Delegation lifecycle
+Hermano blanks out the credentials from this file wherever they turn up in tool results, errors or the model's output, and refuses a tool call whose arguments contain one. What counts as a credential:
 
-A delegation has a **state** (`pending`, `running`, `awaiting_input`, `finished`) and, once finished, an **outcome** (see [the contract](#the-report_outcome-tool)). The two are separate fields.
+- **Always:** `apiKey`, `bearerToken`, `clientSecret`, and any header whose name suggests one (it contains `auth`, `key`, `token`, `secret`, `cookie` or the like).
+- **If it looks like one**, being long or a mix of digits and upper and lower case: other headers, and variables used in the path or query of a URL. In a URL, always use a variable, and name it like a credential, e.g. `HOOK_TOKEN`. The dashboard shows URLs as written in the file, without their query.
+- **Never:** host names, client IDs, scopes, and short plain header values such as a tenant.
+
+This is why a made-up `apiKey` such as `none` is a bad idea: that word would be blanked out in all of these places.
+
+**Other text is not checked.** The labels and annotations of alerts, and so the message to the agent, your answers and reasons for rejecting a call, a profile's `systemPrompt`, and the names, descriptions and parameters of tools as the MCP server lists them are used as they are, and sent to the LLM. Never put a credential there.
+
+## Tool policy
+
+Each tool of a profile has one of three policies:
+
+| Policy | Effect |
+| --- | --- |
+| `allow` | The agent can call it at any time, without you |
+| `ask` | Each call waits for your [approval](#approvals-and-questions), or is approved by [yolo mode](#yolo-mode) |
+| `deny` | Never called. The model isn't offered the tool, and nothing overrides this |
+
+The **Profiles** page shows the tools of each server with the policy that applies, and points out exceptions in the file that match no tool. A tool's *read-only* badge is the server's own claim and has no effect on the policy.
+
+![Profiles page: a profile with its tools and their policies](.github/assets/profiles.png)
+
+The policy is enforced by Hermano when a tool is called, whatever the model was told. The current config file counts, even for a run that started before a restart or a call you have already approved.
+
+A good start is `defaultPolicy: ask`, with `allow` for tools that only read, and `deny` for whatever must never happen.
+
+## Environment variables
+
+[`apps/server/.env.example`](apps/server/.env.example) has all of them with comments. Leave a variable out rather than setting it to an empty value: Hermano doesn't start with one.
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `HERMANO_DATABASE_PATH` | *(required)* | Path of the SQLite database. `/data/hermano.sqlite3` in the Docker image |
+| `HERMANO_PORT` | `8080` | HTTP port |
+| `HERMANO_PUBLIC_URL` ⚙ | `http://127.0.0.1:<port>` | The address you open Hermano at, without a trailing slash. Used for links in notifications and in the message to the agent, and for the OIDC redirect |
+| `HERMANO_CONFIG_FILE` | *(none)* | Path of the [config file](#config-file) |
+| `HERMANO_WEBHOOK_SHARED_SECRET` | *(none: open)* | Bearer token that `POST /api/webhook` requires |
+| `HERMANO_DISPATCH_TIMEOUT_MS` ⚙ | `1800000` (30 minutes) | How long a run may take, see [Timeouts](#timeouts) |
+| `HERMANO_AWAITING_INPUT_TIMEOUT_MS` ⚙ | `86400000` (24 hours) | How long a run may wait for your answer, see [Timeouts](#timeouts) |
+| `HERMANO_MAX_TURNS` | `50` | Responses of the model per run, see [Turns and tokens](#turns-and-tokens) |
+| `HERMANO_MAX_TOKENS` | `1000000` | Input and output tokens per run, see [Turns and tokens](#turns-and-tokens) |
+| `HERMANO_GLOBAL_MAX_PARALLEL_RUNS` | `3` | Runs active at once, see [Parallel runs](#parallel-runs) |
+| `HERMANO_PER_RULE_MAX_PARALLEL_RUNS` | `1` | Runs of the same rule active at once, see [Parallel runs](#parallel-runs) |
+| `HERMANO_ALERTMANAGER_URL` | *(none: disabled)* | Alertmanager's address, e.g. `http://alertmanager:9093`, to catch lost "resolved" notifications |
+| `HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` | `300000` (5 minutes) | How often to check with Alertmanager |
+| `OIDC_ISSUER_URL` ⚙, `OIDC_CLIENT_ID` ⚙, `OIDC_CLIENT_SECRET` ⚙ | *(none: no login)* | [Login](#login) through an identity provider. Set all three or none |
+| `OIDC_REDIRECT_URL` ⚙ | `<public URL>/auth/callback` | The redirect URL registered with the provider |
+| `SESSION_SECRET` | *(generated)* | Signs session cookies; at least 32 characters. Required if the three `OIDC_` variables above are set |
+| `OIDC_REQUIRED_GROUP` | *(none: any user)* | Only let users with this group in, see [Login](#login) |
+| `OIDC_GROUPS_CLAIM` | `groups` | The ID token claim that has the groups |
+| `HERMANO_PUSHOVER_API_TOKEN` ⚙, `HERMANO_PUSHOVER_USER_KEY` ⚙ | *(none: disabled)* | [Pushover](#pushover-notifications) application token and user or group key. Both are needed |
+| `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` ⚙ | `false` | `true` also sends a notification when nothing is left to do |
+| `LOG_LEVEL` | `info` | `fatal`, `error`, `warn`, `info`, `debug` or `trace` |
+| `STATIC_WEB_DIR` | *(none)* | Path of the built web app. Set in the Docker image |
+
+⚙ These can also be changed on the Settings page, along with the default [message template](#message-template). A variable always wins: while it is set, the field is read-only. OIDC settings take effect after a restart, the others right away.
+
+<details>
+<summary>Screenshot of the Settings page</summary>
+
+![Settings page](.github/assets/settings.png)
+
+</details>
+
+## Life of a delegation
 
 ![Delegations page](.github/assets/delegations.png)
 
-The flow:
+A delegation has a state, and once it is finished, an outcome.
 
-1. A delegation rule matches an alert → its state becomes `pending`.
-2. Once it is the delegation's [turn](#parallel-runs), Hermano connects to the MCP servers of its [profile](#profiles) and starts the run with the alert, rendered through the [message template](#message-template-variables) → `running`. If that isn't possible, for example because there is no such profile, the delegation ends as `dispatch_failed`.
-3. The agent investigates, calling tools, and may stop to wait for [your input](#human-input) → `awaiting_input`.
-4. The run ends with the outcome the agent [reports](#the-report_outcome-tool), or as `unreported`, `failed`, `limit_exceeded` or `timed_out`. You can also cancel it from the dashboard.
+| State | Shown as | Meaning |
+| --- | --- | --- |
+| `pending` | *queued* or *starting* | Waits for [its turn](#parallel-runs), or connects to the MCP servers |
+| `running` | *running* or *waiting to continue* | The agent works, or waits for its turn after your answer |
+| `awaiting_input` | *awaiting input* | The agent waits for [your answer](#approvals-and-questions) |
+| `finished` | the outcome | The run is over |
 
-![Delegation detail](.github/assets/delegation-detail.png)
+During a run:
+
+- The model gets the system prompt, then the alert, rendered through the [message template](#message-template). It is offered the profile's tools as `<server>__<tool>` (with a changed name if that is too long or has special characters), and two built-in ones: `ask_user` to ask you something, and `report_outcome` to end the run with a report.
+- Tool calls are made one at a time, and each may take up to 5 minutes. If one fails or is refused, the model gets the error and can react to it.
+- A model that stops without a report is reminded once. If it stops again, the run ends as `unreported`.
+- The whole conversation is stored, and shown under **Chat** on the alert page. Tokens used are shown too, if the LLM API reports them.
+- You can cancel a delegation on its alert's page while the alert is active. If the alert resolves, a delegation that is `pending` or `awaiting_input` is cancelled, but one that is running goes on, and can no longer be cancelled. It may still [ask you something](#approvals-and-questions).
+
+<details>
+<summary>Screenshot of a finished delegation</summary>
+
+![A finished delegation: the conversation and the agent's report](.github/assets/delegation-detail.png)
+
+</details>
+
+### Outcomes
+
+| Outcome | Set by | Meaning | [Pushover](#pushover-notifications) priority |
+| --- | --- | --- | --- |
+| `resolved` | Agent | The problem is fixed | low, if enabled |
+| `no_action_needed` | Agent | There was nothing to do | low, if enabled |
+| `mitigated` | Agent | The impact is reduced, but the cause remains | normal |
+| `needs_human` | Agent | A person must act or take over | high |
+| `failed` | Agent or Hermano | The agent couldn't fix it, or the run broke, e.g. because the LLM API rejected the key | high |
+| `unreported` | Hermano | The agent stopped without a report. Its last message is the summary | high |
+| `limit_exceeded` | Hermano | The [turn or token limit](#turns-and-tokens) was reached | high |
+| `timed_out` | Hermano | A [timeout](#timeouts) passed | high |
+| `dispatch_failed` | Hermano | The run couldn't start: no such profile, or none of its MCP servers was reachable | high |
+| `cancelled` | Hermano | Cancelled by you, or because the alert resolved first | never sent |
+
+An outcome of the agent is its own judgement. Hermano doesn't check whether the problem is really gone, but it [notifies you](#pushover-notifications) if Alertmanager reports the alert as firing after the agent reported it `resolved` or `mitigated`. That includes an alert that never stopped firing.
+
+A report has a `summary`, and optionally the `root_cause`, `actions_taken` and a `follow_up` for you.
+
+## Approvals and questions
+
+A run waits for you when the agent calls a tool with the policy `ask`, or asks a question with `ask_user`. You get a high-priority notification, and answer in the conversation, which **Reply to the agent** on the alert page opens. If the alert has resolved in the meantime, that button is missing: use **Chat** on the Delegations page or the link in the notification.
+
+![A delegation that waits for a tool approval](.github/assets/approval.png)
+
+- **Approvals:** you see each call with its exact arguments, and approve or reject it. The model is told the reason you give for a rejection. If it asks for several at once, you decide on all of them together.
+- **Questions** are answered in free text or by picking from the given choices.
+- If the agent makes several calls at once, those that are allowed run first. It continues when everything it waits for is answered.
+- The first answer counts if two people answer. The conversation records who it was.
+- An unanswered request ends the run as `timed_out` after the awaiting-input [timeout](#timeouts). If the alert resolves first, the delegation is cancelled.
+
+### Yolo mode
+
+Yolo mode approves tool calls for you, so that a run doesn't wait. You can turn it on for a rule, for a manual delegation (the checkbox next to *Delegate now* on the alert page), or during a run with **Approve all remaining**, which also approves the calls it is waiting for.
+
+- It only turns `ask` into `allow`. A tool with `deny` is still never called.
+- Questions still wait for you.
+- Each automatic approval is recorded in the conversation, with what turned yolo on.
+
+The agent then works unsupervised, see [Security](#security).
+
+## Limits
 
 ### Timeouts
 
-- **Dispatch timeout** (`HERMANO_DISPATCH_TIMEOUT_MS`, default 30m): how long a run may take. It pauses while the delegation awaits input, and while the run waits for [its turn](#parallel-runs).
-- **Awaiting-input timeout** (`HERMANO_AWAITING_INPUT_TIMEOUT_MS`, default 24h): how long to wait for a human reply.
+- **Dispatch timeout** (default 30 minutes): how long a run may take. Time spent waiting for you, or for [its turn](#parallel-runs), doesn't count.
+- **Awaiting-input timeout** (default 24 hours): how long it may wait for your answer. It starts anew with each request.
 
-Both timeouts are global (environment or Settings → Dispatch) and each rule can override them. A rule's values are frozen onto the delegation when the rule matches, while the global ones are always the current ones. On expiry Hermano stops the run and finishes the delegation as `timed_out`.
+When one passes, the request or call in progress is stopped and the delegation ends as `timed_out`. A tool that was already working on the call may still finish it.
+
+### Turns and tokens
+
+- **Turns** (default 50): one turn is one response of the model.
+- **Tokens** (default 1,000,000): input and output of all turns together, as reported by the LLM API. Each turn sends the whole conversation again, so long runs use tokens quickly.
+
+A run that reaches either ends as `limit_exceeded`. The tool calls in its last response are not made, unless that response also contains a valid report and no question: then the run finishes normally. The token limit is only checked between turns, so the last one can go over it. If the API doesn't report its usage, only the turn limit applies, and a warning is logged.
 
 ### Parallel runs
 
-An alert storm doesn't start dozens of runs of the built-in agent at once.
+At most 3 runs are active at once, and only 1 of the same rule, so that an alert storm doesn't start dozens of agents that get in each other's way. The [environment variables](#environment-variables) for this apply to all rules. Manual delegations only count towards the total.
 
-- **In total** (`HERMANO_GLOBAL_MAX_PARALLEL_RUNS`, default 3): how many runs may be active.
-- **Per rule** (`HERMANO_PER_RULE_MAX_PARALLEL_RUNS`, default 1): how many of them may be of the same rule, so that two runs don't fix the same cause in conflicting ways. A deleted rule still counts for the delegations it made. Manual delegations only count towards the total.
+The others are *queued*:
 
-The rest wait for their turn. They show as *queued*, with the limit that holds them back in the conversation:
+- The oldest goes first. One that is held back by its rule's limit doesn't block those behind it.
+- Being queued never times out. The delegation is cancelled if its alert resolves.
+- The message to the agent is made when the run starts, so it describes the alert as it is then.
+- A run that waits for you gives up its place, and needs a free one to continue. It then goes ahead of all delegations that are younger.
 
-- The oldest delegation goes first. One held back by its rule's limit doesn't block those behind it.
-- A run gives up its place among the active ones while it waits for you. After your answer it needs a free one to continue, and shows as *waiting to continue* until then. It counts as as old as its delegation, so it goes ahead of alerts that came in later.
-- Waiting doesn't count towards the dispatch timeout, and a queued delegation isn't timed out however long it waits.
-- A queued delegation is cancelled if its alert resolves, or from the alert's page. A run that waits to continue after your answer can be cancelled too, but goes on if the alert resolves, like any other that has started.
-- The message to the agent is made when the run starts, from the alert and the rule's message template as they are then. If the rule was deleted meanwhile, its template from when the alert was delegated is used.
-- After a restart, the runs that had started continue first, then the oldest delegations start. If the limits were lowered, some of the runs that had started have to wait as well.
-- A run that waits for an MCP server or the LLM gateway to come back (see [Outages](#outages)) keeps its place, for at most its dispatch timeout. Others would mostly run into the same outage, and starting them would only add load to it.
+### Context window
 
-### Limits
+Set `contextLimit` in the [profile](#profiles) to the size of the model's context window. Hermano keeps the conversation within it, with up to 8,000 tokens left free for the response:
 
-A run of the built-in agent that goes in circles is also stopped by a limit.
+- A tool result of more than 30,000 characters is cut down to its start and end, with a note about what is missing.
+- When the conversation gets too long, the oldest tool results are replaced with short placeholders in what is sent to the model. You still see them in the conversation. Your answers are never left out.
+- If that isn't enough, the latest results are shortened further. If nothing more can be left out, the run ends as `failed`.
 
-- **Turns** (`HERMANO_MAX_TURNS`, default 50): a turn is one response of the model.
-- **Tokens** (`HERMANO_MAX_TOKENS`, default 1,000,000): input and output tokens as reported by the LLM gateway, summed over all turns. Every turn sends the whole conversation again, so its input counts each time.
+Nothing is summarised, so on long runs the agent can lose details it saw early on. Tokens are estimated. If the log says that the gateway rejected requests as too long, lower `contextLimit`.
 
-Each rule can override both; empty means the default. A rule's values are frozen onto the delegation when the rule matches, while the defaults are always the current ones. Manual delegations use the defaults.
+## Outages and restarts
 
-A run that reaches a limit ends as `limit_exceeded`, with the limit named in the summary. The limit is checked after each turn, so the last one may exceed the token limit. No turn follows the one that reaches the limit:
+When something is down, a run goes on as well as it can until its dispatch timeout. While it waits it keeps its place among the [parallel runs](#parallel-runs).
 
-- If it contains a valid `report_outcome`, it is finished as usual: the calls before the report are made, after your approval where needed, and the run ends with the reported outcome.
-- Otherwise (no report, an invalid one, or one that comes with a question to you), none of its calls are made, which the conversation says, and you aren't asked anything. If it only contained text, the summary quotes it.
+| Problem | What happens |
+| --- | --- |
+| Some MCP servers are unreachable | The run goes on without them, and the model is told which are missing. Hermano keeps trying to reach them |
+| No MCP server is reachable at the start | The delegation ends as `dispatch_failed`. **Retry** it on the alert page |
+| Servers are unreachable when a run continues after a restart, or after you answered | The run waits until at least one is back. The others get until a minute after it began trying, or a few seconds if it took longer than that until any was reachable. Then it goes on without them. It doesn't wait for those it was already doing without |
+| The connection fails during a tool call | The model gets an error. Hermano only repeats a call by itself if it certainly never reached the server, or if the server refused it with `401` and uses [`oauth`](#mcp-servers) |
+| The LLM API can't be reached, is overloaded or has an error (`408`, `409`, `429`, `5xx`) | Hermano tries again, at first after a second and later about once a minute, or as the API asks |
+| The LLM API refuses the request, e.g. because of a bad key, an unknown model or a used up quota | The run ends as `failed` with the API's message |
 
-A delegation shows its input, output and total tokens. If the gateway doesn't report usage, they show as unknown, the token limit doesn't apply, and a warning is logged. If it only reports some of it, the counts are shown as a minimum, and the limit applies to what was reported.
+**A restart doesn't end a run.** Every step is saved before the next one, so the run continues where it was, and one that waits for you still does. The time Hermano was down counts towards the timeouts. System prompt, model and context limit stay as they were when the run started, while credentials and tool policy come from the current config file. If the profile is gone, the run ends as `failed`.
 
-## Notifying you via Pushover
+**Hermano never repeats a tool call that may have taken effect.** If Hermano stops while a call is in progress, or the connection breaks, it can't know whether the call took effect. The model is told just that, and to check the current state first. It may then decide to make the call again, under the same policy as any other. Stopping or cancelling a run undoes nothing that its calls have done.
 
-If you're already pushing Alertmanager notifications straight to [Pushover](https://pushover.net), point it at Hermano instead (`HERMANO_PUSHOVER_API_TOKEN`/`HERMANO_PUSHOVER_USER_KEY`, or the Settings page) and let Hermano decide what actually deserves a push:
+## Message template
 
-- **An alert fires that matches no delegation rule** → pushed immediately (nobody, human or agent, is on it) — and pushed again when it **resolves**, the same as AlertManager's own direct notifications would.
-- **A delegation gets an outcome** (when the agent reports one, or when the run ends without a report): `needs_human`, `failed`, `unreported`, `timed_out`, `limit_exceeded` or `dispatch_failed` → always pushed at high priority, since it needs you; `mitigated` → always pushed at normal priority; `cancelled` is never pushed. `resolved` and `no_action_needed` → only pushed (at low priority) if `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` (or the Settings-page toggle) is on — off by default, since the point of delegating is *not* getting paged for things the agent already handled. The agent's reported summary, root cause, actions taken and follow-up are included.
-- **A delegation is waiting for your input** (the agent asked a question, or for an approval) → always pushed at high priority, linking to the delegation's conversation.
-- **An alert fires again after previously being marked `resolved` or `mitigated`** → always pushed, whether that's the same episode that never actually stopped firing, or a brand-new episode sometime after the alert fully resolved. Either way, the fix didn't hold.
-| Outcome | Priority | When sent |
-| --- | --- | --- |
-| `resolved`, `no_action_needed` | low (-1) | only if "notify on completed" is on |
-| `mitigated` | normal (0) | always |
-| `needs_human`, `failed`, `unreported`, `timed_out`, `limit_exceeded`, `dispatch_failed` | high (1) | always |
-| `cancelled` | none | never |
-| awaiting input | high (1) | always, linking to the conversation |
+The first message to the agent is made from a template. Edit the default on the Settings page, or override it in a rule; both editors show a preview with a real alert. `{{variable}}` is replaced, and there is no other logic. Unknown variables and missing labels become empty.
 
-The "fired again" notification triggers after `resolved` or `mitigated`.
+| Variable | Value |
+| --- | --- |
+| `{{alertName}}` | The alert's name |
+| `{{severity}}` | Its `severity` label |
+| `{{status}}` | `firing` or `resolved` |
+| `{{fingerprint}}` | Alertmanager's fingerprint |
+| `{{timesFired}}` | How many notifications there were in this episode |
+| `{{startsAt}}` | When it started firing (ISO 8601) |
+| `{{generatorUrl}}` | Link to its source, e.g. Prometheus |
+| `{{labels}}`, `{{annotations}}` | All of them, as `key=value` pairs |
+| `{{labels.<name>}}`, `{{annotations.<name>}}` | A single one, e.g. `{{labels.namespace}}` |
+| `{{ruleName}}` | The rule's name, or `manual` |
+| `{{dashboardUrl}}` | Link to the alert in Hermano |
 
-Nothing else pushes a notification — an alert currently being investigated stays quiet until one of the above happens.
+## Pushover notifications
+
+Send alerts to Hermano only, not to Pushover as well, and it decides what is worth interrupting you for. Set the token and user key in the [environment](#environment-variables) or on the Settings page.
+
+| Event | Priority |
+| --- | --- |
+| An alert fires that no rule matches | normal |
+| Alertmanager's "resolved" notification arrives for an alert that was never delegated | low |
+| The agent waits for your approval or answer | high |
+| A delegation is finished | depends on the [outcome](#outcomes) |
+| Alertmanager reports an alert as firing after the agent reported it `resolved` or `mitigated` | high |
+
+The last one is titled "fired again", but it is also sent when the alert never stopped firing. It then comes with every notification from Alertmanager, so at least at every `repeat_interval`, until the alert resolves or you delegate it again. An alert that Hermano finds resolved through `HERMANO_ALERTMANAGER_URL` sends nothing.
+
+Nothing else is sent: an alert that the agent is working on stays quiet. For `resolved` and `no_action_needed`, turn on `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED`. Set `HERMANO_PUBLIC_URL` as well, or the links in the notifications only work on the server itself.
+
+Notifications contain the summary and, for approvals, the start of the tool's arguments, all of which goes through Pushover's servers. One that can't be delivered is logged and not sent again.
+
+## Deployment
+
+Images for `amd64` and `arm64` are published as `ghcr.io/mirceanton/hermano`, tagged with the release (e.g. `v3.1.0`) and `latest`. The container runs as user `node` (UID 1000), which must be able to write to `/data` and read the config file. `GET /healthz` answers when Hermano is up.
+
+**Run only one instance per database.** A second one would continue the same runs. On Kubernetes, use one replica with `strategy: { type: Recreate }`, since a rolling update starts the new pod before the old one has stopped.
+
+### Login
+
+Without OIDC there is **no login**: whoever can reach Hermano can use all of it. With an OIDC provider such as Authelia, Authentik or Keycloak, the dashboard and its API require one. Register `<public URL>/auth/callback` as the redirect URL.
+
+`OIDC_REQUIRED_GROUP` limits who can log in. The group must be in the **ID token**, in the claim named by `OIDC_GROUPS_CLAIM`, which can be a path such as `resource_access.hermano.roles`. A leading `/`, as in Keycloak's group paths, is ignored. The group is checked at login, and a session lasts 30 days. This only works with OIDC set through environment variables, not on the Settings page.
+
+If the provider can't be reached at startup, Hermano starts anyway, but nobody can log in until it is restarted. Existing sessions keep working.
+
+## Security
+
+Hermano gives an LLM access to your infrastructure. It is up to you how much.
+
+**Hermano holds credentials.**
+
+- Those of your LLM and MCP servers come from the environment and the config file, and Hermano uses each only for the service it belongs to. If one turns up in a tool result, an error or the model's output, it is blanked out. It is **not** blanked out in alerts, your answers and rejection reasons, a `systemPrompt` or a server's list of tools: see [Secrets in the config file](#secrets-in-the-config-file). Keep them out of the config file by using `${NAME}`.
+- A Pushover token or OIDC client secret from the Settings page is stored in the database, unencrypted. So are all conversations, and the session secret that Hermano generates if `SESSION_SECRET` is not set. Protect the database file and its backups.
+- Give each MCP server only the permissions the agent needs. Its credentials decide what is possible, and the tool policy what Hermano makes use of.
+
+**Text in alerts and tool results is not trustworthy.** Labels, annotations, logs and command output can contain text written by anyone, including text that tries to direct the agent. Hermano tells the model to treat all of it as data, but no prompt can guarantee that it does. Only the tool policy reliably limits what can happen, and an approval only helps if you read the arguments.
+
+**`defaultPolicy: allow` and yolo mode remove the human.** With `allow` as the default, the agent can call every tool you haven't listed, with any arguments, including tools that the server adds later. Yolo does the same for all tools with `ask`. Use either only where you could live with the worst call the tools make possible, and `deny` the rest.
+
+**The LLM provider sees everything the agent sees**: alerts, logs and whatever else the tools return. Only the credentials from the config file are blanked out, and only in tool results, errors and the model's own output, with the [exceptions](#secrets-in-the-config-file) described above. Other secrets in a tool's output, such as a Kubernetes `Secret`, are sent to the LLM and stored in the conversation, so `deny` tools that read them.
+
+**Protect the endpoints.**
+
+- Anyone who can reach the dashboard can approve tool calls, unless you set up a [login](#login). All users who can log in have the same rights.
+- `POST /api/webhook` never requires a login. Anyone who can reach it can make up alerts, and with that start runs, unless you set `HERMANO_WEBHOOK_SHARED_SECRET`.
+- Hermano speaks plain HTTP. Put a reverse proxy with TLS in front of it, and keep it off the internet.
 
 ## Upgrading from a version with A2A agents
 
-Hermano no longer delegates to A2A agents: it runs [profiles](#profiles) itself. There are no aliases for what was removed.
+Hermano used to delegate alerts to external A2A agents such as Kagent. It now runs the agent itself, and A2A is gone.
 
-- **Before upgrading**, define at least a default profile in a config file and set `HERMANO_CONFIG_FILE`. Without one, Hermano starts, but every delegation ends as `dispatch_failed`.
-- **Remove** every `HERMANO_AGENT_*` variable, `HERMANO_MCP_TOKEN` and `HERMANO_POLL_INTERVAL_MS`. Hermano refuses to start while one of them, or a `HERMANO_HERMES_*` variable, is set, even to an empty value.
-- **Discarded:** the agents with their credentials, the MCP token and the poll interval. Rules that picked an agent use the default profile. The `/mcp` endpoint is gone.
-- **Kept:** alerts, rules, users, the other settings, and past delegations with their conversations and the name of the agent that handled them.
-- **Delegations in progress** on an A2A agent end as `cancelled`, unless the agent had already reported an outcome, which is kept. Hermano doesn't tell the agent, so it may still be working on them.
-- Back up the database first: the upgrade can't be undone. The first start also rewrites the database file to erase the removed credentials from it, which temporarily needs free disk space of up to twice its size. If that fails, Hermano starts anyway, logs a warning that they may still be in the file, and tries again at every start until it works.
+1. **Write a [config file](#config-file)** with your LLM, the MCP servers your agent used, and a default profile. With the Compose file of this repository, save it as `hermano.yaml` next to `docker-compose.yml`: it must exist there, and Compose already mounts it and sets `HERMANO_CONFIG_FILE`. Otherwise, mount it yourself and set `HERMANO_CONFIG_FILE` to its path in the container.
+2. **Move your settings to `.env`** if you use that Compose file. It no longer lists them under `environment:`, but reads them from a file named `.env` next to it, as `NAME=value` lines.
+3. **Remove these variables.** Hermano doesn't start while one is set, even to an empty value:
+
+   | Variable | Replacement |
+   | --- | --- |
+   | `HERMANO_AGENT_*` | Profiles in the config file |
+   | `HERMANO_MCP_TOKEN` | None: the `/mcp` endpoint is gone, and reporting is built in |
+   | `HERMANO_POLL_INTERVAL_MS` | None |
+   | `HERMANO_HERMES_AGENT_DISPATCH_TIMEOUT_MS` | `HERMANO_DISPATCH_TIMEOUT_MS` |
+   | Any other `HERMANO_HERMES_*` | Profiles in the config file |
+
+4. **Back up the database.** The upgrade can't be undone, and an older version can't use the upgraded database. Stop Hermano and copy the whole directory, since the database consists of up to three files:
+
+   ```sh
+   docker compose stop hermano
+   docker compose cp hermano:/data ./hermano-backup
+   ```
+
+   The backup still holds the credentials that the upgrade removes. Git and the image build ignore a directory of this name in the repository.
+
+5. **Start the new version** with `docker compose up -d --build`, or, if you use a published image, `docker compose pull` and `docker compose up -d`. The first start upgrades the database, and rewrites its file to erase the removed credentials, which temporarily needs free disk space of up to twice its size. If rewriting fails, Hermano starts anyway, logs a warning that the credentials may still be in the file, and tries again at every start until it works.
+6. **Set up again** what couldn't be migrated: pick a profile in the rules that need one other than the default, and check the message templates for instructions meant for the old agent.
+7. **Delete the backup** once everything works and the log has no warning about the credentials.
+
+| Kept | Discarded |
+| --- | --- |
+| Alerts and their history | Agents and their credentials |
+| Rules, apart from the agent they picked. They now use the default profile | The MCP token |
+| Settings and users | The poll interval |
+| Past delegations, with their conversations and the agent's name | |
+
+Delegations that are in progress on an A2A agent end as `cancelled`, unless the agent had already reported an outcome, which is kept. Hermano doesn't tell the agent, so it may still be working on them: finish or stop those runs before you upgrade.
+
+## Development
+
+The server is in `apps/server`, the web app in `apps/web`, and what they share in `packages/shared`. You need Node.js 22 or later and [pnpm](https://pnpm.io).
+
+```sh
+pnpm install
+pnpm --filter @hermano/shared build
+HERMANO_DATABASE_PATH="$PWD/data/hermano.sqlite3" pnpm dev:server
+pnpm dev:web # in a second terminal; open the address it prints
+```
+
+The server reads its variables from the environment only: it doesn't load a `.env` file by itself. Before you open a pull request, run `pnpm test`, `pnpm lint` and `pnpm format:check`.

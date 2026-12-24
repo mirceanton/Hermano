@@ -1,36 +1,28 @@
 services:
   hermano:
     build: .
+    # Or use a published image instead of building one:
     # image: ghcr.io/mirceanton/hermano:latest
     ports:
       - "8080:8080"
     volumes:
       - hermano-data:/data
+      # LLM connections, MCP servers and profiles. See the README's quick
+      # start for a minimal one, and hermano.example.yaml for all options.
+      - type: bind
+        source: ./hermano.yaml
+        target: /config/hermano.yaml
+        read_only: true
+        bind:
+          create_host_path: false # fail if the file is missing
     environment:
-      # Point Alertmanager's webhook_configs at http://<host>:8080/api/webhook
-      # (send_resolved: true). Optional shared-secret bearer check — leave
-      # unset to accept any request, since Alertmanager can't do OIDC.
-      # HERMANO_WEBHOOK_SHARED_SECRET: changeme
-
-      # LLM connections, MCP servers and profiles for the agent
-      # (mount the file too, e.g. ./hermano.yaml:/config/hermano.yaml:ro).
-      # Without it, delegations end as dispatch_failed.
-      # HERMANO_CONFIG_FILE: /config/hermano.yaml
-
-      # Alertmanager's read API — leave unset to rely solely on webhook
-      # delivery for resolving alerts. When set, Hermano periodically
-      # reconciles its active alerts against GET /api/v2/alerts so a single
-      # dropped "resolved" webhook can't leave an alert stuck firing forever.
-      # HERMANO_ALERTMANAGER_URL: http://alertmanager.monitoring.svc.cluster.local:9093
-
-      # OIDC login (Authelia, Authentik, Keycloak, etc.). Leave unset for
-      # single-user mode (no login screen). If set, all three below plus
-      # SESSION_SECRET are required — see apps/server/.env.example.
-      # OIDC_ISSUER_URL: https://auth.example.com
-      # OIDC_CLIENT_ID: hermano
-      # OIDC_CLIENT_SECRET: changeme
-      # SESSION_SECRET: changeme-32-chars-minimum
-      LOG_LEVEL: info
+      HERMANO_CONFIG_FILE: /config/hermano.yaml
+    # All other settings, and the secrets that hermano.yaml refers to. See
+    # apps/server/.env.example. The image already sets the database path, the
+    # port and the location of the web app.
+    env_file:
+      - path: .env
+        required: false
     restart: unless-stopped
 
 volumes:
