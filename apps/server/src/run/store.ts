@@ -6,8 +6,8 @@ import type { DbClient } from "../db/client.js";
 import { agentRunMessages, agentRuns, agentRunToolCalls, type AgentRunToolCallRow } from "../db/schema.js";
 import { appendConversationEntries } from "../delegate/conversation.js";
 import { finishWithReport, markAwaitingInput, markResumed, markRunStarted, type OutcomeReport } from "../delegate/queries.js";
-import { decisionText } from "./approval.js";
-import { answersResult, answersText } from "./ask.js";
+import { answersText, decisionText } from "./approval.js";
+import { answersResult } from "./ask.js";
 import { parseArguments, type LlmTurn } from "./llm.js";
 import { approvalRequest, callsAwaitingInput, questionRequest, toRequests } from "./requests.js";
 

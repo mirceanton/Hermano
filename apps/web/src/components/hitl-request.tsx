@@ -37,7 +37,7 @@ function QuestionSummary({ question }: { question: HitlQuestion }) {
   )
 }
 
-/** What an agent asked, as it reads in the conversation (answerable only while it's the latest thing said). */
+/** What an agent asked, as it reads in the conversation (what is still open is answered in the forms below it). */
 export function HitlRequestSummary({ request }: { request: HitlRequestPart }) {
   switch (request.type) {
     case "approval_request":

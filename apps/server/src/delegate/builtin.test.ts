@@ -712,7 +712,7 @@ describe("questions to the user", () => {
     expect(toolResults(llm.requests[1]!.body.messages).map((result) => JSON.parse(result))).toEqual([
       { answers: [{ question: "Which host may I reboot?", answer: "web-1, but only after 18:00" }] },
     ]);
-    expect(await s.decisions(alertId)).toEqual([["Ada", "web-1, but only after 18:00"]]);
+    expect(await s.decisions(alertId)).toEqual([["Ada", "`Which host may I reboot?` → `web-1, but only after 18:00`"]]);
     expect(s.db.$client.prepare("SELECT state, decided_by, decision FROM agent_run_tool_calls WHERE name = 'ask_user'").all()).toEqual([{ state: "done", decided_by: "Ada", decision: null }]);
   });
 
@@ -766,7 +766,7 @@ describe("questions to the user", () => {
   it.each(["the question", "the approval"])("asks questions and approvals of a batch together, and waits for the rest when %s is answered first", async (first) => {
     const pushes = stubPushover();
     const mcp = await startK8s();
-    const llm = await startLlm({ calls: [{ name: "k8s__delete" }, askUser({ question: "Where?" }), { name: "k8s__allowed" }, ...report().calls] });
+    const llm = await startLlm({ calls: [{ name: "k8s__delete" }, askUser({ question: "Where?" }), { name: "k8s__allowed" }] }, report());
     const s = setup(llm, { servers: { k8s: { url: mcp.url, ...policy } }, defaultPolicy: "ask", env: PUSHOVER_ENV });
     s.addRule();
     const alertId = await s.fire();
@@ -803,6 +803,24 @@ describe("questions to the user", () => {
     expect(pushes.filter((push) => push.get("title")!.includes("needs your input"))).toHaveLength(1);
   });
 
+  it.each(["after", "before"])("doesn't accept a report made %s a question in the same turn, before its answer was read", async (position) => {
+    const calls = [askUser({ question: "Where?" }), ...report({ summary: "Too early" }).calls];
+    const llm = await startLlm({ calls: position === "after" ? calls : calls.reverse() }, report());
+    const s = setup(llm);
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+
+    expect((await s.answer(alertId, (await s.questions(alertId))[0]!.id, [["here"]])).statusCode).toBe(200);
+
+    expect(await s.finished(alertId)).toMatchObject({ outcome: "resolved", summary: "Fixed it" });
+    const results = toolResults(llm.requests[1]!.body.messages);
+    expect(position === "after" ? results : results.reverse()).toEqual([
+      '{"answers":[{"question":"Where?","answer":"here"}]}',
+      expect.stringMatching(/^Error: the outcome was not recorded: you asked a question in the same turn/),
+    ]);
+  });
+
   it("keeps waiting for the answer when 'Approve all remaining' approves the rest of the batch", async () => {
     const mcp = await startK8s();
     const llm = await startLlm({ calls: [askUser({ question: "Where?" }), { name: "k8s__delete" }] }, report());
@@ -821,13 +839,13 @@ describe("questions to the user", () => {
     expect(mcp.calls.map((call) => call.name)).toEqual(["delete"]);
     expect(await s.decisions(alertId)).toEqual([
       ["Ada", "Approved: `k8s__delete {}`"],
-      ["Ada", "here"],
+      ["Ada", "`Where?` → `here`"],
     ]);
   });
 
   it("never answers a question in yolo mode, which only runs the rest of the batch", async () => {
     const mcp = await startK8s();
-    const llm = await startLlm({ calls: [askUser({ question: "Where?", choices: ["here"] }), { name: "k8s__delete" }] }, report());
+    const llm = await startLlm({ calls: [askUser({ question: "Where?", choices: ["here", "there"] }), { name: "k8s__delete" }] }, report());
     const s = setup(llm, { servers: { k8s: { url: mcp.url, ...policy } }, defaultPolicy: "ask" });
     s.addRule({ yolo: true });
     const alertId = await s.fire();

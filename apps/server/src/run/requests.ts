@@ -18,6 +18,12 @@ export function isQuestion(call: AgentRunToolCallRow): boolean {
   return call.name === ASK_TOOL_NAME;
 }
 
+/** Whether a call is a question that can be put to a person, rather than one to return to the model as invalid. */
+export function isValidQuestion(call: AgentRunToolCallRow): boolean {
+  const args = isQuestion(call) && parseArguments(call.arguments);
+  return !!args && "questions" in parseQuestions(args);
+}
+
 export function questionRequest(call: AgentRunToolCallRow): QuestionRequest {
   const parsed = parseQuestions(parseArguments(call.arguments) ?? {});
   if ("error" in parsed) throw new Error(`tool call ${call.id} is not a valid question`);

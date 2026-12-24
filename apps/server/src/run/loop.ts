@@ -7,7 +7,7 @@ import { ASK_TOOL, parseQuestions } from "./ask.js";
 import { parseArguments, type LlmClient } from "./llm.js";
 import { REPORT_REMINDER } from "./prompt.js";
 import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
-import { isQuestion } from "./requests.js";
+import { isQuestion, isValidQuestion } from "./requests.js";
 import { loadRun, markCallStarted, requestInput, saveCallResult, saveDecisions, saveReport, saveTurn, saveUserMessage, toMessages, type RunState } from "./store.js";
 import type { RunTools } from "./tools.js";
 
@@ -44,7 +44,7 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
       const open = callsToFinish(last.calls);
       const call = open.find((candidate) => !mustAsk(ctx, candidate));
       if (call) {
-        const report = await executeCall(ctx, call);
+        const report = await executeCall(ctx, call, last.calls);
         if (report) return { type: "reported", report };
         continue;
       }
@@ -65,9 +65,10 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
   }
 }
 
-/** The calls of a turn to finish next. Those from a report on have to wait for the ones before it, since a report ends the run. */
+/** The calls of a turn to finish next. Those from a report on have to wait for the ones before it, since a report ends the run, unless it will be refused (see executeCall). */
 function callsToFinish(calls: AgentRunToolCallRow[]): AgentRunToolCallRow[] {
   const open = calls.filter((call) => call.state !== "done");
+  if (calls.some(isValidQuestion)) return open;
   const reportIndex = open.findIndex((call) => call.name === REPORT_TOOL_NAME);
   return reportIndex === -1 ? open : open.slice(0, Math.max(reportIndex, 1));
 }
@@ -76,14 +77,14 @@ function callsToFinish(calls: AgentRunToolCallRow[]): AgentRunToolCallRow[] {
 function mustAsk({ db, delegationId, tools }: RunContext, call: AgentRunToolCallRow): boolean {
   const args = parseArguments(call.arguments);
   // Yolo mode has no say in this: it only approves.
-  if (isQuestion(call)) return args !== null && "questions" in parseQuestions(args);
+  if (isQuestion(call)) return isValidQuestion(call);
   if (call.name === REPORT_TOOL_NAME || call.decision || call.argumentsRedacted || !args) return false;
   const access = tools.access(call.name);
   return "needsApproval" in access && access.needsApproval && !yoloAuthor(getDelegation(db, delegationId));
 }
 
-/** Executes a tool call and stores its result; an error is a result too, for the model to react to. Returns the report if the call ended the run. */
-async function executeCall({ db, delegationId, tools, signal }: RunContext, call: AgentRunToolCallRow): Promise<OutcomeReport | null> {
+/** Executes a tool call of a turn and stores its result; an error is a result too, for the model to react to. Returns the report if the call ended the run. */
+async function executeCall({ db, delegationId, tools, signal }: RunContext, call: AgentRunToolCallRow, turn: AgentRunToolCallRow[]): Promise<OutcomeReport | null> {
   const fail = (error: string) => {
     saveCallResult(db, delegationId, call, `Error: ${error}`);
     return null;
@@ -106,6 +107,8 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
   if (access && call.argumentsRedacted) return fail("the arguments contained one of Hermano's own credentials, which must not be passed to tools; the tool was not called");
 
   if (!access) {
+    // The report was written without knowing the answer, which the model would never get to see.
+    if (turn.some(isValidQuestion)) return fail("the outcome was not recorded: you asked a question in the same turn; read the answer first, then report");
     const parsed = parseReport(args);
     if ("error" in parsed) return fail(parsed.error);
     if (!saveReport(db, delegationId, call, parsed.report)) throw new Error("the delegation ended before its report was recorded");
