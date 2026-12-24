@@ -1,10 +1,13 @@
 import { randomUUID } from "node:crypto";
 import OpenAI, { APIConnectionError, APIError } from "openai";
-import type { ChatCompletionAssistantMessageParam, ChatCompletionMessage, ChatCompletionMessageParam, ChatCompletionTool } from "openai/resources/chat/completions";
+import type { ChatCompletionAssistantMessageParam, ChatCompletionMessage, ChatCompletionMessageFunctionToolCall, ChatCompletionMessageParam, ChatCompletionTool } from "openai/resources/chat/completions";
+import { patientFetch } from "../lib/patient-fetch.js";
 import type { LlmConfig } from "../profiles/config.js";
 
 /** Longest error text passed on: a gateway may answer with a whole page. */
 const MAX_ERROR_LENGTH = 500;
+/** The longest delay a timer can have: the run's signal is what bounds a request, so the SDK's own timeout must never come first. */
+const NO_TIMEOUT_MS = 2 ** 31 - 1;
 
 /** A failure to get a turn from the LLM. The message is safe to show: it never contains credentials. */
 export class LlmError extends Error {
@@ -19,6 +22,8 @@ export interface LlmToolCall {
   name: string;
   /** JSON as the model wrote it, which isn't necessarily valid. */
   arguments: string;
+  /** Whether a secret was removed from the arguments, which are then not what the model asked for. */
+  argumentsRedacted: boolean;
 }
 
 /** One response of the model. */
@@ -54,7 +59,14 @@ export class LlmClient {
       project: null,
       adminAPIKey: null,
       logLevel: "off",
+      fetch: patientFetch,
+      timeout: NO_TIMEOUT_MS,
     });
+  }
+
+  /** How long the SDK itself waits for a response. */
+  get timeoutMs(): number {
+    return this.client.timeout;
   }
 
   /** Requests the next turn. Throws an LlmError, or the signal's reason when that aborts. */
@@ -113,24 +125,38 @@ export function parseArguments(json: string): Record<string, unknown> | null {
   }
 }
 
+/** Redacts every string of a JSON value, keys included, and any number that is itself a secret. */
 function redactDeep(value: unknown, redact: (text: string) => string): unknown {
   if (typeof value === "string") return redact(value);
+  if (typeof value === "number") return redact(String(value)) === String(value) ? value : redact(String(value));
   if (Array.isArray(value)) return value.map((item) => redactDeep(item, redact));
-  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, redactDeep(item, redact)]));
+  if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([key, item]) => [redact(key), redactDeep(item, redact)]));
   return value;
+}
+
+/** A call's arguments as JSON without secrets. Unless something had to be removed, they stay exactly as the model wrote them. */
+function redactArguments(raw: unknown, redact: (text: string) => string): Pick<LlmToolCall, "arguments" | "argumentsRedacted"> {
+  // Some gateways send an object instead of JSON, or nothing for a call without arguments.
+  const json = typeof raw === "string" ? raw : JSON.stringify(raw ?? "").replace(/^""$/, "");
+  // Redacted value by value: replacing text in the JSON itself could break it, and would miss a secret that is escaped in it.
+  const parsed = parseArguments(json);
+  const before = parsed ? JSON.stringify(parsed) : json;
+  const after = parsed ? JSON.stringify(redactDeep(parsed, redact)) : redact(json);
+  return after === before ? { arguments: json, argumentsRedacted: false } : { arguments: after, argumentsRedacted: true };
 }
 
 function toTurn(raw: ChatCompletionMessage, redact: (text: string) => string, offered: Set<string>): LlmTurn {
   const callIds = new Set<string>();
-  const calls = (raw.tool_calls ?? [])
-    .filter((call) => "function" in call)
+  const calls = (Array.isArray(raw.tool_calls) ? raw.tool_calls : [])
+    .filter((call) => isObject(call) && "function" in call && isObject(call.function))
+    .map((call) => call as ChatCompletionMessageFunctionToolCall)
     .map((call) => {
       // Some gateways leave IDs out or repeat them; results can only be paired by unique ones.
       const callId = call.id && !callIds.has(call.id) ? call.id : `call_${randomUUID()}`;
       callIds.add(callId);
       const { name } = call.function;
       // A name Hermano made up itself isn't redacted, or a header value that is also a server's name would make its tools uncallable.
-      return { extra: call, callId, name: offered.has(name) ? name : redact(String(name)), arguments: redact(call.function.arguments ?? "") };
+      return { extra: call, callId, name: offered.has(name) ? name : redact(String(name)), ...redactArguments(call.function.arguments, redact) };
     });
 
   // The rest of the message is kept as received: some models need their reasoning, or a signature on a call, sent back to them.
@@ -155,6 +181,6 @@ function toTurn(raw: ChatCompletionMessage, redact: (text: string) => string, of
     message,
     text: typeof message.content === "string" && message.content ? message.content : (message.refusal ?? ""),
     reasoning: (reasoning as string | undefined) ?? "",
-    toolCalls: calls.map(({ callId, name, arguments: args }) => ({ callId, name, arguments: args })),
+    toolCalls: calls.map(({ extra: _extra, ...call }) => call),
   };
 }

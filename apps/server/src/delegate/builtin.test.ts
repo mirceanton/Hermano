@@ -323,7 +323,62 @@ describe("a delegation to a profile", () => {
   });
 });
 
+describe("a batch of tool calls", () => {
+  it("runs the calls before a report, and none after it", async () => {
+    const mcp = await startMcp({ tools: [tool("a"), tool("b")], onCall: () => text("ok") });
+    const llm = await startLlm({ calls: [{ name: "k8s__a" }, ...report().calls, { name: "k8s__b" }] });
+    const { run } = setup(llm, { servers: { k8s: { url: mcp.url } } });
+
+    expect((await run()).delegation).toMatchObject({ outcome: "resolved", summary: "Fixed it" });
+    expect(mcp.calls.map((call) => call.name)).toEqual(["a"]);
+    expect(llm.requests).toHaveLength(1);
+  });
+
+  it("carries on after a report that isn't valid", async () => {
+    const mcp = await startMcp({ tools: [tool("a")], onCall: () => text("ok") });
+    const llm = await startLlm({ calls: [...report({ outcome: "great" }).calls, { name: "k8s__a" }] }, report());
+    const { run } = setup(llm, { servers: { k8s: { url: mcp.url } } });
+
+    expect((await run()).delegation.outcome).toBe("resolved");
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual([expect.stringMatching(/^Error: the report/), "ok"]);
+  });
+
+  it("refuses a call that contained a secret instead of running it with altered arguments", async () => {
+    const mcp = await startMcp({ tools: [tool("a")], onCall: () => text("ok") });
+    const llm = await startLlm({ calls: [{ name: "k8s__a", args: { ns: "llm-secret" } }, { name: "k8s__a", args: { tail: 100, ns: "homelab" } }] }, report());
+    const { run } = setup(llm, { servers: { k8s: { url: mcp.url, auth: 'headers: { X-Scope-OrgID: homelab, X-Shard: "1" }' } } });
+
+    await run();
+
+    expect(mcp.calls).toEqual([{ name: "a", args: { tail: 100, ns: "homelab" } }]);
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual([expect.stringMatching(/^Error: .*credential.*not called/), "ok"]);
+  });
+});
+
 describe("stopping a run", () => {
+  it("can be cancelled while still connecting to its MCP servers", async () => {
+    const mcp = await startMcp({ hang: true });
+    const llm = await startLlm();
+    const { app, addRule, fire, latest } = setup(llm, { servers: { k8s: { url: mcp.url } } });
+    addRule();
+    const alertId = await fire();
+    await vi.waitFor(() => expect(mcp.requests).toHaveLength(1));
+    expect(latest(alertId).state).toBe("pending");
+
+    expect((await app.inject({ method: "POST", url: `/api/alerts/${alertId}/delegation/cancel` })).statusCode).toBe(200);
+
+    await vi.waitFor(() => expect(mcp.dropped).toBe(1));
+    expect(latest(alertId)).toMatchObject({ state: "finished", outcome: "cancelled", summary: "cancelled by user" });
+    expect(llm.requests).toEqual([]);
+  });
+
+  it("gives up connecting once the dispatch timeout has passed", async () => {
+    const mcp = await startMcp({ hang: true });
+    const { addRule, fire, finished } = setup(await startLlm(), { servers: { k8s: { url: mcp.url } } });
+    addRule({ dispatchTimeoutMs: 60 });
+    expect(await finished(await fire())).toMatchObject({ outcome: "dispatch_failed", summary: "gave up connecting to the MCP servers: the dispatch timeout passed" });
+  });
+
   it("times out while waiting for the LLM, giving up on the request", async () => {
     const llm = await startLlm({ hang: true });
     const { addRule, fire, finished } = setup(llm);

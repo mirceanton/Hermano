@@ -43,7 +43,7 @@ export interface ProfilesConfig {
   llms: Map<string, LlmConfig>;
   mcpServers: Map<string, McpServerConfig>;
   profiles: Map<string, ProfileConfig>;
-  /** Replaces every secret (and every other value the llms and mcpServers sections take from the environment) in a text that came from elsewhere, e.g. an error message. */
+  /** Replaces every configured value that is, or may well be, a credential in a text that came from elsewhere, e.g. an error message. */
   redact: (text: string) => string;
 }
 
@@ -150,7 +150,8 @@ const describePath = (path: PropertyKey[]) => path.map(describeKey).join(".");
 function parseYaml(yaml: string): unknown {
   const lineCounter = new LineCounter();
   const invalid = (offset: number, what: string) => `invalid YAML on line ${lineCounter.linePos(offset).line}: ${what}`;
-  const doc = parseDocument(markReferences(yaml), { lineCounter, prettyErrors: false });
+  // Warnings are off as they are printed, and quote the file.
+  const doc = parseDocument(markReferences(yaml), { lineCounter, prettyErrors: false, logLevel: "error" });
   if (doc.errors.length > 0) {
     // Only the error's code: its message may quote the file, and with it a secret.
     fail(doc.errors.map((err) => invalid(err.pos[0], err.code.toLowerCase().replaceAll("_", " "))));
@@ -184,8 +185,47 @@ function describeIssue(issue: z.core.$ZodIssue, file: unknown): string {
   return `${where}${issue.message}`;
 }
 
+/** Names of headers and variables that say their value is a credential. */
+const CREDENTIAL_NAME = /auth|key|token|secret|passw|credential|cookie|signature|jwt|session/i;
+
+/** Whether a value that nothing marks as a credential could be one: long, or of some length with digits or mixed case. */
+function mayBeCredential(value: string, minLength: number): boolean {
+  return value.length >= 20 || (value.length >= minLength && (/\d/.test(value) || (/[a-z]/.test(value) && /[A-Z]/.test(value))));
+}
+
+/** Whether a header's value is redacted. Most headers other than credentials hold ordinary words, such as a tenant, that a tool's output may well contain. */
+function isSecretHeader(name: string, value: string): boolean {
+  return CREDENTIAL_NAME.test(name) || mayBeCredential(value, 12);
+}
+
+/** The parts of a variable's value that may be a credential, given the part of the URL before it. The scheme and host never are. */
+function secretsInUrl(variable: string, value: string, before: string): string[] {
+  const parameterBefore = /[?&]([^=&]*)=[^&]*$/.exec(before)?.[1] ?? "";
+  const afterHost = /^[a-z]+:\/\/[^/?#]*[/?#]/i.test(before);
+  if (afterHost && (CREDENTIAL_NAME.test(variable) || CREDENTIAL_NAME.test(parameterBefore) || mayBeCredential(value, 8))) return [value];
+  const [, rest = ""] = afterHost ? [value, value] : /^(?:[a-z]+:\/\/)?[^/?#]*(.*)$/is.exec(value)!;
+  return rest
+    .split(/[/?#&]/)
+    .map((part) => /^([^=]*)=(.*)$/s.exec(part) ?? [part, "", part])
+    .filter(([, name, part]) => part && (CREDENTIAL_NAME.test(name!) || mayBeCredential(part, 8)))
+    .map(([, , part]) => part!);
+}
+
+/** What to redact of a variable's value, given the setting it is used in. */
+function secretsOf(variable: string, value: string, path: Path, before: string): string[] {
+  const [section, , field, header] = path;
+  if (section === "profiles") return [];
+  const setting = path.at(-1);
+  if (setting === "apiKey" || setting === "bearerToken" || setting === "clientSecret") return [value];
+  if (setting === "url" || setting === "baseUrl" || setting === "tokenUrl") return secretsInUrl(variable, value, before);
+  if (field === "headers") return CREDENTIAL_NAME.test(variable) || isSecretHeader(String(header), value) ? [value] : [];
+  return [];
+}
+
 function createRedactor(replacements: Map<string, string>): (text: string) => string {
   if (replacements.size === 0) return (value) => value;
+  // A secret can also turn up escaped, inside JSON.
+  replacements = new Map([...replacements, ...[...replacements].map(([value, replacement]) => [JSON.stringify(value).slice(1, -1), replacement] as const)]);
   // Longest first, so a secret that contains another one is replaced as a whole.
   const pattern = new RegExp(
     [...replacements.keys()]
@@ -211,15 +251,15 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
     }
     if (isSystemPrompt(path)) return unmarkReferences(value);
     if (value.includes("${")) problems.push(`${describePath(path)}: only plain \${NAME} variable references are supported`);
-    return value.replace(MARKER, (_marker, name: string) => {
+    return value.replace(MARKER, (_marker, name: string, offset: number) => {
       // Trimmed because secrets mounted from files often end in a newline.
       const variable = env[name]?.trim();
       if (!variable) {
         problems.push(`${describePath(path)}: environment variable ${name} is not set`);
         return "";
       }
-      // A profile only holds names and prompts, which are no secrets and could be ordinary words in a tool's output.
-      if (path[0] !== "profiles") references.set(variable, `\${${name}}`);
+      const before = value.slice(0, offset).replace(MARKER, (_, used: string) => env[used]?.trim() ?? "");
+      for (const secret of secretsOf(name, variable, path, before)) references.set(secret, `\${${name}}`);
       return variable;
     });
   });
@@ -245,7 +285,7 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
   // Secrets written into the file directly are redacted too; a referenced one keeps its more telling replacement.
   const secrets = [
     ...Object.values(llms).map((llm) => llm.apiKey),
-    ...Object.values(mcpServers).flatMap((s) => [s.bearerToken, s.oauth?.clientSecret, ...Object.values(s.headers ?? {})]),
+    ...Object.values(mcpServers).flatMap((s) => [s.bearerToken, s.oauth?.clientSecret, ...Object.entries(s.headers ?? {}).filter(([name, value]) => isSecretHeader(name, value)).map(([, value]) => value)]),
   ].filter((secret) => secret !== undefined);
   // What follows an auth scheme ("Bearer abc") is a secret of its own: a server may quote just that.
   const withCredentials = (entries: [string, string][]) =>

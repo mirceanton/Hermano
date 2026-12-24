@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { FakeTokenEndpoint } from "../a2a/fake-token-endpoint.js";
 import { parseProfilesConfig } from "../profiles/config.js";
 import { connectMcpServer, listMcpTools, McpServerError } from "./client.js";
+import { withImpatientFetch } from "../lib/patient-fetch.test-helpers.js";
 import { FakeMcpServer, type FakeMcpServerOptions } from "./fake-server.js";
 
 const TOOLS: Tool[] = [
@@ -45,6 +46,18 @@ async function errorOf(promise: Promise<unknown>): Promise<McpServerError> {
   expect(error).toBeInstanceOf(McpServerError);
   return error as McpServerError;
 }
+
+describe("connectMcpServer", () => {
+  it("stops connecting when its signal aborts", async () => {
+    const server = await startMcp({ hang: true });
+    const config = parseProfilesConfig(`mcpServers:\n  k8s: { url: "${server.url}" }`, {});
+    const controller = new AbortController();
+    const connecting = connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact, signal: controller.signal });
+    await vi.waitFor(() => expect(server.requests).toHaveLength(1));
+    controller.abort(new Error("cancelled"));
+    await expect(connecting).rejects.toThrow("cancelled");
+  });
+});
 
 describe("listMcpTools", () => {
   it("lists tools without auth", async () => {
@@ -231,6 +244,67 @@ describe("McpConnection", () => {
 
     expect(await connection.callTool("env", {}, signal)).toBe("sent [redacted] for ${SECRET}");
     expect((await errorOf(connection.callTool("fail", {}, signal))).message).toBe("sent [redacted] for ${SECRET}");
+  });
+
+  const cancelledDuring = async (connection: Awaited<ReturnType<typeof connect>>["connection"], waiting: () => void) => {
+    const controller = new AbortController();
+    const call = connection.callTool("pods_delete", {}, controller.signal);
+    await vi.waitFor(waiting, { interval: 1 });
+    controller.abort(new Error("cancelled"));
+    await expect(call).rejects.toThrow("cancelled");
+  };
+
+  it("never sends a call that is cancelled while waiting for an access token", async () => {
+    const endpoint = await startTokens();
+    endpoint.expiresIn = 0.001;
+    const { server, connection } = await connect(undefined, oauth(endpoint), { SECRET: "s3cret" });
+    endpoint.delayMs = 60;
+    const issued = endpoint.requests.length;
+
+    await cancelledDuring(connection, () => expect(endpoint.requests.length).toBeGreaterThan(issued));
+
+    await connection.close();
+    await vi.waitFor(() => expect(server.requests.at(-1)!.method).toBe("DELETE"));
+    expect(server.calls).toEqual([]);
+  });
+
+  it("never repeats a rejected call that is cancelled while waiting for a new access token", async () => {
+    const endpoint = await startTokens();
+    let valid = "Bearer token-1";
+    const server = await startMcp({ accept: (h) => h.authorization === valid });
+    const config = parseProfilesConfig(`mcpServers:\n  k8s: { url: "${server.url}", ${oauth(endpoint)} }`, { SECRET: "s3cret" });
+    const connection = await connectMcpServer(config.mcpServers.get("k8s")!, { timeoutMs: 5000, redact: config.redact });
+    valid = "Bearer token-2";
+    endpoint.delayMs = 60;
+
+    await cancelledDuring(connection, () => expect(endpoint.requests).toHaveLength(2));
+
+    await connection.close();
+    await vi.waitFor(() => expect(server.sessions.size).toBe(0));
+    expect(server.calls).toEqual([]);
+  });
+
+  it("isn't subject to fetch's own timeouts", async () => {
+    const { connection } = await connect(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return { content: [{ type: "text", text: "slow" }] };
+    });
+    await withImpatientFetch(async () => expect(await connection.callTool("slow", {}, signal)).toBe("slow"));
+  });
+
+  it("says that a call without a result in time may still have taken effect, and tells the server to stop", async () => {
+    let cancelled = false;
+    const { server, connection } = await connect((_name, _args, signal) => new Promise((resolve) => signal.addEventListener("abort", () => resolve(((cancelled = true), { content: [] })))));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const failure = errorOf(connection.callTool("slow", {}, signal));
+      while (server.calls.length === 0) await new Promise((resolve) => setImmediate(resolve));
+      vi.advanceTimersByTime(5 * 60_000);
+      expect((await failure).message).toBe("no result within 5 minutes; the call may still have taken effect");
+    } finally {
+      vi.useRealTimers();
+    }
+    await vi.waitFor(() => expect(cancelled).toBe(true));
   });
 
   it("reports a server that has gone away as a failed call", async () => {

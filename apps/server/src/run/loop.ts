@@ -63,6 +63,8 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
   if (access && "refused" in access) return fail(access.refused);
   const args = parseArguments(call.arguments);
   if (!args) return fail("the arguments are not a valid JSON object");
+  // Only a report may go ahead without the secret it contained: nothing acts on it.
+  if (access && call.argumentsRedacted) return fail("the arguments contained one of Hermano's own credentials, which must not be passed to tools; the tool was not called");
 
   if (!access) {
     const parsed = parseReport(args);

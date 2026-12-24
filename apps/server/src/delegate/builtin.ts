@@ -8,7 +8,7 @@ import { runLoop } from "../run/loop.js";
 import { buildSystemPrompt } from "../run/prompt.js";
 import { startRun } from "../run/store.js";
 import { RunTools } from "../run/tools.js";
-import { delegationDeadline, getDelegation, markDispatchFailed, recordDelegationOutcome, type DelegationTimeouts } from "./queries.js";
+import { delegationDeadline, delegationTimeouts, getDelegation, markDispatchFailed, recordDelegationOutcome, type DelegationTimeouts } from "./queries.js";
 
 /** The longest delay a timer can have. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
@@ -49,17 +49,32 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
   if (!config || !profile) return dispatchFailed(missingProfileReason(profileName));
 
   const controller = new AbortController();
+  const { signal } = controller;
   activeRuns.set(delegation.id, controller);
+  // While connecting, the dispatch timeout counts from here; once the run has started, from then (see delegationDeadline).
+  const connectingSince = Date.now();
+  const stopTimer = abortAtDeadline(controller, () => {
+    const current = getDelegation(db, delegation.id) ?? delegation;
+    return current.dispatchedAt ? delegationDeadline(current, opts.timeouts) : connectingSince + delegationTimeouts(current, opts.timeouts).dispatchTimeoutMs;
+  });
   let tools: RunTools | undefined;
   try {
-    tools = await RunTools.connect(config, profile);
-    await run(db, config, profile, tools, alert, delegation.id, controller, opts);
+    tools = await RunTools.connect(config, profile, signal);
+    await run(db, config, profile, tools, alert, delegation.id, signal, opts);
   } catch (err) {
+    if (signal.aborted) {
+      // Anything but the deadline means that the delegation has already been finished.
+      if (!(signal.reason instanceof RunTimeoutError)) return;
+      if (tools) record(db, alert, delegation.id, "timed_out", "gave up waiting for the agent to finish", opts);
+      else dispatchFailed("gave up connecting to the MCP servers: the dispatch timeout passed");
+      return;
+    }
     const reason = describe(err, config);
     console.error(`delegate: running alert ${alert.fingerprint} with profile ${profileName} failed: ${reason}`);
     if (tools) record(db, alert, delegation.id, "failed", reason, opts);
     else dispatchFailed(reason);
   } finally {
+    stopTimer();
     if (activeRuns.get(delegation.id) === controller) activeRuns.delete(delegation.id);
     void tools?.close();
   }
@@ -72,30 +87,21 @@ async function run(
   tools: RunTools,
   alert: AlertRow,
   delegationId: number,
-  controller: AbortController,
+  signal: AbortSignal,
   opts: BuiltinRunOptions,
 ): Promise<void> {
-  const { signal } = controller;
   if (!startRun(db, delegationId, { systemPrompt: buildSystemPrompt(profile.systemPrompt), model: profile.model, prompt: opts.prompt })) return;
   console.info(`delegate: running ${alert.fingerprint} with profile ${profile.name}`);
 
-  const stopTimer = abortAtDeadline(controller, () => delegationDeadline(getDelegation(db, delegationId)!, opts.timeouts));
-  try {
-    const llm = new LlmClient(config.llms.get(profile.llm)!, config.redact);
-    const end = await runLoop({ db, delegationId, llm, tools, signal });
-    if (end.type === "unreported") {
-      record(db, alert, delegationId, "unreported", end.summary, opts);
-      return;
-    }
-    const { outcome, summary, ...details } = end.report;
-    console.info(`delegate: the run for ${alert.fingerprint} ended (outcome=${outcome})`);
-    opts.onOutcome?.(alert, outcome, summary, details);
-  } catch (err) {
-    if (!signal.aborted) throw err;
-    if (signal.reason instanceof RunTimeoutError) record(db, alert, delegationId, "timed_out", "gave up waiting for the agent to finish", opts);
-  } finally {
-    stopTimer();
+  const llm = new LlmClient(config.llms.get(profile.llm)!, config.redact);
+  const end = await runLoop({ db, delegationId, llm, tools, signal });
+  if (end.type === "unreported") {
+    record(db, alert, delegationId, "unreported", end.summary, opts);
+    return;
   }
+  const { outcome, summary, ...details } = end.report;
+  console.info(`delegate: the run for ${alert.fingerprint} ended (outcome=${outcome})`);
+  opts.onOutcome?.(alert, outcome, summary, details);
 }
 
 /** Records Hermano's own outcome for a run, unless the delegation has ended already. */

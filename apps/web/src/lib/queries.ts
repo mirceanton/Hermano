@@ -74,6 +74,8 @@ export function useRecheckMcpServer(name: string) {
   const queryClient = useQueryClient()
   return useMutation({
     mutationFn: () => recheckMcpServer(name),
+    // A status still being fetched is from before this check, and must not overwrite its result.
+    onMutate: () => queryClient.cancelQueries({ queryKey: ["mcp-servers", name] }),
     onSuccess: (status) => queryClient.setQueryData(["mcp-servers", name], status),
   })
 }

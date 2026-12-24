@@ -230,12 +230,13 @@ export async function cancelDelegation(db: DbClient, client: A2aClientLike | nul
  * wrong agent would silently leave the real task going), and hands off to
  * cancelDelegation() above (kept separately injectable-client for direct
  * unit testing with a fake client). A delegation to a profile has no agent to
- * tell: its run is stopped instead, with whatever request it has in flight.
+ * tell: its run is stopped instead, with whatever request it has in flight,
+ * even if it is still connecting to its MCP servers.
  */
 export async function cancelDelegationWithEffectiveConfig(db: DbClient, alertId: number): Promise<void> {
   const delegation = getLatestDelegation(db, alertId);
   if (delegation && usesProfile(delegation)) {
-    cancelRunningDelegation(db, alertId, "cancelled by user");
+    cancelRunningDelegation(db, alertId, "cancelled by user", ["pending", "running", "awaiting_input"]);
     stopRun(delegation.id);
     return;
   }

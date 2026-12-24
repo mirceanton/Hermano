@@ -40,10 +40,10 @@ export class RunTools {
     }
   }
 
-  /** Connects to every MCP server of the profile. Throws an McpServerError naming the ones that can't be reached. */
-  static async connect(config: ProfilesConfig, profile: ProfileConfig): Promise<RunTools> {
+  /** Connects to every MCP server of the profile. Throws an McpServerError naming the ones that can't be reached, or the signal's reason when that aborts. */
+  static async connect(config: ProfilesConfig, profile: ProfileConfig, signal: AbortSignal): Promise<RunTools> {
     const names = [...profile.mcpServers.keys()];
-    const results = await Promise.allSettled(names.map((name) => connectMcpServer(config.mcpServers.get(name)!, { timeoutMs: CONNECT_TIMEOUT_MS, redact: config.redact })));
+    const results = await Promise.allSettled(names.map((name) => connectMcpServer(config.mcpServers.get(name)!, { timeoutMs: CONNECT_TIMEOUT_MS, redact: config.redact, signal })));
     // Kept in the profile's order, so the tools are offered in the same order every time.
     const connections = new Map<string, McpConnection>();
     const problems: string[] = [];
@@ -52,8 +52,9 @@ export class RunTools {
       else problems.push(`MCP server "${names[i]}" is unreachable: ${result.reason instanceof McpServerError ? result.reason.message : "unexpected error"}`);
     });
     const tools = new RunTools(profile, connections);
+    if (signal.aborted || problems.length > 0) void tools.close();
+    signal.throwIfAborted();
     if (problems.length > 0) {
-      void tools.close();
       throw new McpServerError(problems.join("; "));
     }
     return tools;

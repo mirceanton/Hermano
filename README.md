@@ -198,8 +198,14 @@ How a run works:
 - Tool calls run one at a time, for at most 5 minutes each. A failed or refused call returns its error to the model.
 - A model that stops without reporting is reminded once. If it stops again, the run ends as `unreported` with its last message as the summary.
 - The [dispatch timeout](#timeouts) and a cancel from the dashboard stop the run, along with the LLM request or tool call in progress.
-- If one of the profile's MCP servers can't be reached at the start, the delegation ends as `dispatch_failed`. If the LLM can't be reached or refuses a request, it ends as `failed`.
-- Every message, tool call and result is stored and shown in the delegation's conversation. Credentials from the config file, all `headers` values and any variable referenced under `llms` or `mcpServers` included, are blanked out of tool results and the model's output, so avoid using ordinary words for them.
+- If one of the profile's MCP servers can't be reached at the start, the delegation ends as `dispatch_failed`. It can already be cancelled while connecting. If the LLM can't be reached or refuses a request, it ends as `failed`.
+- Every message, tool call and result is stored and shown in the delegation's conversation, with credentials from the config file blanked out of tool results and the model's output. A tool call whose arguments contain one is refused.
+
+What counts as a credential:
+
+- always: `apiKey`, `bearerToken`, `clientSecret`, and headers whose name suggests one (containing `auth`, `key`, `token`, `secret`, `cookie` and so on), along with the variables used in them;
+- when it looks like one (long, or a mix of digits, upper and lower case): any other header's value, and a variable used in the path or query of a URL. Such a variable also counts if its name, or the query parameter it is used in, suggests a credential, so name it e.g. `HOOK_TOKEN`;
+- never: host names, client IDs, scopes, and short plain header values such as a tenant.
 
 ## Agent contract
 

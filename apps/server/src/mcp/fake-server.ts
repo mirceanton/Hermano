@@ -23,6 +23,8 @@ export interface FakeMcpServerOptions {
 /** A Streamable HTTP MCP server with sessions that lists the given tools and records the requests and tool calls it got. */
 export class FakeMcpServer {
   readonly requests: { method: string; headers: IncomingHttpHeaders }[] = [];
+  /** Requests the client gave up on before they were answered. */
+  dropped = 0;
   readonly calls: { name: string; args: Record<string, unknown> }[] = [];
   /** Sessions started and not terminated by the client since. */
   readonly sessions = new Map<string, StreamableHTTPServerTransport>();
@@ -34,6 +36,9 @@ export class FakeMcpServer {
   async start(): Promise<this> {
     this.server = createServer(async (req, res) => {
       this.requests.push({ method: req.method ?? "", headers: req.headers });
+      res.on("close", () => {
+        if (!res.writableEnded) this.dropped++;
+      });
       if (this.options.hang) return;
       const location = this.options.redirect?.(req.url ?? "", req.method ?? "");
       if (location) {

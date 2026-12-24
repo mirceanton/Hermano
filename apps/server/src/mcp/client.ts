@@ -1,7 +1,9 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CallToolResultSchema, ErrorCode, ListToolsResultSchema, McpError, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { oauthProviderFor } from "../a2a/oauth.js";
+import { patientFetch } from "../lib/patient-fetch.js";
 import type { McpServerAuth, McpServerConfig } from "../profiles/config.js";
 
 /** Bounds telling a server that its session is over, which nothing waits for. */
@@ -26,7 +28,11 @@ export interface McpClientOptions {
   timeoutMs: number;
   /** Removes configured secrets from any text the server sends (ProfilesConfig.redact). */
   redact: (text: string) => string;
+  /** Gives up connecting; its reason is thrown. It has no effect once connected. */
+  signal?: AbortSignal;
 }
+
+type Fetch = (url: string | URL, init?: RequestInit) => Promise<Response>;
 
 /** A session with an MCP server. Everything it returns or throws has been stripped of credentials. */
 export interface McpConnection {
@@ -49,48 +55,58 @@ export async function listMcpTools(server: McpServerConfig, options: McpClientOp
 }
 
 /** Starts a session with an MCP server and lists its tools. Throws an McpServerError if that fails. */
-export async function connectMcpServer(server: McpServerConfig, { timeoutMs, redact }: McpClientOptions): Promise<McpConnection> {
+export async function connectMcpServer(server: McpServerConfig, { timeoutMs, redact, signal: connectSignal }: McpClientOptions): Promise<McpConnection> {
+  connectSignal?.throwIfAborted();
   const sentTokens = new Set<string>();
   const client = new Client({ name: "hermano", version: "1.0.0" });
   // Credentials can't leave the server's origin: the SDK refuses to follow any redirect that does. One within it is fine (e.g. to a trailing slash).
   const transport = new StreamableHTTPClientTransport(new URL(server.url), {
     ...(server.auth.type === "bearer" && { requestInit: { headers: { Authorization: `Bearer ${server.auth.token}` } } }),
     ...(server.auth.type === "headers" && { requestInit: { headers: server.auth.headers } }),
-    ...(server.auth.type === "oauth" && { fetch: oauthFetch(server.auth, sentTokens) }),
+    fetch: cancellableFetch(server.auth.type === "oauth" ? oauthFetch(server.auth, sentTokens) : patientFetch),
   });
   const clean = (text: string) => [...sentTokens].reduce((result, token) => result.replaceAll(token, "[redacted]"), redact(text));
   const toError = (err: unknown, maxLength: number) => new McpServerError(clean(describeError(err)).slice(0, maxLength));
 
   let timer: NodeJS.Timeout | undefined;
+  let abandon = () => {};
   const deadline = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => reject(new McpServerError(`the server did not answer within ${timeoutMs / 1000}s`)), timeoutMs);
+    connectSignal?.addEventListener("abort", abandon = () => reject(connectSignal.reason));
   });
   let tools: Tool[];
   try {
     tools = await Promise.race([connectAndList(client, transport), deadline]);
   } catch (err) {
     void disconnect(client, transport);
+    connectSignal?.throwIfAborted();
     throw toError(err, MAX_ERROR_LENGTH);
   } finally {
     clearTimeout(timer);
+    connectSignal?.removeEventListener("abort", abandon);
   }
 
   return {
     tools,
     async callTool(name, args, signal) {
+      signal.throwIfAborted();
+      // Also aborted once the call has ended some other way, e.g. timed out: it must not reach the server after that either.
+      const ended = new AbortController();
+      const callSignal = AbortSignal.any([signal, ended.signal]);
       let result: CallToolResult;
       try {
-        // Not client.callTool(), for the same reason as in connectAndList(). The signal is wrapped because the SDK never removes its listener.
-        result = await client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, {
-          signal: AbortSignal.any([signal]),
-          timeout: TOOL_CALL_TIMEOUT_MS,
-        });
+        // Not client.callTool(), for the same reason as in connectAndList().
+        result = await requestSignal.run(callSignal, () =>
+          client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { signal: callSignal, timeout: TOOL_CALL_TIMEOUT_MS }),
+        );
       } catch (err) {
         signal.throwIfAborted();
         if (err instanceof McpError && err.code === ErrorCode.RequestTimeout) {
           throw new McpServerError(`no result within ${TOOL_CALL_TIMEOUT_MS / 60_000} minutes; the call may still have taken effect`);
         }
         throw toError(err, MAX_TOOL_ERROR_LENGTH);
+      } finally {
+        ended.abort();
       }
       const text = clean(resultText(result));
       if (result.isError) throw new McpServerError(text || "the tool failed without saying why");
@@ -98,6 +114,25 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
     },
     close: () => disconnect(client, transport),
   };
+}
+
+/**
+ * The signal of the tool call being made. The SDK stops waiting for a cancelled
+ * request but doesn't abort sending it, so the signal is handed to `fetch` this way.
+ */
+const requestSignal = new AsyncLocalStorage<AbortSignal>();
+
+/** A `fetch` that stops along with the tool call it is for. Telling the server that a call is cancelled still goes through. */
+function cancellableFetch(send: Fetch): Fetch {
+  return (url, init) => {
+    const signal = requestSignal.getStore();
+    if (!signal || isCancellation(init?.body)) return send(url, init);
+    return send(url, { ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal });
+  };
+}
+
+function isCancellation(body: RequestInit["body"]): boolean {
+  return typeof body === "string" && (JSON.parse(body) as { method?: string }).method === "notifications/cancelled";
 }
 
 async function connectAndList(client: Client, transport: StreamableHTTPClientTransport): Promise<Tool[]> {
@@ -142,15 +177,17 @@ async function disconnect(client: Client, transport: StreamableHTTPClientTranspo
   await client.close().catch(() => {});
 }
 
-/** A `fetch` that sends an OAuth access token, and retries once with a fresh one when the server answers 401. */
-function oauthFetch(auth: Extract<McpServerAuth, { type: "oauth" }>, sentTokens: Set<string>): (url: string | URL, init?: RequestInit) => Promise<Response> {
+/** A `fetch` that sends an OAuth access token, and retries once with a fresh one when the server answers 401. Nothing is sent once its signal has aborted. */
+function oauthFetch(auth: Extract<McpServerAuth, { type: "oauth" }>, sentTokens: Set<string>): Fetch {
   const provider = oauthProviderFor(auth.credentials);
   const send = async (url: string | URL, init?: RequestInit) => {
     const token = await provider.getToken();
+    // Fetching the token can take a while, and isn't aborted itself as other calls may share it.
+    init?.signal?.throwIfAborted();
     sentTokens.add(token);
     const headers = new Headers(init?.headers);
     headers.set("Authorization", `Bearer ${token}`);
-    return { token, response: await fetch(url, { ...init, headers }) };
+    return { token, response: await patientFetch(url, { ...init, headers }) };
   };
   return async (url, init) => {
     const { token, response } = await send(url, init);

@@ -9,7 +9,7 @@ import {
   type AlertTriggerRow,
   type DelegationRow,
 } from "../db/schema.js";
-import type { AgentDelegationOutcome, DelegationOutcome, DelegationOutcomeStats } from "@hermano/shared";
+import type { AgentDelegationOutcome, DelegationOutcome, DelegationOutcomeStats, DelegationState } from "@hermano/shared";
 import { matchRule } from "../rules/matcher.js";
 import { resolveTarget } from "./target.js";
 
@@ -391,13 +391,14 @@ export function recordAgentReport(db: DbClient, token: string, report: OutcomeRe
  * dispatch worker's own poll-loop resolving the task first (e.g. it finishes
  * right as the operator clicks Cancel) is handled safely: zero rows matched
  * means there's nothing left to cancel, surfaced as NoCancellableDelegationError
- * rather than silently succeeding or crashing.
+ * rather than silently succeeding or crashing. `states` is given for a
+ * delegation that can also be cancelled before it runs.
  */
-export function cancelRunningDelegation(db: DbClient, alertId: number, summary: string): DelegationRow {
+export function cancelRunningDelegation(db: DbClient, alertId: number, summary: string, states: DelegationState[] = [...LIVE_STATES]): DelegationRow {
   const rows = db
     .update(delegations)
     .set({ state: "finished", ...unlessReported("cancelled", summary), completedAt: new Date() })
-    .where(and(eq(delegations.alertId, alertId), inArray(delegations.state, LIVE_STATES)))
+    .where(and(eq(delegations.alertId, alertId), inArray(delegations.state, states)))
     .returning()
     .all();
   const row = rows[0];

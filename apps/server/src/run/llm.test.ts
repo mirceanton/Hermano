@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FakeLlm, type ScriptedTurn } from "./fake-llm.js";
+import { withImpatientFetch } from "../lib/patient-fetch.test-helpers.js";
 import { LlmClient, LlmError } from "./llm.js";
 
 const running: FakeLlm[] = [];
@@ -8,7 +9,7 @@ afterEach(async () => {
   await Promise.all(running.splice(0).map((llm) => llm.stop()));
 });
 
-async function complete(turn: ScriptedTurn, { apiKey, redact = (text: string) => text }: { apiKey?: string; redact?: (text: string) => string } = {}) {
+async function complete(turn: ScriptedTurn | (() => Promise<ScriptedTurn>), { apiKey, redact = (text: string) => text }: { apiKey?: string; redact?: (text: string) => string } = {}) {
   const llm = await new FakeLlm([turn]).start();
   running.push(llm);
   const client = new LlmClient({ name: "gateway", baseUrl: llm.baseUrl, apiKey }, redact);
@@ -55,6 +56,55 @@ describe("LlmClient", () => {
       ["secret__tool", '{"a":"***"}'],
       ["***__other", "{}"],
     ]);
+  });
+
+  it("redacts the strings inside arguments, whatever they are escaped as, and flags calls it changed", async () => {
+    const { result } = await complete(
+      {
+        calls: [
+          { name: "a", args: '{ "id": 12345678901234567890, "tail": 100 }' },
+          { name: "b", args: { nested: [{ token: 'p"1\\x' }] } },
+          { name: "c", args: { 'p"1\\x': 1 } },
+          { name: "d", args: 'not JSON: p"1\\x' },
+        ],
+      },
+      { redact: (text) => text.replaceAll('p"1\\x', "***") },
+    );
+    const { toolCalls, message } = result as Exclude<typeof result, LlmError>;
+    expect(toolCalls.map((call) => [call.arguments, call.argumentsRedacted])).toEqual([
+      ['{ "id": 12345678901234567890, "tail": 100 }', false],
+      ['{"nested":[{"token":"***"}]}', true],
+      ['{"***":1}', true],
+      ["not JSON: ***", true],
+    ]);
+    expect(JSON.stringify(message)).not.toMatch(/p\\*"1/);
+  });
+
+  it("tolerates arguments sent as an object and empty entries among the tool calls", async () => {
+    const tool_calls = [null, { id: "x", type: "function", function: { name: "a", arguments: { ns: "default" } } }, { id: "y", function: null }, { id: "z", function: { name: "b", arguments: null } }];
+    const { result } = await complete({ extra: { tool_calls } });
+    const { toolCalls, message } = result as Exclude<typeof result, LlmError>;
+    expect(toolCalls).toMatchObject([
+      { callId: "x", name: "a", arguments: '{"ns":"default"}' },
+      { callId: "z", name: "b", arguments: "" },
+    ]);
+    expect(message.tool_calls).toEqual([
+      { id: "x", type: "function", function: { name: "a", arguments: '{"ns":"default"}' } },
+      { id: "z", type: "function", function: { name: "b", arguments: "{}" } },
+    ]);
+  });
+
+  it("isn't subject to fetch's own timeouts", async () => {
+    const slow = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return { content: "slow" };
+    };
+    await withImpatientFetch(async () => expect((await complete(slow)).result).toMatchObject({ text: "slow" }));
+  });
+
+  it("lets the SDK's own timeout never come before a dispatch timeout", () => {
+    const client = new LlmClient({ name: "g", baseUrl: "http://g.test", apiKey: undefined }, (text) => text);
+    expect(client.timeoutMs).toBe(2 ** 31 - 1);
   });
 
   it.each([

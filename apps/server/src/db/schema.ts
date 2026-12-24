@@ -290,6 +290,8 @@ export const agentRunToolCalls = sqliteTable(
     // The tool name and arguments (JSON, not necessarily valid) as the model gave them.
     name: text("name").notNull(),
     arguments: text("arguments").notNull(),
+    // Whether a secret was removed from the arguments. They no longer say what the model asked for then, so the call must not be executed.
+    argumentsRedacted: integer("arguments_redacted", { mode: "boolean" }).notNull().default(false),
     // "started" is saved before the call is sent to its MCP server, so a call that may have run is never taken for one that hasn't.
     state: text("state", { enum: ["pending", "started", "done"] })
       .notNull()
