@@ -1,6 +1,6 @@
-import type { HitlDecision, HitlQuestion, HitlRequestPart, HitlTool } from "@hermano/shared"
+import { escapeDeceptiveProse, type HitlDecision, type HitlQuestion, type HitlRequestPart, type HitlTool } from "@hermano/shared"
 import { Check, X } from "lucide-react"
-import { useState, type ReactNode } from "react"
+import { useId, useState, type ReactNode } from "react"
 import { SignInLink, ToolCallSummary } from "@/components/hitl-request"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -77,8 +77,9 @@ function ApprovalForm({ tools, onSubmit, pending }: { tools: HitlTool[]; onSubmi
 }
 
 function QuestionField({ question, picks, onChange, disabled }: { question: HitlQuestion; picks: string[]; onChange: (picks: string[]) => void; disabled: boolean }) {
+  const name = useId()
   if (question.choices.length === 0) {
-    return <Input aria-label={question.question} value={picks[0] ?? ""} disabled={disabled} onChange={(e) => onChange(e.target.value.trim() ? [e.target.value] : [])} />
+    return <Input aria-label={escapeDeceptiveProse(question.question)} value={picks[0] ?? ""} disabled={disabled} onChange={(e) => onChange(e.target.value.trim() ? [e.target.value] : [])} />
   }
   return (
     <div className="flex flex-col gap-1">
@@ -88,12 +89,12 @@ function QuestionField({ question, picks, onChange, disabled }: { question: Hitl
           <label key={choice} className="flex items-center gap-2 text-sm">
             <input
               type={question.multiple ? "checkbox" : "radio"}
-              name={question.question}
+              name={name}
               checked={checked}
               disabled={disabled}
               onChange={() => onChange(question.multiple ? (checked ? picks.filter((p) => p !== choice) : [...picks, choice]) : [choice])}
             />
-            {choice}
+            <span className="min-w-0 break-words whitespace-pre-wrap">{escapeDeceptiveProse(choice)}</span>
           </label>
         )
       })}
@@ -101,7 +102,7 @@ function QuestionField({ question, picks, onChange, disabled }: { question: Hitl
   )
 }
 
-function QuestionForm({ questions, onSubmit, pending }: { questions: HitlQuestion[]; onSubmit: (decision: HitlDecision) => void; pending: boolean }) {
+function QuestionForm({ id, questions, onSubmit, pending }: { id: string; questions: HitlQuestion[]; onSubmit: (decision: HitlDecision) => void; pending: boolean }) {
   const [answers, setAnswers] = useState<string[][]>(() => questions.map(() => []))
   const complete = answers.every((picks) => picks.length > 0)
 
@@ -109,7 +110,7 @@ function QuestionForm({ questions, onSubmit, pending }: { questions: HitlQuestio
     <>
       {questions.map((question, i) => (
         <div key={i} className="flex flex-col gap-2 rounded-lg border p-3">
-          <div className="text-sm font-medium">{question.question}</div>
+          <div className="text-sm font-medium break-words whitespace-pre-wrap">{escapeDeceptiveProse(question.question)}</div>
           <QuestionField
             question={question}
             picks={answers[i]!}
@@ -118,7 +119,7 @@ function QuestionForm({ questions, onSubmit, pending }: { questions: HitlQuestio
           />
         </div>
       ))}
-      <SubmitButton disabled={!complete || pending} onClick={() => onSubmit({ type: "ask_user", answers })}>
+      <SubmitButton disabled={!complete || pending} onClick={() => onSubmit({ type: "ask_user", id, answers })}>
         {complete ? "Send answers" : "Answer every question to send"}
       </SubmitButton>
     </>
@@ -145,9 +146,9 @@ export function HitlRequestForm({ delegationId, request }: { delegationId: numbe
 
   return (
     <div className={cn("mt-6 flex flex-col gap-3 rounded-xl border border-primary/50 p-3")}>
-      <div className="text-sm font-medium">The agent is waiting for your decision</div>
+      <div className="text-sm font-medium">The agent is waiting for your {request.type === "question_request" ? "answer" : "decision"}</div>
       {request.type === "approval_request" && <ApprovalForm tools={request.tools} onSubmit={send} pending={submit.isPending} />}
-      {request.type === "question_request" && <QuestionForm questions={request.questions} onSubmit={send} pending={submit.isPending} />}
+      {request.type === "question_request" && <QuestionForm id={request.id} questions={request.questions} onSubmit={send} pending={submit.isPending} />}
       {request.type === "sign_in_request" && (
         <>
           <SignInLink signIn={request} />

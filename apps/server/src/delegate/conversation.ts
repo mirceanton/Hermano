@@ -3,7 +3,9 @@ import type { ConversationEntry, DelegationConversation, HitlRequestPart } from 
 import type { A2aHistoryMessage } from "../a2a/client.js";
 import type { DbClient } from "../db/client.js";
 import { toDelegation } from "../alerts/queries.js";
-import { alerts, delegationEntries, delegations, type DelegationEntryRow, type NewDelegationEntryRow } from "../db/schema.js";
+import { alerts, delegationEntries, delegations, type DelegationEntryRow, type DelegationRow, type NewDelegationEntryRow } from "../db/schema.js";
+import { callsAwaitingInput, toRequests } from "../run/requests.js";
+import { usesProfile } from "./target.js";
 
 /** What a caller supplies for an entry; the rest is filled in on storage. */
 export type NewConversationEntry = Pick<NewDelegationEntryRow, "key" | "kind" | "role" | "parts"> & { author?: string | null };
@@ -72,6 +74,14 @@ export function getPendingToolApproval(db: DbClient, delegationId: number): Extr
   return request.tools.some((tool) => tool.signIn) ? null : request;
 }
 
+/** What a person can answer right now, each on its own. */
+function requestsToAnswer(db: DbClient, delegation: DelegationRow): HitlRequestPart[] {
+  if (delegation.state !== "awaiting_input") return [];
+  if (usesProfile(delegation)) return toRequests(callsAwaitingInput(db, delegation.id));
+  const request = getPendingRequest(db, delegation.id);
+  return request ? [request] : [];
+}
+
 function toConversationEntry(row: DelegationEntryRow): ConversationEntry {
   return { id: row.id, kind: row.kind, role: row.role, author: row.author, parts: row.parts, at: row.at.getTime() };
 }
@@ -95,5 +105,6 @@ export function getDelegationConversation(db: DbClient, delegationId: number): D
     alertName: row.alert.alertName,
     fingerprint: row.alert.fingerprint,
     entries: getConversation(db, delegationId),
+    pendingRequests: requestsToAnswer(db, row.delegation),
   };
 }
