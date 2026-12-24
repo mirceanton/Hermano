@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { TaskNotFoundError } from "@a2a-js/sdk/errors";
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { A2aClient, isTerminalState, type A2aClientLike, type A2aTaskSnapshot } from "../a2a/client.js";
 import { buildHitlResponse } from "../a2a/hitl.js";
 import { withReportFooter } from "../a2a/message.js";
@@ -11,11 +11,13 @@ import type { DbClient } from "../db/client.js";
 import { alerts, delegations, type AgentRow, type AlertRow, type DelegationRow } from "../db/schema.js";
 import { getAgent } from "../agents/queries.js";
 import { getRule } from "../rules/queries.js";
-import { notifyAwaitingInput, notifyDelegationOutcome } from "../pushover/notify.js";
+import { notifyAwaitingInput, notifyDelegationOutcome, type OutcomeDetails } from "../pushover/notify.js";
 import { effectiveDispatchConfig, effectivePublicUrl } from "../settings/effective.js";
 import { getSettingsRow } from "../settings/queries.js";
+import { runDelegation, stopRun } from "./builtin.js";
 import { getPendingRequest, getPendingToolApproval, recordHumanReply, storeTaskHistory } from "./conversation.js";
 import { outcomeOfTask, pollTask, PollTimeoutError } from "./poll.js";
+import { usesProfile } from "./target.js";
 import {
   cancelAwaitingDelegation,
   cancelRunningDelegation,
@@ -37,6 +39,7 @@ import {
   recordDelegationOutcome,
   ReplyDeliveryError,
   sweepStaleDelegations,
+  type DelegationTimeouts,
 } from "./queries.js";
 
 /** Bounds how long the agent has to accept a message and hand back a task; an agent that blocks past this doesn't support non-blocking send. */
@@ -75,7 +78,7 @@ export interface DispatchOptions {
   /** The dashboard's externally-reachable origin, for the `dashboardUrl` template variable. */
   publicUrl?: string;
   /** Called once a terminal outcome is actually persisted (i.e. recordDelegationOutcome matched a row) — e.g. to fire a Pushover notification. Never awaited; errors are the caller's responsibility. */
-  onOutcome?: (alert: AlertRow, outcome: DelegationOutcome, summary: string) => void;
+  onOutcome?: (alert: AlertRow, outcome: DelegationOutcome, summary: string, details?: OutcomeDetails) => void;
   /** Called when the agent's task asks for input and the delegation moves to `awaiting_input`, with the agent's question — e.g. to fire a Pushover notification. Never awaited. */
   onAwaitingInput?: (alert: AlertRow, delegationId: number, question: string) => void;
 }
@@ -140,8 +143,8 @@ function effectiveDispatchOptions(db: DbClient, config: Config): DispatchOptions
     awaitingInputTimeoutMs: dispatchConfig.awaitingInputTimeoutMs,
     pollIntervalMs: dispatchConfig.pollIntervalMs,
     publicUrl: effectivePublicUrl(config, getSettingsRow(db)),
-    onOutcome: (alert, outcome, summary) => {
-      void notifyDelegationOutcome(db, config, alert, outcome, summary).catch((err) => {
+    onOutcome: (alert, outcome, summary, details) => {
+      void notifyDelegationOutcome(db, config, alert, outcome, summary, details).catch((err) => {
         console.error(`pushover: notifying delegation outcome failed for ${alert.fingerprint}`, err);
       });
     },
@@ -159,7 +162,8 @@ function effectiveDispatchOptions(db: DbClient, config: Config): DispatchOptions
  * Settings page — see settings/effective.ts) fresh for this dispatch,
  * builds an A2aClient for each alert's own agent (clientForDelegation —
  * different alerts in one webhook batch can go to different agents), and
- * hands off to dispatch() above. Keeping dispatch() itself taking an
+ * hands off to dispatch() above. A delegation to a profile goes to the
+ * built-in agent loop instead (see builtin.ts). Keeping dispatch() itself taking an
  * injectable client is what keeps it directly unit-testable with a fake
  * client, unrelated to this settings-resolution concern.
  */
@@ -168,6 +172,12 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
 
   for (const alert of alertsToDispatch) {
     const delegation = getLatestDelegation(db, alert.id);
+    if (delegation && usesProfile(delegation)) {
+      void dispatchToProfile(db, config, alert, delegation, opts).catch((err) => {
+        console.error(`delegate: unexpected error running alert ${alert.fingerprint}`, err);
+      });
+      continue;
+    }
     const client = clientForDelegation(db, delegation);
     if (!client) {
       const reason = noAgentReason(delegation);
@@ -176,6 +186,11 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
     }
     dispatch(db, client, [alert], opts);
   }
+}
+
+async function dispatchToProfile(db: DbClient, config: Config, alert: AlertRow, delegation: DelegationRow, opts: DispatchOptions): Promise<void> {
+  const prompt = renderDelegationBody(db, alert, delegation, opts.publicUrl ?? "");
+  await runDelegation(db, config.profiles, alert, delegation, { prompt, timeouts: globalTimeouts(opts), onOutcome: opts.onOutcome });
 }
 
 /**
@@ -214,10 +229,18 @@ export async function cancelDelegation(db: DbClient, client: A2aClientLike | nul
  * (the one it recorded, not whatever the default is today: a cancel sent to the
  * wrong agent would silently leave the real task going), and hands off to
  * cancelDelegation() above (kept separately injectable-client for direct
- * unit testing with a fake client).
+ * unit testing with a fake client). A delegation to a profile has no agent to
+ * tell: its run is stopped instead, with whatever request it has in flight,
+ * even if it is still connecting to its MCP servers.
  */
-export function cancelDelegationWithEffectiveConfig(db: DbClient, alertId: number): Promise<void> {
-  const client = clientForDelegation(db, getLatestDelegation(db, alertId));
+export async function cancelDelegationWithEffectiveConfig(db: DbClient, alertId: number): Promise<void> {
+  const delegation = getLatestDelegation(db, alertId);
+  if (delegation && usesProfile(delegation)) {
+    cancelRunningDelegation(db, alertId, "cancelled by user", ["pending", "running", "awaiting_input"]);
+    stopRun(delegation.id);
+    return;
+  }
+  const client = clientForDelegation(db, delegation);
   return cancelDelegation(db, client, alertId);
 }
 
@@ -231,6 +254,11 @@ function renderDelegationBody(db: DbClient, alert: AlertRow, delegation: Delegat
     publicUrl,
   });
   return renderMessageTemplate(template, vars);
+}
+
+/** The timeouts that apply to a delegation whose rule doesn't override them. */
+function globalTimeouts(opts: DispatchOptions): DelegationTimeouts {
+  return { dispatchTimeoutMs: opts.dispatchTimeoutMs, awaitingInputTimeoutMs: opts.awaitingInputTimeoutMs ?? DEFAULT_AWAITING_INPUT_TIMEOUT_MS };
 }
 
 /** What a tracker needs to follow one delegation's task: how its snapshots are recorded and when to give up on it. */
@@ -257,10 +285,7 @@ function isInterrupted(state: A2aTaskSnapshot["state"]): boolean {
  */
 function trackingFor(db: DbClient, client: A2aClientLike, delegation: DelegationRow | null, alert: AlertRow, opts: DispatchOptions): Tracking {
   // The global timeouts; delegationDeadline lets the delegation's own (its rule's overrides) win.
-  const timeouts = {
-    dispatchTimeoutMs: opts.dispatchTimeoutMs,
-    awaitingInputTimeoutMs: opts.awaitingInputTimeoutMs ?? DEFAULT_AWAITING_INPUT_TIMEOUT_MS,
-  };
+  const timeouts = globalTimeouts(opts);
   const startedAt = Date.now();
   const current = () => (delegation ? getDelegation(db, delegation.id) : null);
   // The question that last moved the delegation to awaiting_input: an agent that still
@@ -381,7 +406,8 @@ async function trackTask(
  * agent it was sent to, with its original deadline (dispatch time + dispatch
  * timeout + time spent waiting, or when it started waiting + the awaiting-input
  * timeout; not restarted). One whose agent has since been deleted is failed with that
- * reason; a task the agent no longer knows fails too. Delegations without a
+ * reason; a task the agent no longer knows fails too. A run of the built-in
+ * agent can't be resumed yet, so it is failed as well. Other delegations without a
  * task ID (still pending) are left to the sweeper. Like dispatch(), it
  * returns immediately and the trackers run on their own.
  */
@@ -391,11 +417,17 @@ export function resumeRunningDelegations(db: DbClient, config: Config): void {
     .select({ delegation: delegations, alert: alerts })
     .from(delegations)
     .innerJoin(alerts, eq(delegations.alertId, alerts.id))
-    .where(and(inArray(delegations.state, ["running", "awaiting_input"]), isNotNull(delegations.runId)))
+    .where(inArray(delegations.state, ["running", "awaiting_input"]))
     .all();
 
   for (const { delegation, alert } of rows) {
-    const taskId = delegation.runId!;
+    if (usesProfile(delegation)) {
+      const summary = "the run was interrupted by a restart of Hermano";
+      if (recordDelegationOutcome(db, alert.id, "failed", summary, delegation.id)) opts.onOutcome?.(alert, "failed", summary);
+      continue;
+    }
+    if (!delegation.runId) continue;
+    const taskId = delegation.runId;
     const client = clientForDelegation(db, delegation);
     if (!client) {
       recordOrWarn(db, alert, delegation.id, taskId, "failed", `${noAgentReason(delegation)}, so its task can't be tracked after the restart`, opts.onOutcome);
@@ -604,6 +636,7 @@ async function afterSweep(db: DbClient, config: Config, row: DelegationRow, opts
     const onOutcome = opts.onOutcome ?? effectiveDispatchOptions(db, config).onOutcome;
     onOutcome?.(alert, row.outcome, row.summary ?? "");
   }
+  if (usesProfile(row)) stopRun(row.id);
   if (row.runId) {
     const client = opts.clientFor ? opts.clientFor(row) : clientForDelegation(db, row);
     if (client) await cancelTaskBestEffort(client, row.runId);

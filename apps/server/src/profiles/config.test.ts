@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../config.js";
 import { parseProfilesConfig } from "./config.js";
 
@@ -189,6 +189,48 @@ describe("parseProfilesConfig", () => {
     const headers = parseProfilesConfig(server('headers: { Authorization: "Bearer inline-secret", X-Auth: "${AUTH}" }'), { AUTH: "Token env-secret" });
     expect(headers.redact("bad tokens inline-secret and env-secret")).toBe("bad tokens [redacted] and ${AUTH}");
     expect(config.redact("nothing here")).toBe("nothing here");
+    // A model name is no secret, and could be an ordinary word in a tool's output.
+    const model = parseProfilesConfig('llms: { a: { baseUrl: "http://a.test" } }\nprofiles: { p: { default: true, llm: a, model: "${MODEL}", systemPrompt: p } }', { MODEL: "large" });
+    expect(model.redact("a large file")).toBe("a large file");
+  });
+
+  it("only treats what may be a credential as a secret", () => {
+    const { redact } = parseProfilesConfig(
+      `
+llms: { a: { baseUrl: "\${LLM_URL}", apiKey: llm-key } }
+mcpServers:
+  loki: { url: "http://\${HOST}/mcp", headers: { X-Scope-OrgID: "\${TENANT}", X-Shard: "1", X-Team: homelab, X-Custom: a81fk20dk3js9, X-Session-Token: tok } }
+  idp: { url: "http://b.test/\${PATH_KEY}/\${REGION}/mcp", oauth: { tokenUrl: "http://\${HOST}/token", clientId: "\${CLIENT}", clientSecret: s3, scope: "\${SCOPE}" } }
+  whole: { url: "\${WHOLE_URL}" }
+`,
+      { LLM_URL: "http://gateway:4000/v1", HOST: "k8s:8080", TENANT: "production", PATH_KEY: "abc", REGION: "west", CLIENT: "hermano", SCOPE: "mcp", WHOLE_URL: "http://hooks.test/services/T0ab12cd34" },
+    );
+    const ordinary = "http://gateway:4000/v1 v1 k8s:8080 production 1 100 homelab west hermano mcp http://hooks.test/services";
+    expect(redact(ordinary)).toBe(ordinary);
+    expect(redact("a81fk20dk3js9, tok, s3, abc, T0ab12cd34")).toBe("[redacted], [redacted], [redacted], ${PATH_KEY}, ${WHOLE_URL}");
+  });
+
+  it("redacts a variable that a URL's query says is a credential, however short", () => {
+    const redactorOf = (url: string, env: Record<string, string>) => parseProfilesConfig(`mcpServers: { a: { url: "${url}" } }`, env).redact;
+    expect(redactorOf("http://a.test/mcp?token=${X}", { X: "abc" })("abc")).toBe("${X}");
+    expect(redactorOf("${X}", { X: "http://a.test/mcp?mode=fast&api_key=abc" })("abc fast mcp")).toBe("${X} fast mcp");
+  });
+
+  it("redacts a secret that is escaped inside JSON", () => {
+    const { redact } = parseProfilesConfig(server("bearerToken: ${T}"), { T: 'p"1\\x' });
+    expect(redact(JSON.stringify({ text: 'token p"1\\x' }))).toBe('{"text":"token ${T}"}');
+  });
+
+  it("doesn't let the YAML parser warn about a value, which quotes it", () => {
+    const emitWarning = vi.spyOn(process, "emitWarning").mockImplementation(() => {});
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(() => parseProfilesConfig("mcpServers:\n  k8s:\n    url: http://k8s/mcp\n    bearerToken: {{hunter2}}", {})).toThrow();
+      expect(emitWarning).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
 

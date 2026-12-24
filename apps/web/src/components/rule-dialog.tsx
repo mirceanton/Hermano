@@ -5,7 +5,7 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { TemplateEditor } from "@/components/template-editor"
-import { useCreateRule, useAgents, useSettings, useUpdateRule } from "@/lib/queries"
+import { useCreateRule, useAgents, useProfiles, useSettings, useUpdateRule } from "@/lib/queries"
 
 /** An empty field means "use the global timeout" (null); anything but a positive whole number is NaN. */
 function parseTimeout(value: string): number | null {
@@ -14,11 +14,18 @@ function parseTimeout(value: string): number | null {
   return Number.isInteger(ms) && ms > 0 ? ms : Number.NaN
 }
 
+/** Reads the value of the "Handled by" field; an empty one means the default. */
+function parseHandler(value: string): { agentId: number | null; profile: string | null } {
+  if (value.startsWith("profile:")) return { agentId: null, profile: value.slice("profile:".length) }
+  if (value.startsWith("agent:")) return { agentId: Number(value.slice("agent:".length)), profile: null }
+  return { agentId: null, profile: null }
+}
+
 interface RuleDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   /** Present when editing an existing rule; absent for create (optionally pre-filled via initial). */
-  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null }
+  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null }
   initial?: { name?: string; matchers?: LabelMap }
 }
 
@@ -32,8 +39,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
   const [name, setName] = useState(rule?.name ?? initial?.name ?? "")
   const [matchers, setMatchers] = useState<LabelMap>(rule?.matchers ?? initial?.matchers ?? {})
   const [enabled, setEnabled] = useState(rule?.enabled ?? true)
-  // null = the default agent endpoint (Settings → Agent).
-  const [agentId, setAgentId] = useState<number | null>(rule?.agentId ?? null)
+  const [handler, setHandler] = useState(rule?.profile != null ? `profile:${rule.profile}` : rule?.agentId != null ? `agent:${rule.agentId}` : "")
   // Empty = use the default template (Settings → Message template).
   const [messageTemplate, setMessageTemplate] = useState(rule?.messageTemplate ?? "")
   const [yolo, setYolo] = useState(rule?.yolo ?? false)
@@ -44,7 +50,12 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
 
   const { data: agents } = useAgents()
   const { data: settings } = useSettings()
+  const { data: profilesResponse } = useProfiles()
+  const profiles = profilesResponse?.profiles ?? []
   const defaultAgent = agents?.find((agent) => agent.isDefault)
+  const defaultProfile = profiles.find((profile) => profile.isDefault)
+  // A rule can name a profile that has since been removed from the config file.
+  const missingProfile = profilesResponse && rule?.profile != null && !profiles.some((profile) => profile.name === rule.profile) ? rule.profile : null
   const createRule = useCreateRule()
   const updateRule = useUpdateRule()
   const pending = createRule.isPending || updateRule.isPending
@@ -69,10 +80,11 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
       return
     }
 
+    const { agentId, profile } = parseHandler(handler)
     const promise = isEdit
-      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts },
+      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, agentId, profile, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts },
         })
-      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, agentId, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts })
+      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, agentId, profile, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts })
 
     promise
       .then(() => onOpenChange(false))
@@ -85,7 +97,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
         <DialogHeader>
           <DialogTitle>{isEdit ? "Edit rule" : "Add rule"}</DialogTitle>
           <DialogDescription>
-            Alerts whose labels match every matcher below get forwarded to the agent from now on — already-firing alerts
+            Alerts whose labels match every matcher below are handled by an agent from now on — already-firing alerts
             of that kind get delegated the next time Alertmanager re-notifies about them. If several rules match an alert,
             the one with the most matchers wins.
           </DialogDescription>
@@ -108,24 +120,40 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
             <MatcherBuilder value={matchers} onChange={setMatchers} />
           </div>
           <div className="flex flex-col gap-1.5">
-            <label htmlFor="rule-agent" className="text-sm font-medium">
-              Agent
+            <label htmlFor="rule-handler" className="text-sm font-medium">
+              Handled by
             </label>
             <select
-              id="rule-agent"
-              value={agentId ?? ""}
-              onChange={(e) => setAgentId(e.target.value === "" ? null : Number(e.target.value))}
+              id="rule-handler"
+              value={handler}
+              onChange={(e) => setHandler(e.target.value)}
               className="h-8 w-full rounded-lg border border-input bg-transparent px-2 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
             >
-              <option value="">{defaultAgent ? `Default agent (${defaultAgent.name})` : "Default agent (none configured)"}</option>
-              {(agents ?? []).map((agent) => (
-                <option key={agent.id} value={agent.id}>
-                  {agent.name}
-                </option>
-              ))}
+              <option value="">
+                {defaultProfile ? `Default profile (${defaultProfile.name})` : defaultAgent ? `Default agent (${defaultAgent.name})` : "Default (none configured)"}
+              </option>
+              {(profiles.length > 0 || missingProfile != null) && (
+                <optgroup label="Profiles">
+                  {missingProfile != null && <option value={`profile:${missingProfile}`}>{missingProfile} (not in the config file)</option>}
+                  {profiles.map((profile) => (
+                    <option key={profile.name} value={`profile:${profile.name}`}>
+                      {profile.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {agents && agents.length > 0 && (
+                <optgroup label="A2A agents">
+                  {agents.map((agent) => (
+                    <option key={agent.id} value={`agent:${agent.id}`}>
+                      {agent.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
             </select>
             <p className="text-xs text-muted-foreground">
-              Which agent handles alerts matching this rule; leave empty to use the default agent. Agents are managed under Settings.
+              Which profile (from the config file) or A2A agent (from Settings) handles alerts matching this rule.
             </p>
           </div>
           <div className="flex flex-col gap-1.5">

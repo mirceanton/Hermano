@@ -1,5 +1,4 @@
 import { and, count, desc, eq, isNull } from "drizzle-orm";
-import { resolveAgent } from "../agents/queries.js";
 import type { DbClient } from "../db/client.js";
 import {
   alertTriggers,
@@ -9,6 +8,7 @@ import {
   type AlertRow,
   type DelegationRow,
 } from "../db/schema.js";
+import { resolveTarget } from "../delegate/target.js";
 import { matchRule } from "../rules/matcher.js";
 import { isZeroTimestamp, type WebhookAlert, type WebhookPayload } from "./payload.js";
 
@@ -46,8 +46,9 @@ type IngestTx = Parameters<Parameters<DbClient["transaction"]>[0]>[0];
  * place. Dispatching newly-pending alerts to the agent, and pushing any
  * Pushover notifications, is deliberately not done here — see
  * IngestResult's newlyPending/newlyUnmanaged/resolvedUnmanaged/recurrences.
+ * `defaultProfile` names the config file's default profile, if any.
  */
-export function processWebhook(db: DbClient, payload: WebhookPayload): IngestResult {
+export function processWebhook(db: DbClient, payload: WebhookPayload, defaultProfile: string | null = null): IngestResult {
   const result: IngestResult = {
     created: 0,
     updated: 0,
@@ -67,7 +68,7 @@ export function processWebhook(db: DbClient, payload: WebhookPayload): IngestRes
 
     db.transaction((tx) => {
       if (wa.status === "firing") {
-        const { alert, created, newlyPending, newlyUnmanaged, recurrence } = applyFiring(tx, wa);
+        const { alert, created, newlyPending, newlyUnmanaged, recurrence } = applyFiring(tx, wa, defaultProfile);
         if (created) {
           result.created++;
         } else {
@@ -110,6 +111,7 @@ function getLatestDelegationTx(tx: IngestTx, alertId: number): DelegationRow | u
 function applyFiring(
   tx: IngestTx,
   wa: WebhookAlert,
+  defaultProfile: string | null,
 ): { alert: AlertRow; created: boolean; newlyPending: AlertRow | null; newlyUnmanaged: boolean; recurrence: boolean } {
   const now = new Date();
   const labels = wa.labels;
@@ -175,20 +177,20 @@ function applyFiring(
     const rule = matchRule(labels, enabledRules);
     if (rule) {
       matchedRule = true;
-      // The agent is frozen onto the delegation (by id for routing, by name
-      // for display) so a later edit to the rule, or to which agent is the
-      // default, can't change where an already-created delegation goes.
-      const agent = resolveAgent(tx, rule.agentId);
+      // The profile or agent is frozen onto the delegation (an agent by id for
+      // routing and by name for display) so a later edit to the rule, or to
+      // what is the default, can't change where an already-created delegation goes.
+      const target = resolveTarget(tx, rule, defaultProfile);
       tx.insert(delegations)
         .values({
           alertId: alert.id,
           triggerId: trigger.id,
           ruleId: rule.id,
-          agentId: agent?.id ?? null,
+          agentId: target.agentId,
           ruleSnapshot: {
             name: rule.name,
             matchers: rule.matchers,
-            ...(agent && { agent: agent.name }),
+            ...target.snapshot,
             ...(rule.yolo && { yolo: true }),
             ...(rule.dispatchTimeoutMs != null && { dispatchTimeoutMs: rule.dispatchTimeoutMs }),
             ...(rule.awaitingInputTimeoutMs != null && { awaitingInputTimeoutMs: rule.awaitingInputTimeoutMs }),

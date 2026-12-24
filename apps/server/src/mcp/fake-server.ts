@@ -3,12 +3,14 @@ import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Server as SdkServer } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 
 export interface FakeMcpServerOptions {
   tools?: Tool[];
   /** How many tools one tools/list page holds; all of them by default. */
   pageSize?: number;
+  /** Answers a tool call; an empty result by default. `signal` aborts when the client cancels the call. Throwing gives a protocol error. */
+  onCall?: (name: string, args: Record<string, unknown>, signal: AbortSignal) => CallToolResult | Promise<CallToolResult>;
   /** Requests this rejects get a 401 with `rejection` as the body. */
   accept?: (headers: IncomingHttpHeaders) => boolean;
   rejection?: (headers: IncomingHttpHeaders) => string;
@@ -18,9 +20,14 @@ export interface FakeMcpServerOptions {
   hang?: boolean;
 }
 
-/** A Streamable HTTP MCP server with sessions that lists the given tools and records the requests it got. */
+/** A Streamable HTTP MCP server with sessions that lists the given tools and records the requests and tool calls it got. */
 export class FakeMcpServer {
   readonly requests: { method: string; headers: IncomingHttpHeaders }[] = [];
+  /** The methods of the JSON-RPC messages it got, in order. */
+  readonly messages: string[] = [];
+  /** Requests the client gave up on before they were answered. */
+  dropped = 0;
+  readonly calls: { name: string; args: Record<string, unknown> }[] = [];
   /** Sessions started and not terminated by the client since. */
   readonly sessions = new Map<string, StreamableHTTPServerTransport>();
   private server: Server | undefined;
@@ -31,6 +38,9 @@ export class FakeMcpServer {
   async start(): Promise<this> {
     this.server = createServer(async (req, res) => {
       this.requests.push({ method: req.method ?? "", headers: req.headers });
+      res.on("close", () => {
+        if (!res.writableEnded) this.dropped++;
+      });
       if (this.options.hang) return;
       const location = this.options.redirect?.(req.url ?? "", req.method ?? "");
       if (location) {
@@ -60,7 +70,7 @@ export class FakeMcpServer {
       onsessioninitialized: (id) => void this.sessions.set(id, transport),
       onsessionclosed: (id) => void this.sessions.delete(id),
     });
-    const { tools, pageSize } = this.options;
+    const { tools, pageSize, onCall } = this.options;
     const server = new SdkServer({ name: "fake", version: "1.0.0" }, { capabilities: tools ? { tools: {} } : {} });
     if (tools) {
       server.setRequestHandler(ListToolsRequestSchema, (request) => {
@@ -68,8 +78,18 @@ export class FakeMcpServer {
         const end = start + (pageSize ?? tools.length);
         return { tools: tools.slice(start, end), ...(end < tools.length && { nextCursor: String(end) }) };
       });
+      server.setRequestHandler(CallToolRequestSchema, async (request, { signal }) => {
+        const { name, arguments: args = {} } = request.params;
+        this.calls.push({ name, args });
+        return (await onCall?.(name, args, signal)) ?? { content: [] };
+      });
     }
     await server.connect(transport);
+    const { onmessage } = transport;
+    transport.onmessage = (message, extra) => {
+      if ("method" in message) this.messages.push(message.method);
+      onmessage?.(message, extra);
+    };
     return transport;
   }
 }

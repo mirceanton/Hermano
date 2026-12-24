@@ -5,7 +5,9 @@ import { loadConfig, type Config } from "./config.js";
 import { createDbClient } from "./db/client.js";
 import { runMigrations } from "./db/migrate.js";
 import { resumeRunningDelegations, startSweeper } from "./delegate/delegate.js";
+import { defaultProfileName } from "./profiles/config.js";
 import { startReconciler } from "./reconcile/reconcile.js";
+import { rulesWithMissingProfileWarning } from "./rules/queries.js";
 import { effectiveOidcConfig } from "./settings/effective.js";
 import { ensureSessionSecret, getSettingsRow } from "./settings/queries.js";
 
@@ -52,8 +54,10 @@ async function main(): Promise<void> {
       ? `config file loaded: ${config.profiles.profiles.size} profile(s), ${config.profiles.mcpServers.size} MCP server(s), ${config.profiles.llms.size} LLM connection(s)`
       : "no config file (HERMANO_CONFIG_FILE unset) — no profiles are defined",
   );
-  const agentWarning = rulesWithoutAgentWarning(db);
+  const agentWarning = rulesWithoutAgentWarning(db, defaultProfileName(config.profiles));
   if (agentWarning) app.log.warn(agentWarning);
+  const profileWarning = rulesWithMissingProfileWarning(db, new Set(config.profiles?.profiles.keys()));
+  if (profileWarning) app.log.warn(profileWarning);
   app.log.info(
     config.alertmanager.baseUrl !== ""
       ? `Alertmanager reconciliation enabled (${config.alertmanager.baseUrl}, every ${config.alertmanager.reconcileIntervalMs}ms)`
