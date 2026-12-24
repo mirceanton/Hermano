@@ -1,5 +1,6 @@
 import cookie from "@fastify/cookie";
 import Fastify, { type FastifyInstance } from "fastify";
+import { registerCrossSiteGuard } from "../auth/cross-site.js";
 import { registerAuthGuard } from "../auth/guard.js";
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
@@ -26,6 +27,7 @@ export function buildApp(db: DbClient, config: Config): FastifyInstance {
   app.register(cookie, { secret: config.sessionSecret ?? undefined });
 
   registerHealthRoute(app);
+  registerCrossSiteGuard(app, db, config);
   registerAuthGuard(app, db, config);
   registerAuthRoutes(app, db, config);
   registerWebhookRoute(app, db, config);
@@ -42,7 +44,7 @@ export function buildApp(db: DbClient, config: Config): FastifyInstance {
   app.all("/api/*", async (_request, reply) => reply.code(404).send({ error: "not found" }));
 
   if (config.staticWebDir) {
-    registerStaticSpa(app, config.staticWebDir);
+    registerStaticSpa(app, config.staticWebDir, config.frameAncestors);
   }
 
   return app;
