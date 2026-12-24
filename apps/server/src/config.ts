@@ -28,6 +28,10 @@ const envSchema = z.object({
   HERMANO_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
   // How long a delegation may wait for a human reply before its task is cancelled.
   HERMANO_AWAITING_INPUT_TIMEOUT_MS: z.coerce.number().int().positive().default(24 * 60 * 60_000),
+  // When a run of the built-in agent is stopped as limit_exceeded: after this
+  // many model responses, or input and output tokens over all of them.
+  HERMANO_MAX_TURNS: z.coerce.number().int().positive().default(50),
+  HERMANO_MAX_TOKENS: z.coerce.number().int().positive().default(1_000_000),
   HERMANO_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(3_000),
   // Alertmanager's own read API (not the webhook). Leave unset to disable
   // the reconciliation backstop entirely and rely solely on webhook
@@ -89,6 +93,14 @@ export interface DispatchConfig {
   pollIntervalMs: number;
 }
 
+/** Limits of the built-in agent's runs. */
+export interface RunLimits {
+  /** Model responses. */
+  maxTurns: number;
+  /** Input and output tokens over all turns. */
+  maxTokens: number;
+}
+
 export interface PushoverConfig {
   apiToken: string | undefined;
   userKey: string | undefined;
@@ -133,6 +145,8 @@ export type Config = {
   /** HERMANO_MCP_TOKEN: null when unset (the Settings-page value, if any, is then used instead). */
   mcpToken: string | null;
   dispatch: DispatchConfig;
+  /** The default limits; a rule can override them. */
+  limits: RunLimits;
   pushover: PushoverConfig;
   alertmanager: AlertmanagerConfig;
   logLevel: "fatal" | "error" | "warn" | "info" | "debug" | "trace";
@@ -254,6 +268,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,
       awaitingInputTimeoutMs: parsed.HERMANO_AWAITING_INPUT_TIMEOUT_MS,
       pollIntervalMs: parsed.HERMANO_POLL_INTERVAL_MS,
+    },
+    limits: {
+      maxTurns: parsed.HERMANO_MAX_TURNS,
+      maxTokens: parsed.HERMANO_MAX_TOKENS,
     },
     pushover: {
       apiToken: parsed.HERMANO_PUSHOVER_API_TOKEN,

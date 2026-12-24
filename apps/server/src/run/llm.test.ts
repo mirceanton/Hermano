@@ -37,6 +37,7 @@ describe("LlmClient", () => {
       text: "hello",
       reasoning: "thinking",
       toolCalls: [],
+      usage: { input: 10, output: 5 },
     });
   });
 
@@ -106,6 +107,19 @@ describe("LlmClient", () => {
       { id: "x", type: "function", function: { name: "a", arguments: '{"ns":"default"}' } },
       { id: "z", type: "function", function: { name: "b", arguments: "{}" } },
     ]);
+  });
+
+  it.each([
+    ["counts", { prompt_tokens: 100, completion_tokens: 0, total_tokens: 100 }, { input: 100, output: 0 }],
+    ["only one of them", { prompt_tokens: 100 }, { input: 100, output: null }],
+    ["nothing", null, { input: null, output: null }],
+    ["null counts", { prompt_tokens: null, completion_tokens: null }, { input: null, output: null }],
+    ["zeros, which stand for nothing", { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 }, { input: null, output: null }],
+    ["nonsense", { prompt_tokens: "100", completion_tokens: -5 }, { input: null, output: null }],
+    ["fractions and huge numbers", { prompt_tokens: 1.5, completion_tokens: 1e300 }, { input: null, output: null }],
+    ["something that isn't an object", "12 tokens", { input: null, output: null }],
+  ])("reads the usage when the gateway reports %s", async (_, usage, expected) => {
+    expect((await complete({ content: "hi", usage })).result).toMatchObject({ usage: expected });
   });
 
   it("isn't subject to fetch's own timeouts", async () => {

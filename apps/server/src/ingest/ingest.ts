@@ -194,6 +194,8 @@ function applyFiring(
             ...(rule.yolo && { yolo: true }),
             ...(rule.dispatchTimeoutMs != null && { dispatchTimeoutMs: rule.dispatchTimeoutMs }),
             ...(rule.awaitingInputTimeoutMs != null && { awaitingInputTimeoutMs: rule.awaitingInputTimeoutMs }),
+            ...(rule.maxTurns != null && { maxTurns: rule.maxTurns }),
+            ...(rule.maxTokens != null && { maxTokens: rule.maxTokens }),
           },
           state: "pending",
           delegatedAt: now,

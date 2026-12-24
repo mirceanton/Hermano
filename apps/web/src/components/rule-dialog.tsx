@@ -8,11 +8,11 @@ import { TemplateEditor } from "@/components/template-editor"
 import { useCreateRule, useAgents, useProfiles, useSettings, useUpdateRule } from "@/lib/queries"
 import { YOLO_WARNING } from "@/lib/yolo"
 
-/** An empty field means "use the global timeout" (null); anything but a positive whole number is NaN. */
-function parseTimeout(value: string): number | null {
+/** An empty field means "use the global value" (null); anything but a positive whole number is NaN. */
+function parseOverride(value: string): number | null {
   if (!value.trim()) return null
-  const ms = Number(value)
-  return Number.isInteger(ms) && ms > 0 ? ms : Number.NaN
+  const number = Number(value)
+  return Number.isSafeInteger(number) && number > 0 ? number : Number.NaN
 }
 
 /** Reads the value of the "Handled by" field; an empty one means the default. */
@@ -26,7 +26,7 @@ interface RuleDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   /** Present when editing an existing rule; absent for create (optionally pre-filled via initial). */
-  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null }
+  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; agentId: number | null; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }
   initial?: { name?: string; matchers?: LabelMap }
 }
 
@@ -47,6 +47,9 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
   // Empty = use the global timeout (Settings → Dispatch).
   const [dispatchTimeoutMs, setDispatchTimeoutMs] = useState(rule?.dispatchTimeoutMs?.toString() ?? "")
   const [awaitingInputTimeoutMs, setAwaitingInputTimeoutMs] = useState(rule?.awaitingInputTimeoutMs?.toString() ?? "")
+  // Empty = use the default limit (HERMANO_MAX_TURNS / HERMANO_MAX_TOKENS).
+  const [maxTurns, setMaxTurns] = useState(rule?.maxTurns?.toString() ?? "")
+  const [maxTokens, setMaxTokens] = useState(rule?.maxTokens?.toString() ?? "")
   const [error, setError] = useState<string | null>(null)
 
   const { data: agents } = useAgents()
@@ -75,17 +78,22 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
       return
     }
 
-    const timeouts = { dispatchTimeoutMs: parseTimeout(dispatchTimeoutMs), awaitingInputTimeoutMs: parseTimeout(awaitingInputTimeoutMs) }
+    const timeouts = { dispatchTimeoutMs: parseOverride(dispatchTimeoutMs), awaitingInputTimeoutMs: parseOverride(awaitingInputTimeoutMs) }
     if (Number.isNaN(timeouts.dispatchTimeoutMs) || Number.isNaN(timeouts.awaitingInputTimeoutMs)) {
       setError("Timeouts must be positive whole numbers of milliseconds, or empty.")
+      return
+    }
+    const limits = { maxTurns: parseOverride(maxTurns), maxTokens: parseOverride(maxTokens) }
+    if (Number.isNaN(limits.maxTurns) || Number.isNaN(limits.maxTokens)) {
+      setError("Limits must be positive whole numbers, or empty.")
       return
     }
 
     const { agentId, profile } = parseHandler(handler)
     const promise = isEdit
-      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, agentId, profile, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts },
+      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, agentId, profile, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts, ...limits },
         })
-      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, agentId, profile, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts })
+      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, agentId, profile, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts, ...limits })
 
     promise
       .then(() => onOpenChange(false))
@@ -209,6 +217,31 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
               />
             </label>
             <p className="col-span-2 -mt-1 text-xs text-muted-foreground">Leave empty to use the global timeouts from Settings.</p>
+            <label className="space-y-1.5 text-sm">
+              Turn limit
+              <Input
+                type="number"
+                min={1}
+                inputMode="numeric"
+                value={maxTurns}
+                onChange={(e) => setMaxTurns(e.target.value)}
+                placeholder={settings ? `Default: ${settings.limits.maxTurns}` : "Default"}
+              />
+            </label>
+            <label className="space-y-1.5 text-sm">
+              Token limit
+              <Input
+                type="number"
+                min={1}
+                inputMode="numeric"
+                value={maxTokens}
+                onChange={(e) => setMaxTokens(e.target.value)}
+                placeholder={settings ? `Default: ${settings.limits.maxTokens}` : "Default"}
+              />
+            </label>
+            <p className="col-span-2 -mt-1 text-xs text-muted-foreground">
+              A run that reaches a limit is stopped. Leave empty to use the defaults. They apply to profiles only, not to A2A agents.
+            </p>
           </div>
           {error && <p className="text-sm text-destructive">{error}</p>}
           <DialogFooter>

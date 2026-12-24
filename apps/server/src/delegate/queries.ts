@@ -1,4 +1,5 @@
 import { and, count, desc, eq, inArray, isNotNull, isNull, lt, sql } from "drizzle-orm";
+import type { RunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import {
   alertTriggers,
@@ -11,6 +12,7 @@ import {
 } from "../db/schema.js";
 import type { AgentDelegationOutcome, DelegationOutcome, DelegationOutcomeStats, DelegationState } from "@hermano/shared";
 import { matchRule } from "../rules/matcher.js";
+import type { TokenUsage } from "../run/llm.js";
 import { resolveTarget } from "./target.js";
 
 export class AlertNotFoundError extends Error {
@@ -259,6 +261,29 @@ export function delegationTimeouts(delegation: DelegationRow, globals: Delegatio
     dispatchTimeoutMs: delegation.ruleSnapshot.dispatchTimeoutMs ?? globals.dispatchTimeoutMs,
     awaitingInputTimeoutMs: delegation.ruleSnapshot.awaitingInputTimeoutMs ?? globals.awaitingInputTimeoutMs,
   };
+}
+
+/** The limits a run of the built-in agent is under: its rule's overrides, frozen in the snapshot at match time, else the given defaults. */
+export function delegationLimits(delegation: DelegationRow, defaults: RunLimits): RunLimits {
+  return {
+    maxTurns: delegation.ruleSnapshot.maxTurns ?? defaults.maxTurns,
+    maxTokens: delegation.ruleSnapshot.maxTokens ?? defaults.maxTokens,
+  };
+}
+
+/** Adds the usage of one turn to a delegation's token counts. Returns whether they became incomplete with it: this is the first turn whose usage is (partly) unknown. */
+export function addTokenUsage(db: DbClient, delegationId: number, { input, output }: TokenUsage): boolean {
+  const delegation = getDelegation(db, delegationId);
+  if (!delegation) return false;
+  const add = (sum: number | null, tokens: number | null) => (tokens == null ? sum : (sum ?? 0) + tokens);
+  const inputTokens = add(delegation.inputTokens, input);
+  const outputTokens = add(delegation.outputTokens, output);
+  const incomplete = input == null || output == null;
+  db.update(delegations)
+    .set({ inputTokens, outputTokens, totalTokens: add(inputTokens, outputTokens), tokensIncomplete: delegation.tokensIncomplete || incomplete })
+    .where(eq(delegations.id, delegationId))
+    .run();
+  return incomplete && !delegation.tokensIncomplete;
 }
 
 /** When a live delegation's task must be given up on: while running, dispatch time + dispatch timeout + time already spent waiting; while awaiting input, when it started waiting + the awaiting-input timeout. A rule's overrides take precedence over the global timeouts. */
@@ -534,6 +559,7 @@ const NO_OUTCOMES: Record<DelegationOutcome, number> = {
   needs_human: 0,
   failed: 0,
   timed_out: 0,
+  limit_exceeded: 0,
   cancelled: 0,
   dispatch_failed: 0,
   unreported: 0,

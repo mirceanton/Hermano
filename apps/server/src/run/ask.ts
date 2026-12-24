@@ -12,7 +12,7 @@ const MAX_CHOICE_LENGTH = 200;
 /** Leaves out choices that a person couldn't tell from an earlier one. */
 function distinctChoices(choices: string[]): string[] {
   // Differences that escapeDeceptiveProse() leaves in, as they are part of ordinary text, but that may not show.
-  const look = (choice: string) => escapeDeceptiveProse(choice).replace(/[\t\p{Zs}]/gu, " ").replace(/\u200C|\u200D|\uFE0E|\uFE0F/g, "");
+  const look = (choice: string) => escapeDeceptiveProse(choice).replace(/[\t\p{Zs}]/gu, " ").replace(/\u200C|\u200D|\uFE0E|\uFE0F/g, "").normalize("NFC");
   const seen = new Set<string>();
   return choices.filter((choice) => seen.size < seen.add(look(choice)).size);
 }

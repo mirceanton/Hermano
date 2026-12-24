@@ -203,6 +203,7 @@ describe("getDelegationStats", () => {
         needs_human: 0,
         failed: 0,
         timed_out: 0,
+        limit_exceeded: 0,
         cancelled: 0,
         dispatch_failed: 0,
         unreported: 0,
@@ -215,13 +216,13 @@ describe("getDelegationStats", () => {
   it("counts finished delegations per outcome and computes the success rate", () => {
     const db = createTestDb();
     const { id } = createAlert(db);
-    for (const outcome of ["resolved", "resolved", "mitigated", "no_action_needed", "failed", "timed_out", "cancelled"] as const) {
+    for (const outcome of ["resolved", "resolved", "mitigated", "no_action_needed", "failed", "timed_out", "limit_exceeded", "cancelled"] as const) {
       addDelegation(db, id, "finished", outcome);
     }
 
     const stats = getDelegationStats(db);
-    expect(stats.outcomeCounts).toMatchObject({ resolved: 2, mitigated: 1, no_action_needed: 1, failed: 1, timed_out: 1, cancelled: 1 });
-    expect(stats.successRate).toBeCloseTo(4 / 7);
+    expect(stats.outcomeCounts).toMatchObject({ resolved: 2, mitigated: 1, no_action_needed: 1, failed: 1, timed_out: 1, limit_exceeded: 1, cancelled: 1 });
+    expect(stats.successRate).toBeCloseTo(4 / 8);
   });
 
   it("ignores outcomes reported by delegations that haven't finished", () => {

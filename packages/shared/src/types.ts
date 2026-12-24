@@ -7,7 +7,7 @@ export type DelegationState = "pending" | "running" | "awaiting_input" | "finish
 export type AgentDelegationOutcome = "resolved" | "mitigated" | "no_action_needed" | "needs_human" | "failed";
 
 /** Outcomes Hermano sets when the agent didn't (or couldn't) report one. */
-export type HermanoDelegationOutcome = "timed_out" | "cancelled" | "dispatch_failed" | "unreported";
+export type HermanoDelegationOutcome = "timed_out" | "limit_exceeded" | "cancelled" | "dispatch_failed" | "unreported";
 
 /** How a finished delegation ended. Null until the delegation's state is `finished`. */
 export type DelegationOutcome = AgentDelegationOutcome | HermanoDelegationOutcome;
@@ -26,6 +26,9 @@ export interface RuleSnapshot {
   dispatchTimeoutMs?: number;
   /** The rule's awaiting-input-timeout override (ms), frozen at match time. Absent: the global timeout applies. */
   awaitingInputTimeoutMs?: number;
+  /** The rule's overrides of the turn and token limits, frozen at match time. Absent: the defaults apply. Only runs of the built-in agent are limited. */
+  maxTurns?: number;
+  maxTokens?: number;
 }
 
 /** How Hermano authenticates against an agent: not at all, a bearer token, fixed custom headers, or OAuth2 client credentials. */
@@ -159,6 +162,10 @@ export interface DelegationRule {
   dispatchTimeoutMs: number | null;
   /** Overrides the global awaiting-input timeout (ms) for delegations from this rule; null = use the global value. */
   awaitingInputTimeoutMs: number | null;
+  /** Overrides the default turn limit for runs of the built-in agent from this rule; null = use the default. */
+  maxTurns: number | null;
+  /** Overrides the default token limit for runs of the built-in agent from this rule; null = use the default. */
+  maxTokens: number | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -182,6 +189,12 @@ export interface Delegation {
   rootCause: string | null;
   actionsTaken: string[] | null;
   followUp: string | null;
+  /** Tokens used so far, as reported by the LLM gateway. Null when nothing was reported, as always for an A2A agent. */
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  /** Whether the gateway left out the usage of some turn: the counts are then too low or, if null, unknown. */
+  tokensIncomplete: boolean;
   createdAt: number;
 }
 
@@ -389,6 +402,11 @@ export interface SettingsResponse {
     /** How long a delegation may wait for a human reply before its task is cancelled. */
     awaitingInputTimeoutMs: LockableField<number>;
     pollIntervalMs: LockableField<number>;
+  };
+  /** The default limits of the built-in agent's runs. Only set by environment variables. */
+  limits: {
+    maxTurns: number;
+    maxTokens: number;
   };
   messageTemplate: {
     /** The default template in effect: the saved one, else the built-in. */

@@ -18,6 +18,8 @@ function toApiRule(row: DelegationRuleRow): DelegationRule {
     yolo: row.yolo,
     dispatchTimeoutMs: row.dispatchTimeoutMs,
     awaitingInputTimeoutMs: row.awaitingInputTimeoutMs,
+    maxTurns: row.maxTurns,
+    maxTokens: row.maxTokens,
     createdAt: row.createdAt.getTime(),
     updatedAt: row.updatedAt.getTime(),
   };
@@ -31,9 +33,9 @@ function invalidAgentId(db: DbClient, agentId: number | null | undefined): boole
   return !Number.isInteger(agentId) || getAgent(db, agentId) == null;
 }
 
-/** A timeout override must be a positive integer number of milliseconds; null (or omitted) means "use the global timeout". */
-function invalidTimeout(ms: number | null | undefined): boolean {
-  return ms != null && (!Number.isInteger(ms) || ms <= 0);
+/** An override of a timeout (ms) or limit must be a positive integer; null (or omitted) means "use the global value". */
+function invalidOverride(value: number | null | undefined): boolean {
+  return value != null && (!Number.isSafeInteger(value) || value <= 0);
 }
 
 /** A blank template override means "use the default", stored as null. */
@@ -44,10 +46,10 @@ function normalizeTemplate(template: string | null | undefined): string | null {
 export function registerRuleRoutes(app: FastifyInstance, db: DbClient, { profiles }: Pick<Config, "profiles">): void {
   app.get("/api/rules", async (): Promise<DelegationRule[]> => listRules(db).map(toApiRule));
 
-  app.post<{ Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; profile?: string | null; messageTemplate?: string | null; yolo?: boolean; dispatchTimeoutMs?: number | null; awaitingInputTimeoutMs?: number | null } }>(
+  app.post<{ Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; profile?: string | null; messageTemplate?: string | null; yolo?: boolean; dispatchTimeoutMs?: number | null; awaitingInputTimeoutMs?: number | null; maxTurns?: number | null; maxTokens?: number | null } }>(
     "/api/rules",
     async (request, reply) => {
-      const { name, matchers, enabled, agentId, profile, messageTemplate, yolo, dispatchTimeoutMs, awaitingInputTimeoutMs } = request.body ?? {};
+      const { name, matchers, enabled, agentId, profile, messageTemplate, yolo, dispatchTimeoutMs, awaitingInputTimeoutMs, maxTurns, maxTokens } = request.body ?? {};
       if (!name?.trim()) {
         reply.code(400).send({ error: "name is required" });
         return;
@@ -68,8 +70,12 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient, { profile
         reply.code(400).send({ error: PROFILE_AND_AGENT });
         return;
       }
-      if (invalidTimeout(dispatchTimeoutMs) || invalidTimeout(awaitingInputTimeoutMs)) {
+      if (invalidOverride(dispatchTimeoutMs) || invalidOverride(awaitingInputTimeoutMs)) {
         reply.code(400).send({ error: "timeouts must be positive whole numbers of milliseconds" });
+        return;
+      }
+      if (invalidOverride(maxTurns) || invalidOverride(maxTokens)) {
+        reply.code(400).send({ error: "limits must be positive whole numbers" });
         return;
       }
       if (ruleMatchersExist(db, matchers)) {
@@ -87,6 +93,8 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient, { profile
         yolo: yolo ?? false,
         dispatchTimeoutMs: dispatchTimeoutMs ?? null,
         awaitingInputTimeoutMs: awaitingInputTimeoutMs ?? null,
+        maxTurns: maxTurns ?? null,
+        maxTokens: maxTokens ?? null,
       });
       reply.code(201);
       return toApiRule(rule) satisfies DelegationRule;
@@ -95,10 +103,10 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient, { profile
 
   app.patch<{
     Params: { id: string };
-    Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; profile?: string | null; messageTemplate?: string | null; yolo?: boolean; dispatchTimeoutMs?: number | null; awaitingInputTimeoutMs?: number | null };
+    Body: { name?: string; matchers?: LabelMap; enabled?: boolean; agentId?: number | null; profile?: string | null; messageTemplate?: string | null; yolo?: boolean; dispatchTimeoutMs?: number | null; awaitingInputTimeoutMs?: number | null; maxTurns?: number | null; maxTokens?: number | null };
   }>("/api/rules/:id", async (request, reply) => {
     const id = Number.parseInt(request.params.id, 10);
-    const { name, matchers, enabled, agentId, profile, messageTemplate, yolo, dispatchTimeoutMs, awaitingInputTimeoutMs } = request.body ?? {};
+    const { name, matchers, enabled, agentId, profile, messageTemplate, yolo, dispatchTimeoutMs, awaitingInputTimeoutMs, maxTurns, maxTokens } = request.body ?? {};
 
     if (matchers && Object.keys(matchers).length > 0 && ruleMatchersExist(db, matchers, id)) {
       reply.code(409).send({ error: "a rule with these exact matchers already exists" });
@@ -118,8 +126,12 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient, { profile
       reply.code(400).send({ error: PROFILE_AND_AGENT });
       return;
     }
-    if (invalidTimeout(dispatchTimeoutMs) || invalidTimeout(awaitingInputTimeoutMs)) {
+    if (invalidOverride(dispatchTimeoutMs) || invalidOverride(awaitingInputTimeoutMs)) {
       reply.code(400).send({ error: "timeouts must be positive whole numbers of milliseconds" });
+      return;
+    }
+    if (invalidOverride(maxTurns) || invalidOverride(maxTokens)) {
+      reply.code(400).send({ error: "limits must be positive whole numbers" });
       return;
     }
 
@@ -133,6 +145,8 @@ export function registerRuleRoutes(app: FastifyInstance, db: DbClient, { profile
       yolo,
       dispatchTimeoutMs,
       awaitingInputTimeoutMs,
+      maxTurns,
+      maxTokens,
       messageTemplate: messageTemplate === undefined ? undefined : normalizeTemplate(messageTemplate),
     });
     if (!updated) {

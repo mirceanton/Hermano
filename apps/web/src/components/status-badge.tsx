@@ -17,13 +17,14 @@ const OUTCOME_BADGE: Record<DelegationOutcome, { label: string; variant: Variant
   needs_human: { label: "needs human", variant: "destructive" },
   failed: { label: "failed", variant: "destructive" },
   timed_out: { label: "timed out", variant: "destructive", className: "ring-1 ring-destructive/40" },
+  limit_exceeded: { label: "limit exceeded", variant: "destructive", className: "ring-1 ring-destructive/40" },
   cancelled: { label: "cancelled", variant: "outline", className: "ring-1 ring-destructive/40" },
   dispatch_failed: { label: "dispatch failed", variant: "destructive" },
   unreported: { label: "unreported", variant: "outline" },
 }
 
 /** Outcomes after which an operator will usually want to retry the delegation. */
-const RETRYABLE_OUTCOMES: DelegationOutcome[] = ["failed", "timed_out", "cancelled", "dispatch_failed"]
+const RETRYABLE_OUTCOMES: DelegationOutcome[] = ["failed", "timed_out", "limit_exceeded", "cancelled", "dispatch_failed"]
 
 export function isRetryableOutcome(outcome: DelegationOutcome | null | undefined): boolean {
   return outcome != null && RETRYABLE_OUTCOMES.includes(outcome)

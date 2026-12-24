@@ -23,6 +23,7 @@ const STATUS_FILTERS: Array<{ label: string; value: StatusFilter }> = [
   { label: "Needs human", value: "needs_human" },
   { label: "Failed", value: "failed" },
   { label: "Timed out", value: "timed_out" },
+  { label: "Limit exceeded", value: "limit_exceeded" },
   { label: "Cancelled", value: "cancelled" },
   { label: "Dispatch failed", value: "dispatch_failed" },
   { label: "Unreported", value: "unreported" },
