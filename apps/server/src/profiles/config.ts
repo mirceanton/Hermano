@@ -125,11 +125,11 @@ const markReferences = (yaml: string) => yaml.replace(REFERENCE, "\uE000\uE000$1
 const unmarkReferences = (value: string) => value.replace(MARKER, "${$1}");
 
 type Path = (string | number)[];
-/** Gets each string of a YAML tree with its path; a mapping's key comes with the path of that mapping. */
+/** Gets each string of a tree with its path; a mapping's key comes with the path of that mapping. */
 type StringMapper = (value: string, path: Path, kind: "key" | "value") => string;
 
-/** Rebuilds a parsed YAML tree with every string value and key replaced by `onString`'s result. */
-function mapStrings(node: unknown, onString: StringMapper, path: Path = []): unknown {
+/** Rebuilds a tree of parsed YAML or JSON with every string value and key replaced by `onString`'s result. */
+export function mapStrings(node: unknown, onString: StringMapper, path: Path = []): unknown {
   if (typeof node === "string") return onString(node, path, "value");
   if (Array.isArray(node)) return node.map((item, i) => mapStrings(item, onString, [...path, i]));
   if (node && typeof node === "object") {

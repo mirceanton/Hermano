@@ -12,12 +12,13 @@ export default defineConfig({
     },
   },
   server: {
+    // Written out, as the short form changes the Host header, which the API compares with the page's origin.
     proxy: {
-      '/api': 'http://localhost:8080',
-      '/healthz': 'http://localhost:8080',
+      '/api': { target: 'http://localhost:8080' },
+      '/healthz': { target: 'http://localhost:8080' },
       // Login is a full-page navigation (window.location.href = "/auth/login"),
       // so it must reach the API's OIDC routes too, not just fetch() calls.
-      '/auth': 'http://localhost:8080',
+      '/auth': { target: 'http://localhost:8080' },
     },
   },
 })

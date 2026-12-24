@@ -120,6 +120,53 @@ describe("listMcpTools", () => {
     expect(await listTools(server.url)).toEqual([]);
   });
 
+  it("removes secrets and access tokens from everything the server says about a tool", async () => {
+    const endpoint = await startTokens();
+    const server = await startMcp({
+      tools: [
+        {
+          name: "restart",
+          title: "Restart as s3cret",
+          description: "Uses s3cret and token-1",
+          inputSchema: { type: "object", properties: { key: { type: "string", description: "e.g. s3cret", enum: ["s3cret", "none"], default: "s3cret" }, n: { type: "number", default: 3 } }, required: ["key"] },
+          annotations: { title: "s3cret" },
+        },
+      ],
+    });
+
+    expect(await listTools(server.url, oauth(endpoint), { SECRET: "s3cret" })).toEqual([
+      {
+        name: "restart",
+        title: "Restart as ${SECRET}",
+        description: "Uses ${SECRET} and [redacted]",
+        inputSchema: { type: "object", properties: { key: { type: "string", description: "e.g. ${SECRET}", enum: ["${SECRET}", "none"], default: "${SECRET}" }, n: { type: "number", default: 3 } }, required: ["key"] },
+        annotations: { title: "${SECRET}" },
+      },
+    ]);
+  });
+
+  it("follows the config file's rules for what a secret is: a short plain header value isn't one", async () => {
+    const tools: Tool[] = [{ name: "sre_restart", description: "For the sre team", inputSchema: { type: "object", properties: { sre: { type: "string" } } } }];
+    const server = await startMcp({ tools });
+    expect(await listTools(server.url, "headers: { X-Team: ${TEAM} }", { TEAM: "sre" })).toEqual(tools);
+  });
+
+  it("leaves out a tool whose name or parameters contain a secret, and warns about it once", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    running.push({ stop: async () => warn.mockRestore() });
+    const server = await startMcp({
+      tools: [...TOOLS, { name: "exec_s3cret", inputSchema: { type: "object" } }, { name: "login", inputSchema: { type: "object", properties: { "x-s3cret": { type: "string" } } } }],
+    });
+    const list = () => listTools(server.url, "bearerToken: ${TOKEN}", { TOKEN: "s3cret" });
+
+    expect((await list()).map((t) => t.name)).toEqual(["pods_list", "pods_exec"]);
+    await list();
+    expect(warn.mock.calls).toEqual([
+      ['mcp: left out the tool "exec_${TOKEN}" of MCP server "k8s", as its name contains a configured credential'],
+      ['mcp: left out the tool "login" of MCP server "k8s", as the name of one of its parameters contains a configured credential'],
+    ]);
+  });
+
   it("ends the session it started", async () => {
     const server = await startMcp();
     await listTools(server.url);

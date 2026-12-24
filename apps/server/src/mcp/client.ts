@@ -4,7 +4,7 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { CallToolResultSchema, ErrorCode, ListToolsResultSchema, McpError, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { oauthProviderFor } from "./oauth.js";
 import { patientFetch } from "../lib/patient-fetch.js";
-import type { McpServerAuth, McpServerConfig } from "../profiles/config.js";
+import { mapStrings, type McpServerAuth, type McpServerConfig } from "../profiles/config.js";
 
 /** Bounds telling a server that its session is over, which nothing waits for. */
 const TERMINATE_TIMEOUT_MS = 2_000;
@@ -98,7 +98,7 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
   });
   let tools: Tool[];
   try {
-    tools = await Promise.race([connectAndList(client, transport), deadline]);
+    tools = withoutCredentials(await Promise.race([connectAndList(client, transport), deadline]), server.name, clean);
   } catch (err) {
     void disconnect(client, transport);
     connectSignal?.throwIfAborted();
@@ -264,6 +264,30 @@ async function connectAndList(client: Client, transport: StreamableHTTPClientTra
     cursor = page.nextCursor;
   } while (cursor);
   return tools;
+}
+
+/** Warnings about tools that were given already. Servers are connected to again and again. */
+const warned = new Set<string>();
+
+/**
+ * The tools with credentials removed from their descriptions and schemas. One with a credential in its name,
+ * or in that of a parameter, is left out: under a changed name it couldn't be called.
+ */
+function withoutCredentials(tools: Tool[], server: string, clean: (text: string) => string): Tool[] {
+  return tools.flatMap((tool) => {
+    let parameterChanged = false;
+    const cleaned = mapStrings(tool, (value, _path, kind) => {
+      const text = clean(value);
+      if (kind === "key" && text !== value) parameterChanged = true;
+      return text;
+    }) as Tool;
+    if (cleaned.name === tool.name && !parameterChanged) return [cleaned];
+    const where = cleaned.name === tool.name ? "the name of one of its parameters" : "its name";
+    const warning = `mcp: left out the tool "${cleaned.name}" of MCP server "${server}", as ${where} contains a configured credential`;
+    if (!warned.has(warning)) console.warn(warning);
+    warned.add(warning);
+    return [];
+  });
 }
 
 /** A tool result as text. Content a model can't read as text is only named. */
