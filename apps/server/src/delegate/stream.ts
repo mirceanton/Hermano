@@ -22,7 +22,8 @@ function liveUpdate(before: LiveTurn | null, after: LiveTurn | null): Delegation
 export function streamDelegation(db: DbClient, delegationId: number, out: Writable): void {
   let sentConversation = "";
   let storedChanged = true;
-  let sentLive: LiveTurn | null = null;
+  // Undefined at first: the client may still show a turn from an earlier stream, so it is told even if there is none.
+  let sentLive: LiveTurn | null | undefined;
   let flushTimer: NodeJS.Timeout | undefined;
 
   const flush = () => {
@@ -39,7 +40,7 @@ export function streamDelegation(db: DbClient, delegationId: number, out: Writab
       sentConversation = json;
     }
     const live = getLiveTurn(delegationId);
-    if (JSON.stringify(live) !== JSON.stringify(sentLive)) update.live = liveUpdate(sentLive, live);
+    if (JSON.stringify(live) !== JSON.stringify(sentLive)) update.live = liveUpdate(sentLive ?? null, live);
     sentLive = live;
     if (Object.keys(update).length > 0) out.write(`data: ${JSON.stringify(update)}\n\n`);
     if (update.conversation?.delegation.state === "finished") out.end();

@@ -47,15 +47,21 @@ export class ResponseAccumulator {
   private choiceError: unknown;
   private started = false;
   private usage: unknown;
-  private finished = false;
+  /** Whether a finish reason or the closing usage has arrived. */
+  private ended = false;
 
   add(chunk: unknown): void {
     if (!isObject(chunk)) return;
-    if (chunk.usage !== null && chunk.usage !== undefined) this.usage = chunk.usage;
+    const hasUsage = chunk.usage !== null && chunk.usage !== undefined;
+    if (hasUsage) this.usage = chunk.usage;
     const choice: unknown = Array.isArray(chunk.choices) ? chunk.choices.find((candidate) => isObject(candidate) && !candidate.index) : undefined;
-    if (!isObject(choice)) return;
+    if (!isObject(choice)) {
+      // Some gateways report the usage so far with every piece, so only one that comes by itself closes a turn.
+      this.ended ||= hasUsage;
+      return;
+    }
     this.started = true;
-    if (choice.finish_reason) this.finished = true;
+    if (choice.finish_reason) this.ended = true;
     this.choiceError ||= choice.error;
     if (!isObject(choice.delta)) return;
     const { tool_calls, ...fields } = choice.delta;
@@ -63,9 +69,9 @@ export class ResponseAccumulator {
     if (Array.isArray(tool_calls)) tool_calls.filter(isObject).forEach((delta) => this.addToCall(delta));
   }
 
-  /** Whether the stream broke off: the end of a turn comes with a reason or the usage. */
+  /** Whether the stream broke off: the end of a turn comes with a reason, or with the usage in a chunk of its own. */
   get incomplete(): boolean {
-    return this.started && !this.finished && this.usage === undefined && !this.choiceError;
+    return !this.ended && !this.choiceError;
   }
 
   get text(): string {

@@ -8,6 +8,9 @@ interface Streamed {
   live: LiveTurn | null
 }
 
+/** How long to wait before connecting again after the server refused to. */
+const RECONNECT_DELAY_MS = 5_000
+
 const NOTHING: Streamed = { conversation: null, live: null }
 
 function applyUpdate(current: Streamed, { conversation, live }: DelegationStreamUpdate): Streamed {
@@ -43,6 +46,7 @@ function usePageVisible(): boolean {
 export function useLiveDelegation(id: number) {
   const queryClient = useQueryClient()
   const [streamed, setStreamed] = useState(NOTHING)
+  const [attempt, setAttempt] = useState(0)
   const connected = streamed.conversation !== null
   const query = useDelegationConversation(id, !connected)
   // While connected, the stream is never behind what a request returned.
@@ -59,10 +63,17 @@ export function useLiveDelegation(id: number) {
       if (update.conversation) queryClient.setQueryData(conversationKey(id), update.conversation)
       setStreamed((current) => applyUpdate(current, update))
     }
-    // The browser connects again by itself, unless the server refused.
-    source.onerror = () => setStreamed(NOTHING)
-    return () => source.close()
-  }, [id, wanted, queryClient])
+    let reconnect: number | undefined
+    source.onerror = () => {
+      setStreamed(NOTHING)
+      // The browser connects again by itself, unless the server refused, as a proxy does while the server restarts.
+      if (source.readyState === EventSource.CLOSED) reconnect = window.setTimeout(() => setAttempt((n) => n + 1), RECONNECT_DELAY_MS)
+    }
+    return () => {
+      window.clearTimeout(reconnect)
+      source.close()
+    }
+  }, [id, wanted, queryClient, attempt])
 
   return { data, live: streamed.live, isPending: query.isPending, error: query.error }
 }

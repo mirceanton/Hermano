@@ -121,6 +121,13 @@ describe("a delegation's event stream", () => {
     expect((await s.app.inject({ url: "/api/delegations/999/events" })).statusCode).toBe(404);
   });
 
+  it("says at first that nothing is being written, so that a client drops what it has", async () => {
+    const s = await listening(await startLlm({ hang: true }));
+    const view = await s.watch(await s.fire());
+    await eventually(() => expect(view.conversation).not.toBeNull());
+    expect(JSON.parse(view.raw.match(/^data: (.*)$/m)![1]!)).toMatchObject({ live: null });
+  });
+
   it("doesn't hold up a shutdown", async () => {
     const s = await listening(await startLlm({ hang: true }));
     const view = await s.watch(await s.fire());

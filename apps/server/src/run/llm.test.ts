@@ -319,6 +319,20 @@ describe("LlmClient", () => {
       expect(result).toMatchObject(expected);
     });
 
+    it.each([
+      ["before its first piece", []],
+      ["after pieces that report the usage so far", [{ ...delta({ content: "Let me" }), usage: { prompt_tokens: 10, completion_tokens: 2 } }]],
+    ])("can be tried again when a stream is closed %s", async (_, chunks) => {
+      const { result } = await watch([{ chunks }]);
+      expect(result).toMatchObject({ retryable: true, message: "the LLM request failed: the response broke off" });
+    });
+
+    it("takes the usage in a chunk of its own for the end of a turn", async () => {
+      const usage = { choices: [], usage: { prompt_tokens: 10, completion_tokens: 2 } };
+      const { result } = await watch([{ chunks: [delta({ content: "hello" }), usage] }]);
+      expect(result).toMatchObject({ text: "hello", usage: { input: 10, output: 2 } });
+    });
+
     it("stops in the middle of a stream when the signal aborts", async () => {
       const llm = await new FakeLlm([{ chunks: [delta({ content: "Let me" }), new Promise(() => {}), done] }]).start();
       running.push(llm);
