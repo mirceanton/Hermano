@@ -15,7 +15,7 @@ import { callsAwaitingInput, questionRequest, toRequests } from "./requests.js";
 import type { ServerStatus } from "./tools.js";
 
 /**
- * Storage of the built-in agent's runs. Each function saves one step, in the
+ * Storage of the agent's runs. Each function saves one step, in the
  * run and in the conversation shown to people, in a single transaction. What
  * loadRun() returns is all the loop knows, so it can continue from any step.
  */

@@ -38,7 +38,7 @@ export interface RunContext {
 }
 
 /**
- * Runs the built-in agent on a delegation whose run has been started. Every
+ * Runs the agent on a delegation whose run has been started. Every
  * round takes the one step that follows from what is stored, and stores its
  * result: a tool call that has none yet, else another turn of the model. So it
  * also continues a run that was interrupted by a restart, whatever it was doing.

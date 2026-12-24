@@ -5,7 +5,7 @@ import type { DelegationRow } from "../db/schema.js";
 import { markQueued, markSlotAcquired } from "./queries.js";
 
 /**
- * Limits how many runs of the built-in agent are active at once: in total, and of the same rule.
+ * Limits how many runs of the agent are active at once: in total, and of the same rule.
  * A run needs a slot to do anything, and gives it up while it waits for a person.
  *
  * Whenever a slot is free it goes to the oldest delegation waiting that its rule's limit doesn't

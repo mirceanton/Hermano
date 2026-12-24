@@ -132,7 +132,7 @@ function missingProfileReason(name: string | null): string {
 }
 
 /**
- * Handles a delegation with the built-in agent loop, from waiting for a slot and connecting to the
+ * Handles a delegation with the agent loop, from waiting for a slot and connecting to the
  * profile's MCP servers to the outcome. The slot is held whenever the run does something, or tries to reach
  * what it needs, but not while it waits for a person. One that isn't pending is resumed after
  * a restart: it continues, or keeps waiting for a person, from what is stored, with
