@@ -378,6 +378,55 @@ describe("the limits of a run that was restarted", () => {
   });
 });
 
+describe("a stop at any point of a run whose first turn reaches the limit", () => {
+  it.each([
+    ["without a report", [{ name: "k8s__list", id: "a" }, { name: "k8s__restart", id: "b" }], "limit_exceeded", []],
+    ["with a valid report", [{ name: "k8s__list", id: "a" }, { name: "k8s__restart", id: "b" }, { ...report().calls[0]!, id: "c" }], "resolved", ["list", "restart"]],
+  ])("ends it as without the stop, %s", async (_, calls, outcome, expectedCalls) => {
+    const mcp = await startMcp({ tools: ["list", "restart"].map(tool), onCall: () => text("ok") });
+    const llm = await startLlm(...Array.from({ length: 50 }, () => ({ calls })));
+    const options: SetupOptions = { servers: { k8s: { url: mcp.url, tools: "list: allow, restart: ask" } }, env: { HERMANO_MAX_TURNS: "1" } };
+    const attend = async (app: App) => {
+      while (app.latest(1).state !== "finished") {
+        const [request] = await app.pending(1);
+        if (request?.type === "approval_request") await app.decide(1, request.tools.map(({ id }) => ({ id, approved: true })));
+        else await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+    };
+    const results = async (app: App) => partsOf(await app.conversation(1), "tool_result").map((part) => part.type === "tool_result" && part.result);
+    const states = (app: App) => app.db.$client.prepare("SELECT state FROM agent_run_tool_calls ORDER BY id").pluck().all() as string[];
+
+    const uninterrupted = setup(llm, { ...options, databasePath: databaseFile() });
+    uninterrupted.addRule();
+    const saves: Buffer[] = [];
+    onEverySave(uninterrupted.db, (database) => saves.push(database));
+    await uninterrupted.fire();
+    await attend(uninterrupted);
+    const expected = await results(uninterrupted);
+    const { summary } = uninterrupted.latest(1);
+
+    const points: string[] = [];
+    for (const database of saves) {
+      const app = setup(llm, { ...options, databasePath: databaseFile(database) });
+      const before = states(app);
+      const point = `${app.latest(1).state} ${before.join()}`;
+      points.push(point);
+      mcp.calls.length = 0;
+
+      resumeRunningDelegations(app.db, app.config);
+      await attend(app);
+
+      expect(app.latest(1), point).toMatchObject({ outcome, summary, totalTokens: 15 });
+      expect(await results(app), point).toEqual(expected.map((result, i) => (before[i] === "started" ? UNKNOWN_RESULT : result)));
+      expect(mcp.calls.map((call) => call.name), point).toEqual(expectedCalls.filter((_name, i) => (before[i] ?? "pending") === "pending"));
+      app.db.$client.close();
+    }
+    // The last stop before the outcome, and those while the turn is being processed.
+    const reached = outcome === "resolved" ? ["running started,pending,pending", "awaiting_input done,pending,pending", "running done,started,pending", "running done,done,pending"] : ["running done,pending", "running done,done"];
+    expect(points).toEqual(expect.arrayContaining(reached));
+  });
+});
+
 describe("a run waiting for a person during a restart", () => {
   /** An app stopped while it waits for the approval of `k8s__delete` and an answer to "Where?". */
   async function waiting(options: SetupOptions = {}, ...rest: ScriptedTurn[]) {

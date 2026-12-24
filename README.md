@@ -388,7 +388,10 @@ A run of the built-in agent that goes in circles is also stopped by a limit. The
 
 Each rule can override both; empty means the default. A rule's values are frozen onto the delegation when the rule matches, while the defaults are always the current ones. Manual delegations use the defaults.
 
-A run that reaches a limit ends as `limit_exceeded`, with the limit named in the summary. The limit is checked after each turn, so the last one may exceed the token limit. If that turn contains a valid `report_outcome`, the report still counts and the run ends with its outcome. Any other tool calls in that turn are not made, which the conversation says, and so does the summary of such a report.
+A run that reaches a limit ends as `limit_exceeded`, with the limit named in the summary. The limit is checked after each turn, so the last one may exceed the token limit. No turn follows the one that reaches the limit:
+
+- If it contains a valid `report_outcome`, it is finished as usual: the calls before the report are made, after your approval where needed, and the run ends with the reported outcome.
+- Otherwise (no report, an invalid one, or one that comes with a question to you), none of its calls are made, which the conversation says, and you aren't asked anything. If it only contained text, the summary quotes it.
 
 A delegation shows its input, output and total tokens. If the gateway doesn't report usage, they show as unknown, the token limit doesn't apply, and a warning is logged. If it only reports some of it, the counts are shown as a minimum, and the limit applies to what was reported.
 

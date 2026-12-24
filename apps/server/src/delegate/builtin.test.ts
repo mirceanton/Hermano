@@ -938,23 +938,65 @@ describe("the limits of a run", () => {
     expect((await run()).delegation).toMatchObject({ outcome: "resolved", summary: "Fixed it" });
   });
 
-  it("don't let a report claim calls of the last turn that weren't made", async () => {
-    const mcp = await listServer();
-    const llm = await startLlm({ calls: [{ name: "k8s__list" }, ...report().calls, { name: "ask_user", args: { questions: [{ question: "OK?" }] } }] });
-    const { run, conversation } = setup(llm, { servers: { k8s: { url: mcp.url } }, env: { HERMANO_MAX_TURNS: "1" } });
+  /** A run whose only turn makes these calls. `list` is allowed, `restart` needs approval. */
+  async function lastTurn(...calls: { name: string; args?: unknown }[]) {
+    const mcp = await startMcp({ tools: [tool("list"), tool("restart")], onCall: () => text("ok") });
+    const llm = await startLlm({ calls });
+    const s = setup(llm, { servers: { k8s: { url: mcp.url, tools: "list: allow, restart: ask" } }, env: { HERMANO_MAX_TURNS: "1" } });
+    s.addRule();
+    const alertId = await s.fire();
+    const results = async () => partsOf(await s.conversation(alertId), "tool_result").map((part) => part.type === "tool_result" && part.result);
+    return { ...s, mcp, llm, alertId, results, made: () => mcp.calls.map((call) => call.name) };
+  }
+  const question = { name: "ask_user", args: { questions: [{ question: "OK?" }] } };
 
-    const { alertId, delegation } = await run();
+  it("still make the calls before a valid report in the last turn, and none after it", async () => {
+    const s = await lastTurn({ name: "k8s__list" }, { name: "k8s__nope" }, ...report().calls, { name: "k8s__list" });
 
-    expect(delegation).toMatchObject({ outcome: "resolved", summary: expect.stringMatching(/^Fixed it\n\nNote from Hermano: .*not made: `k8s__list`, `ask_user`\.$/) });
-    expect(mcp.calls).toEqual([]);
-    expect(partsOf(await conversation(alertId), "tool_result").map((part) => part.type === "tool_result" && part.result)).toEqual([LIMIT_RESULT, LIMIT_RESULT, "Outcome recorded."]);
+    expect(await s.finished(s.alertId)).toMatchObject({ outcome: "resolved", summary: "Fixed it" });
+    expect(s.made()).toEqual(["list"]);
+    expect(await s.results()).toEqual(["ok", expect.stringContaining("there is no tool named"), "Outcome recorded."]);
   });
 
-  it("stop it after a last turn with an invalid report, or without any call", async () => {
-    for (const turn of [report({ outcome: "great" }), { content: "All done." }]) {
-      const { run } = setup(await startLlm(turn), { env: { HERMANO_MAX_TURNS: "1" } });
-      expect((await run()).delegation).toMatchObject({ outcome: "limit_exceeded" });
-    }
+  it.each([true, false])("still ask a person to approve a call before a valid report in the last turn (approved: %s)", async (approved) => {
+    const s = await lastTurn({ name: "k8s__restart" }, ...report().calls);
+    await s.awaitingInput(s.alertId);
+    expect(s.made()).toEqual([]);
+
+    await s.decide(s.alertId, (await s.requested(s.alertId)).map(({ id }) => ({ id, approved })));
+
+    expect(await s.finished(s.alertId)).toMatchObject({ outcome: "resolved", summary: "Fixed it" });
+    expect(s.made()).toEqual(approved ? ["restart"] : []);
+    expect(await s.results()).toEqual([approved ? "ok" : expect.stringContaining("a person rejected this call"), "Outcome recorded."]);
+    expect(s.llm.requests).toHaveLength(1);
+  });
+
+  it("let a valid report count after an invalid one in the last turn", async () => {
+    const s = await lastTurn(...report({ outcome: "great" }).calls, { name: "k8s__list" }, ...report().calls);
+
+    expect((await s.finished(s.alertId)).outcome).toBe("resolved");
+    expect(await s.results()).toEqual([expect.stringContaining("the report was not accepted"), "ok", "Outcome recorded."]);
+  });
+
+  it.each([
+    ["is invalid", report({ outcome: "great" }).calls, "the report was not accepted", []],
+    ["comes with a question", report().calls, "you asked a question in the same turn", [question]],
+  ])("stop it without making a call or asking anyone when the report of the last turn %s", async (_, reports, error, others) => {
+    const s = await lastTurn({ name: "k8s__list" }, { name: "k8s__restart" }, ...reports, ...others);
+
+    expect(await s.finished(s.alertId)).toMatchObject({ outcome: "limit_exceeded", dispatchPausedMs: 0 });
+    expect(s.made()).toEqual([]);
+    expect(await s.results()).toEqual([LIMIT_RESULT, LIMIT_RESULT, expect.stringContaining(error), ...others.map(() => LIMIT_RESULT)]);
+    expect(partsOf(await s.conversation(s.alertId), "question_request")).toEqual([]);
+    expect(s.llm.requests).toHaveLength(1);
+  });
+
+  it.each([
+    ["All done.", "the run was stopped because it reached the limit of 1 turn\n\nThe agent's last message: All done."],
+    ["", "the run was stopped because it reached the limit of 1 turn"],
+  ])("quote the last message in the summary when the last turn makes no calls: %j", async (content, summary) => {
+    const { run } = setup(await startLlm({ content }), { env: { HERMANO_MAX_TURNS: "1" } });
+    expect((await run()).delegation).toMatchObject({ outcome: "limit_exceeded", summary });
   });
 
   it("don't include tokens when the gateway reports none, which is logged once", async () => {

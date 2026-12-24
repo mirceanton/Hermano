@@ -75,7 +75,7 @@ export function agentNameOf(rule: RuleSnapshot): string | undefined {
 /** The tokens a delegation used, e.g. "1,200 input · 300 output · 1,500 total". Null when there is nothing to say: nothing was used yet, or an A2A agent handled it. */
 export function formatTokens({ inputTokens, outputTokens, totalTokens, tokensIncomplete }: Pick<Delegation, "inputTokens" | "outputTokens" | "totalTokens" | "tokensIncomplete">): string | null {
   if (totalTokens == null) return tokensIncomplete ? "Unknown: the LLM gateway doesn't report them" : null
-  const count = (tokens: number | null) => tokens?.toLocaleString() ?? "unknown"
+  const count = (tokens: number | null) => (tokens == null ? "unknown" : `${tokensIncomplete ? "at least " : ""}${tokens.toLocaleString()}`)
   const counts = `${count(inputTokens)} input · ${count(outputTokens)} output · ${count(totalTokens)} total`
-  return tokensIncomplete ? `At least ${counts}: the LLM gateway didn't report all of them` : counts
+  return tokensIncomplete ? `${counts}: the LLM gateway didn't report all of them` : counts
 }

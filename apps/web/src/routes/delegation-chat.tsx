@@ -4,7 +4,7 @@ import { useState, type FormEvent } from "react"
 import { Link, useParams } from "react-router"
 import { ConversationView } from "@/components/conversation-view"
 import { HitlRequestForm } from "@/components/hitl-form"
-import { DelegationReport } from "@/components/delegation-report"
+import { DelegationReport, DelegationTokens } from "@/components/delegation-report"
 import { StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
@@ -116,9 +116,13 @@ export function DelegationChatPage() {
         <p className="mt-4 text-sm text-muted-foreground">Still running — this updates automatically.</p>
       )}
 
-      {delegation.outcome && (
+      {delegation.outcome ? (
         <div className="mt-8 border-t pt-4">
           <DelegationReport delegation={delegation} />
+        </div>
+      ) : (
+        <div className="mt-4">
+          <DelegationTokens delegation={delegation} />
         </div>
       )}
     </div>
