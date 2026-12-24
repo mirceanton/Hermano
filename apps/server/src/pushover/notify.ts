@@ -144,6 +144,7 @@ export async function notifyDelegationOutcome(
   const label = {
     needs_human: "needs a human to deal with this alert",
     timed_out: "timed out trying to fix this alert",
+    limit_exceeded: "was stopped at a limit before it could fix this alert",
     unreported: "finished without reporting an outcome for this alert",
   }[outcome as string] ?? "failed to fix this alert";
   await client.send({

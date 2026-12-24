@@ -1,3 +1,4 @@
+import type { RunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AgentRunToolCallRow } from "../db/schema.js";
 import { getDelegation, yoloAuthor, type OutcomeReport } from "../delegate/queries.js";
@@ -5,7 +6,8 @@ import { McpServerError } from "../mcp/client.js";
 import { inputQuestion } from "./approval.js";
 import { ASK_TOOL, parseQuestions } from "./ask.js";
 import { parseArguments, type LlmClient } from "./llm.js";
-import { REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
+import { reachedLimits } from "./limits.js";
+import { LIMIT_RESULT, REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
 import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
 import { isQuestion, isValidQuestion } from "./requests.js";
 import { loadRun, markCallStarted, requestInput, saveCallResult, saveDecisions, saveReport, saveTurn, saveUserMessage, toMessages, type RunState } from "./store.js";
@@ -16,7 +18,7 @@ import type { RunTools } from "./tools.js";
  * with the delegation. A run awaiting input continues, by running the loop
  * again, once a person has answered: `question` is what they were asked.
  */
-export type RunEnd = { type: "reported"; report: OutcomeReport } | { type: "unreported"; summary: string } | { type: "awaiting_input"; question: string };
+export type RunEnd = { type: "reported"; report: OutcomeReport } | { type: "unreported" | "limit_exceeded"; summary: string } | { type: "awaiting_input"; question: string };
 
 /** Another process, which should have been stopped first, is running the same delegation. It is that one's to finish. */
 export class RunTakenOverError extends Error {}
@@ -26,6 +28,7 @@ export interface RunContext {
   delegationId: number;
   llm: LlmClient;
   tools: RunTools;
+  limits: RunLimits;
   /** Stops the run, including a request in flight; its reason is thrown. Nothing is stored after that. */
   signal: AbortSignal;
 }
@@ -36,21 +39,39 @@ export interface RunContext {
  * result: a tool call that has none yet, else another turn of the model. So it
  * also continues a run that was interrupted by a restart, whatever it was doing.
  * Questions, and calls that need a person's approval, wait until nothing else is left to run.
+ * No turn follows the one that reaches a limit. It is only finished if it ends with a report.
  */
 export async function runLoop(ctx: RunContext): Promise<RunEnd> {
-  const { db, delegationId, llm, tools, signal } = ctx;
+  const { db, delegationId, llm, tools, limits, signal } = ctx;
   for (;;) {
     signal.throwIfAborted();
     const run = loadRun(db, delegationId);
     const last = run.steps.at(-1);
+    const turns = run.steps.filter((step) => step.kind === "turn").length;
+    const limit = reachedLimits(turns, getDelegation(db, delegationId)?.totalTokens ?? null, limits);
+
+    const calls = last?.kind === "turn" ? last.calls : [];
+    // Any call started below gets a result before the next round, so this one was in progress when Hermano stopped. It may have taken effect: it must never be made again.
+    const interrupted = calls.find((call) => call.state === "started");
+    if (interrupted) {
+      saveCallResult(db, delegationId, interrupted, UNKNOWN_RESULT);
+      continue;
+    }
+
+    if (limit && !willReport(calls)) {
+      // The model won't see any result, so nothing is run and nobody is asked.
+      const call = calls.find((candidate) => candidate.state !== "done");
+      if (!call) {
+        const words = calls.length === 0 ? lastWords(run) : null;
+        return { type: "limit_exceeded", summary: `the run was stopped because it reached the limit of ${limit}${words ? `\n\nThe agent's last message: ${words}` : ""}` };
+      }
+      // Of a report, the result says why it isn't accepted.
+      if (call.name === REPORT_TOOL_NAME) await executeCall(ctx, call, calls);
+      else saveCallResult(db, delegationId, call, LIMIT_RESULT);
+      continue;
+    }
 
     if (last?.kind === "turn") {
-      // Any call started below gets a result before the next round, so this one was in progress when Hermano stopped. It may have taken effect: it must never be made again.
-      const interrupted = last.calls.find((call) => call.state === "started");
-      if (interrupted) {
-        saveCallResult(db, delegationId, interrupted, UNKNOWN_RESULT);
-        continue;
-      }
       const open = callsToFinish(last.calls);
       const call = open.find((candidate) => !mustAsk(ctx, candidate));
       if (call) {
@@ -63,7 +84,7 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
         return { type: "awaiting_input", question: inputQuestion(open) };
       }
       if (last.calls.length === 0) {
-        if (run.steps.some((step) => step.kind === "reminder")) return { type: "unreported", summary: lastWords(run) };
+        if (run.steps.some((step) => step.kind === "reminder")) return { type: "unreported", summary: lastWords(run) ?? "the agent finished without reporting an outcome" };
         saveUserMessage(db, delegationId, "reminder", REPORT_REMINDER);
         continue;
       }
@@ -71,7 +92,9 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
 
     const turn = await llm.complete({ model: run.model, messages: toMessages(run), tools: [REPORT_TOOL, ASK_TOOL, ...tools.definitions()] }, signal);
     signal.throwIfAborted();
-    saveTurn(db, delegationId, turn);
+    if (saveTurn(db, delegationId, turn)) {
+      console.warn(`delegate: the LLM gateway didn't report the token usage of a turn of delegation ${delegationId}; the token limit only counts what it does report`);
+    }
   }
 }
 
@@ -81,6 +104,15 @@ function callsToFinish(calls: AgentRunToolCallRow[]): AgentRunToolCallRow[] {
   if (calls.some(isValidQuestion)) return open;
   const reportIndex = open.findIndex((call) => call.name === REPORT_TOOL_NAME);
   return reportIndex === -1 ? open : open.slice(0, Math.max(reportIndex, 1));
+}
+
+/** Whether finishing a turn's calls ends the run with a report: one that is still to be made and will be accepted (see executeCall). */
+function willReport(calls: AgentRunToolCallRow[]): boolean {
+  if (calls.some(isValidQuestion)) return false;
+  return calls.some((call) => {
+    const args = call.name === REPORT_TOOL_NAME && call.state !== "done" && parseArguments(call.arguments);
+    return !!args && "report" in parseReport(args);
+  });
 }
 
 /** Whether a person has to approve a call first or, if it is a question, answer it. Not one that would fail anyway: nobody should be asked about it. */
@@ -143,12 +175,12 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
   return null;
 }
 
-/** The last thing the model said. */
-function lastWords(run: RunState): string {
+/** The last thing the model said, if it said anything. */
+function lastWords(run: RunState): string | null {
   for (const step of [...run.steps].reverse()) {
     if (step.kind !== "turn") continue;
     const text = typeof step.message.content === "string" ? step.message.content.trim() : "";
     if (text || step.message.refusal) return text || step.message.refusal!;
   }
-  return "the agent finished without reporting an outcome";
+  return null;
 }

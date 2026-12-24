@@ -100,7 +100,7 @@ profiles:
     expect((await app.inject({ method: "POST", url: "/api/webhook", payload })).statusCode).toBe(200);
     return db.select().from(alerts).where(eq(alerts.fingerprint, fingerprint)).get()!.id;
   };
-  const addRule = (input: { profile?: string | null; agentId?: number | null; dispatchTimeoutMs?: number; awaitingInputTimeoutMs?: number; messageTemplate?: string; yolo?: boolean } = {}) =>
+  const addRule = (input: { profile?: string | null; agentId?: number | null; dispatchTimeoutMs?: number; awaitingInputTimeoutMs?: number; maxTurns?: number; maxTokens?: number; messageTemplate?: string; yolo?: boolean } = {}) =>
     createRule(db, { name: "disks", matchers: { alertname: "Disk" }, enabled: true, agentId: null, ...input });
   const latest = (alertId: number) => getLatestDelegation(db, alertId)!;
   const finished = (alertId: number) =>

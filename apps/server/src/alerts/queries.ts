@@ -32,6 +32,10 @@ export function toDelegation(d: DelegationRow): Delegation {
     rootCause: d.rootCause,
     actionsTaken: d.actionsTaken,
     followUp: d.followUp,
+    inputTokens: d.inputTokens,
+    outputTokens: d.outputTokens,
+    totalTokens: d.totalTokens,
+    tokensIncomplete: d.tokensIncomplete,
     createdAt: d.createdAt.getTime(),
   };
 }

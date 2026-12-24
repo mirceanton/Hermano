@@ -1,6 +1,7 @@
 import { EventEmitter, once } from "node:events";
 import type { DelegationOutcome, HitlDecision } from "@hermano/shared";
 import { InvalidDecisionError } from "../a2a/hitl.js";
+import type { RunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AlertRow, DelegationRow } from "../db/schema.js";
 import type { ProfileConfig, ProfilesConfig } from "../profiles/config.js";
@@ -15,6 +16,7 @@ import {
   delegationDeadline,
   DelegationNotFoundError,
   DelegationNotRunningError,
+  delegationLimits,
   delegationTimeouts,
   enableYolo,
   getDelegation,
@@ -118,6 +120,8 @@ export interface BuiltinRunOptions {
   /** The first message to the model: the rendered message template. */
   prompt: string;
   timeouts: DelegationTimeouts;
+  /** The default limits, which the delegation's own win over. */
+  limits: RunLimits;
   onOutcome?: ((alert: AlertRow, outcome: DelegationOutcome, summary: string, details?: OutcomeDetails) => void) | undefined;
   /** Called when the run starts waiting for a person, with what it asks them. */
   onAwaitingInput?: ((alert: AlertRow, delegationId: number, question: string) => void) | undefined;
@@ -162,7 +166,7 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
       // Comes first because a resumed run may be waiting already, which was notified when it started to.
       await untilAnswered(db, delegation.id, active);
       deadline.recheck();
-      const end = await runUntilItStops(db, config, profile, alert, delegation.id, signal, opts);
+      const end = await runUntilItStops(db, config, profile, alert, delegation, signal, opts);
       if (end?.type !== "awaiting_input") {
         if (end) finish(db, alert, delegation.id, end, opts);
         return;
@@ -206,10 +210,11 @@ async function runUntilItStops(
   config: ProfilesConfig,
   profile: ProfileConfig,
   alert: AlertRow,
-  delegationId: number,
+  delegation: DelegationRow,
   signal: AbortSignal,
   opts: BuiltinRunOptions,
 ): Promise<RunEnd | null> {
+  const delegationId = delegation.id;
   const tools = await RunTools.connect(config, profile, signal);
   try {
     if (getDelegation(db, delegationId)?.dispatchedAt == null) {
@@ -217,7 +222,7 @@ async function runUntilItStops(
       console.info(`delegate: running ${alert.fingerprint} with profile ${profile.name}`);
     }
     const llm = new LlmClient(config.llms.get(profile.llm)!, config.redact);
-    return await runLoop({ db, delegationId, llm, tools, signal });
+    return await runLoop({ db, delegationId, llm, tools, limits: delegationLimits(delegation, opts.limits), signal });
   } finally {
     const closed = tools.close();
     // The process is about to end, and the servers should still be told that the call in progress and the session are over.
@@ -231,8 +236,8 @@ async function untilAnswered(db: DbClient, delegationId: number, { controller: {
 }
 
 function finish(db: DbClient, alert: AlertRow, delegationId: number, end: Exclude<RunEnd, { type: "awaiting_input" }>, opts: BuiltinRunOptions): void {
-  if (end.type === "unreported") {
-    record(db, alert, delegationId, "unreported", end.summary, opts);
+  if (end.type !== "reported") {
+    record(db, alert, delegationId, end.type, end.summary, opts);
     return;
   }
   const { outcome, summary, ...details } = end.report;

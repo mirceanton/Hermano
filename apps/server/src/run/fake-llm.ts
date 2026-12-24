@@ -9,6 +9,8 @@ export interface ScriptedTurn {
   extra?: Record<string, unknown>;
   /** `args` is sent as JSON, or as it is when it's a string. */
   calls?: { name: string; args?: unknown; id?: string }[];
+  /** The usage to report as is, or null to report none. By default 10 input and 5 output tokens. */
+  usage?: unknown;
   /** Answer with this status and body instead of a turn. */
   failure?: { status: number; body: unknown };
   /** Never answer. */
@@ -53,7 +55,7 @@ export class FakeLlm {
     await new Promise((resolve) => this.server?.close(resolve));
   }
 
-  private completion({ content = null, extra, calls }: ScriptedTurn) {
+  private completion({ content = null, extra, calls, usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 } }: ScriptedTurn) {
     const toolCalls = calls?.map(({ name, args = {}, id = `call-${++this.callCounter}` }) => ({
       id,
       type: "function",
@@ -65,6 +67,7 @@ export class FakeLlm {
       created: 0,
       model: "fake",
       choices: [{ index: 0, finish_reason: toolCalls ? "tool_calls" : "stop", message: { role: "assistant", content, refusal: null, ...extra, ...(toolCalls && { tool_calls: toolCalls }) } }],
+      ...(usage !== null && { usage }),
     };
   }
 }

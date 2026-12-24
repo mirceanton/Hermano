@@ -1,4 +1,4 @@
-import type { RuleSnapshot } from "@hermano/shared"
+import type { Delegation, RuleSnapshot } from "@hermano/shared"
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
@@ -70,4 +70,12 @@ export function truncate(s: string, max: number): string {
 /** The agent a delegation went to, falling back to the legacy profile name that old history carries instead. */
 export function agentNameOf(rule: RuleSnapshot): string | undefined {
   return rule.agent ?? rule.profile
+}
+
+/** The tokens a delegation used, e.g. "1,200 input · 300 output · 1,500 total". Null when there is nothing to say: nothing was used yet, or an A2A agent handled it. */
+export function formatTokens({ inputTokens, outputTokens, totalTokens, tokensIncomplete }: Pick<Delegation, "inputTokens" | "outputTokens" | "totalTokens" | "tokensIncomplete">): string | null {
+  if (totalTokens == null) return tokensIncomplete ? "Unknown: the LLM gateway doesn't report them" : null
+  const count = (tokens: number | null) => (tokens == null ? "unknown" : `${tokensIncomplete ? "at least " : ""}${tokens.toLocaleString()}`)
+  const counts = `${count(inputTokens)} input · ${count(outputTokens)} output · ${count(totalTokens)} total`
+  return tokensIncomplete ? `${counts}: the LLM gateway didn't report all of them` : counts
 }

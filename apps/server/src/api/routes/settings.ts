@@ -22,6 +22,7 @@ function toSettingsResponse(config: Config, db: DbClient): SettingsResponse {
       awaitingInputTimeoutMs: { value: dispatch.awaitingInputTimeoutMs, locked: locks.awaitingInputTimeoutMs },
       pollIntervalMs: { value: dispatch.pollIntervalMs, locked: locks.pollIntervalMs },
     },
+    limits: config.limits,
     messageTemplate: {
       value: effectiveMessageTemplate(null, settings.messageTemplate),
       builtIn: DEFAULT_MESSAGE_TEMPLATE,

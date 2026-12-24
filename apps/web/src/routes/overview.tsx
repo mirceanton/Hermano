@@ -25,6 +25,7 @@ const OUTCOME_TILES: Array<{ outcome: DelegationOutcome; label: string }> = [
   { outcome: "needs_human", label: "Needs Human" },
   { outcome: "failed", label: "Failed" },
   { outcome: "timed_out", label: "Timed Out" },
+  { outcome: "limit_exceeded", label: "Limit Exceeded" },
   { outcome: "cancelled", label: "Cancelled" },
   { outcome: "dispatch_failed", label: "Dispatch Failed" },
   { outcome: "unreported", label: "Unreported" },
