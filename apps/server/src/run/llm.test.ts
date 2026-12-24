@@ -144,4 +144,50 @@ describe("LlmClient", () => {
     expect(result).toBeInstanceOf(LlmError);
     expect((result as LlmError).message).toBe(message);
   });
+
+  it.each([
+    [400, { message: "Too much.", code: "context_length_exceeded" }],
+    [400, { message: "This model's maximum context length is 8192 tokens, however you requested 9000 tokens" }],
+    [400, { message: "prompt is too long: 210000 tokens > 200000 maximum" }],
+    [400, { message: "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)." }],
+    [400, { message: "the request exceeds the available context size", type: "exceed_context_size_error" }],
+    [413, { message: "Payload Too Large" }],
+    [400, { message: "input length and `max_tokens` exceed context limit: 199000 + 8000 > 200000" }],
+    [400, { message: "This model's maximum prompt length is 131072 but the request contains 140000 tokens." }],
+    [422, { message: "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4097. Given: 5000 `inputs` tokens" }],
+    [400, { message: "Your input exceeds the context window of this model." }],
+    [400, { message: "Please reduce the length of the messages or completion." }],
+    [400, { message: "Range of input length should be [1, 30720]" }],
+    [400, { message: "The input (9000 tokens) is longer than the model's context length (8192 tokens)." }],
+    [400, { message: "The number of tokens to keep from the initial prompt is greater than the context length. Try to load the model with a larger context length" }],
+    [400, { message: "litellm.ContextWindowExceededError: litellm.BadRequestError: upstream said no" }],
+    [400, { message: "Upstream error: context_length_exceeded" }],
+    [200, { message: "Upstream failed.", code: 500, type: "context_length_exceeded" }],
+    [200, { message: "maximum context length exceeded" }],
+  ])("says so when the gateway rejects a request as too long: HTTP %i %o", async (status, error) => {
+    const { result } = await complete({ failure: { status, body: { error } } });
+    expect((result as LlmError).message).toMatch(/^the LLM request failed: the conversation is too long for the model; .*contextLimit/);
+    expect((result as LlmError).message).toContain(error.message);
+    expect((result as LlmError).tooLong).toBe(true);
+  });
+
+  it.each([
+    [413, { message: "Request too large for tokens per minute", code: "rate_limit_exceeded" }],
+    [413, { message: "Request too large for model on tokens per min (TPM): Limit 30000" }],
+    [200, { message: "Request too large for model on tokens per min (TPM): Limit 30000" }],
+    [200, { message: "Your input is too long for now", code: 429 }],
+    [200, { message: "Your input is too long for now", code: "429" }],
+    [400, { message: "Rate limit: too many tokens in the last minute" }],
+    [400, { message: `invalid tool arguments: {"q":"grep context_length_exceeded nginx.log"}` }],
+    [200, { message: "litellm.APIError: worker died while handling ContextWindowExceededError", code: 500 }],
+    [200, { message: "failed to load model: unable to allocate context size 8192: out of memory", code: 500 }],
+    [200, { message: "This model's maximum context length could not be determined", code: 502 }],
+    [400, { message: `invalid tool arguments: {"q":"grep 'request too large' nginx.log"}` }],
+    [400, { message: `invalid tool arguments: {"q":"prompt is too long: 9 tokens"}` }],
+  ])("doesn't take another problem for a request that is too long: HTTP %i %o", async (status, error) => {
+    const { result } = await complete({ failure: { status, body: { error } } });
+    expect(result).toBeInstanceOf(LlmError);
+    expect((result as LlmError).tooLong).toBe(false);
+    expect((result as LlmError).message).not.toContain("contextLimit");
+  });
 });

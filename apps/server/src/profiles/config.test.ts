@@ -30,6 +30,7 @@ profiles:
     default: true
     llm: gateway
     model: some-model
+    contextLimit: 200000
     systemPrompt: You look after a homelab cluster...
     defaultPolicy: allow
     mcpServers:
@@ -80,6 +81,7 @@ describe("parseProfilesConfig", () => {
       isDefault: true,
       llm: "gateway",
       model: "some-model",
+      contextLimit: 200_000,
       systemPrompt: "You look after a homelab cluster...",
       defaultPolicy: "allow",
       mcpServers: new Map([
@@ -87,6 +89,10 @@ describe("parseProfilesConfig", () => {
         ["grafana", {}],
       ]),
     });
+  });
+
+  it("assumes a context limit of 128,000 tokens in a profile without one", () => {
+    expect(parseProfilesConfig(FULL, ENV).profiles.get("careful")?.contextLimit).toBe(128_000);
   });
 
   it("asks before every tool in a profile without a defaultPolicy", () => {
@@ -137,6 +143,8 @@ describe("parseProfilesConfig", () => {
     ["a padded tool name", profile('    mcpServers: { kubernetes: { tools: { " a": deny } } }'), /tools\. a:.*spaces/],
     ["a reference in a key", "mcpServers:\n  ${LLM_API_KEY}: { url: http://k8s/mcp }", /mcpServers: \$\{LLM_API_KEY\}.*key/],
     ["an undefined alias", "llms: {}\nmcpServers: *nope", /invalid YAML.*line 2/],
+    ["a context limit that is too small", profile("    contextLimit: 128"), /profiles\.sre\.contextLimit: must be at least 4000 tokens/],
+    ["a context limit that isn't a whole number", profile("    contextLimit: 128k"), /profiles\.sre\.contextLimit: must be a whole number of tokens/],
     ["an invalid header name", server('headers: { "X A": b }'), /headers.*header name/],
   ])("rejects %s, naming the problem", (_label, yaml, message) => {
     expect(() => parseProfilesConfig(yaml, { ...ENV, EMPTY: "" })).toThrow(message);

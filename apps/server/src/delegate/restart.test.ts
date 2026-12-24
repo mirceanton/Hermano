@@ -224,6 +224,24 @@ describe("a run interrupted by a restart", () => {
     expect(after!.headers.authorization).toBe("Bearer new-secret");
   });
 
+  it("sends the same request again, with the same old results left out, even if the context limit was changed since", async () => {
+    const mcp = await startMcp({ tools: [tool("read")], onCall: () => text("x".repeat(9_000)) });
+    const read = { calls: [{ name: "k8s__read" }] };
+    const llm = await startLlm(read, read, { ...read, usage: { prompt_tokens: 12_000, completion_tokens: 5 } }, hang, report());
+    const { first, start, kill } = restartable(llm, { servers: { k8s: { url: mcp.url } }, profile: { contextLimit: 20_000 } });
+    first.addRule();
+    const alertId = await first.fire();
+    await vi.waitFor(() => expect(llm.requests).toHaveLength(4));
+    kill();
+
+    const app = start({ profile: { contextLimit: 100_000 } });
+
+    expect((await app.finished(alertId)).outcome).toBe("resolved");
+    const [before, after] = llm.requests.slice(-2);
+    expect(after!.body).toEqual(before!.body);
+    expect(toolResults(after!.body.messages)[0]).toContain("left out by Hermano");
+  });
+
   it("never repeats a tool call that was in progress, whose result it says is unknown", async () => {
     const mcp = await startMcp({ tools: ["restart", "list"].map(tool), onCall: (name) => (name === "restart" ? never() : text("ok")) });
     const llm = await startLlm({ calls: [{ name: "k8s__restart" }, { name: "k8s__list" }] }, report());
