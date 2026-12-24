@@ -23,6 +23,8 @@ export interface FakeMcpServerOptions {
 /** A Streamable HTTP MCP server with sessions that lists the given tools and records the requests and tool calls it got. */
 export class FakeMcpServer {
   readonly requests: { method: string; headers: IncomingHttpHeaders }[] = [];
+  /** The methods of the JSON-RPC messages it got, in order. */
+  readonly messages: string[] = [];
   /** Requests the client gave up on before they were answered. */
   dropped = 0;
   readonly calls: { name: string; args: Record<string, unknown> }[] = [];
@@ -83,6 +85,11 @@ export class FakeMcpServer {
       });
     }
     await server.connect(transport);
+    const { onmessage } = transport;
+    transport.onmessage = (message, extra) => {
+      if ("method" in message) this.messages.push(message.method);
+      onmessage?.(message, extra);
+    };
     return transport;
   }
 }

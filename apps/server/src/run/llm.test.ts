@@ -80,6 +80,20 @@ describe("LlmClient", () => {
     expect(JSON.stringify(message)).not.toMatch(/p\\*"1/);
   });
 
+  it("doesn't keep a secret that parsing the arguments drops or rounds", async () => {
+    const secret = "12345678901234567890";
+    const { result } = await complete(
+      { calls: [{ name: "a", args: `{"q":"${secret}","q":"x"}` }, { name: "b", args: `{"ids":[${secret}]}` }] },
+      { redact: (text) => text.replaceAll(secret, "***") },
+    );
+    const { toolCalls, message } = result as Exclude<typeof result, LlmError>;
+    expect(toolCalls.map((call) => [call.arguments, call.argumentsRedacted])).toEqual([
+      ['{"q":"x"}', true],
+      ['{"ids":["***"]}', true],
+    ]);
+    expect(JSON.stringify(message)).not.toContain("1234567890");
+  });
+
   it("tolerates arguments sent as an object and empty entries among the tool calls", async () => {
     const tool_calls = [null, { id: "x", type: "function", function: { name: "a", arguments: { ns: "default" } } }, { id: "y", function: null }, { id: "z", function: { name: "b", arguments: null } }];
     const { result } = await complete({ extra: { tool_calls } });

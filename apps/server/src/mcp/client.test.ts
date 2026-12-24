@@ -246,9 +246,8 @@ describe("McpConnection", () => {
     expect((await errorOf(connection.callTool("fail", {}, signal))).message).toBe("sent [redacted] for ${SECRET}");
   });
 
-  const cancelledDuring = async (connection: Awaited<ReturnType<typeof connect>>["connection"], waiting: () => void) => {
-    const controller = new AbortController();
-    const call = connection.callTool("pods_delete", {}, controller.signal);
+  const cancelledDuring = async (connection: Awaited<ReturnType<typeof connect>>["connection"], waiting: () => void, tool = "pods_delete", controller = new AbortController()) => {
+    const call = connection.callTool(tool, {}, controller.signal);
     await vi.waitFor(waiting, { interval: 1 });
     controller.abort(new Error("cancelled"));
     await expect(call).rejects.toThrow("cancelled");
@@ -305,6 +304,20 @@ describe("McpConnection", () => {
       vi.useRealTimers();
     }
     await vi.waitFor(() => expect(cancelled).toBe(true));
+    expect(server.messages.at(-1)).toBe("notifications/cancelled");
+  });
+
+  it("only tells the server that a call is cancelled while it is running", async () => {
+    const { server, connection } = await connect((name) => (name === "slow" ? new Promise(() => {}) : { content: [] }));
+    const controller = new AbortController();
+    await connection.callTool("quick", {}, controller.signal);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(server.messages.at(-1)).toBe("tools/call");
+
+    await cancelledDuring(connection, () => expect(server.calls).toHaveLength(2), "slow", controller);
+    await vi.waitFor(() => expect(server.messages.at(-1)).toBe("notifications/cancelled"));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    expect(server.messages.filter((method) => method === "notifications/cancelled")).toHaveLength(1);
   });
 
   it("reports a server that has gone away as a failed call", async () => {

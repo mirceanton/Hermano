@@ -93,11 +93,15 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
       // Also aborted once the call has ended some other way, e.g. timed out: it must not reach the server after that either.
       const ended = new AbortController();
       const callSignal = AbortSignal.any([signal, ended.signal]);
+      // The SDK gets a signal of its own, detached once the call has ended: it never stops listening, and would report finished calls as cancelled too.
+      const cancelled = new AbortController();
+      const cancel = () => cancelled.abort(signal.reason);
+      signal.addEventListener("abort", cancel);
       let result: CallToolResult;
       try {
         // Not client.callTool(), for the same reason as in connectAndList().
         result = await requestSignal.run(callSignal, () =>
-          client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { signal: callSignal, timeout: TOOL_CALL_TIMEOUT_MS }),
+          client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { signal: cancelled.signal, timeout: TOOL_CALL_TIMEOUT_MS }),
         );
       } catch (err) {
         signal.throwIfAborted();
@@ -106,6 +110,7 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
         }
         throw toError(err, MAX_TOOL_ERROR_LENGTH);
       } finally {
+        signal.removeEventListener("abort", cancel);
         ended.abort();
       }
       const text = clean(resultText(result));

@@ -140,9 +140,15 @@ function redactArguments(raw: unknown, redact: (text: string) => string): Pick<L
   const json = typeof raw === "string" ? raw : JSON.stringify(raw ?? "").replace(/^""$/, "");
   // Redacted value by value: replacing text in the JSON itself could break it, and would miss a secret that is escaped in it.
   const parsed = parseArguments(json);
-  const before = parsed ? JSON.stringify(parsed) : json;
-  const after = parsed ? JSON.stringify(redactDeep(parsed, redact)) : redact(json);
-  return after === before ? { arguments: json, argumentsRedacted: false } : { arguments: after, argumentsRedacted: true };
+  if (!parsed) return { arguments: redact(json), argumentsRedacted: redact(json) !== json };
+  // Large numbers are redacted as they were written: parsing rounds them, which would leave most of the digits.
+  const exact = JSON.parse(json.trim() || "{}", (_key, value, context?: { source?: string }) => {
+    const source = typeof value === "number" ? context?.source : undefined;
+    return source && redact(source) !== source ? redact(source) : value;
+  });
+  const after = JSON.stringify(redactDeep(exact, redact));
+  // The text itself is checked as well: it may hold a secret that parsing drops, as the value of a repeated key.
+  return after === JSON.stringify(parsed) && redact(json) === json ? { arguments: json, argumentsRedacted: false } : { arguments: after, argumentsRedacted: true };
 }
 
 function toTurn(raw: ChatCompletionMessage, redact: (text: string) => string, offered: Set<string>): LlmTurn {

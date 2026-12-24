@@ -207,6 +207,8 @@ What counts as a credential:
 - when it looks like one (long, or a mix of digits, upper and lower case): any other header's value, and a variable used in the path or query of a URL. Such a variable also counts if its name, or the query parameter it is used in, suggests a credential, so name it e.g. `HOOK_TOKEN`;
 - never: host names, client IDs, scopes, and short plain header values such as a tenant.
 
+If a gateway needs no key, leave `apiKey` out rather than setting a placeholder such as `ollama`: that word would be blanked out everywhere, and tool calls containing it refused.
+
 ## Agent contract
 
 Everything an agent runtime needs to work with Hermano. Any [A2A](https://a2a-protocol.org)-compliant runtime that meets it can handle your alerts; Hermano has no runtime-specific behaviour apart from the optional human-in-the-loop extension described under [Human input](#human-input).
