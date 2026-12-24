@@ -4,6 +4,7 @@ import { initOidcClient } from "./auth/oidc.js";
 import { loadConfig, type Config } from "./config.js";
 import { createDbClient } from "./db/client.js";
 import { runMigrations } from "./db/migrate.js";
+import { suspendRuns } from "./delegate/builtin.js";
 import { resumeRunningDelegations, startSweeper } from "./delegate/delegate.js";
 import { defaultProfileName } from "./profiles/config.js";
 import { startReconciler } from "./reconcile/reconcile.js";
@@ -70,16 +71,17 @@ async function main(): Promise<void> {
   app.addHook("onClose", async () => {
     stopSweeper();
     stopReconciler();
+    await suspendRuns();
   });
 
   await app.listen({ port: config.port, host: "0.0.0.0" });
 
   // Graceful shutdown: stop accepting new connections and run onClose hooks
-  // (including the sweeper above) before exiting. In-flight dispatchOne
+  // (including the sweeper above) before exiting. Runs of the built-in agent
+  // are stopped there without an outcome, for the next boot to resume. In-flight dispatchOne
   // workers (see delegate.ts) are not awaited here — they poll an A2A task
   // to completion with no cancellation hook, so waiting on them would need
-  // its own bounded grace period; the sweeper's crash-recovery sweep on next
-  // boot already resolves any delegation abandoned mid-flight. A repeated
+  // its own bounded grace period; the next boot re-attaches to their tasks. A repeated
   // signal while shutdown is already in progress is a no-op.
   let shuttingDown = false;
   for (const signal of ["SIGTERM", "SIGINT"] as const) {

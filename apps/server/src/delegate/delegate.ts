@@ -174,9 +174,7 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
   for (const alert of alertsToDispatch) {
     const delegation = getLatestDelegation(db, alert.id);
     if (delegation && usesProfile(delegation)) {
-      void dispatchToProfile(db, config, alert, delegation, opts).catch((err) => {
-        console.error(`delegate: unexpected error running alert ${alert.fingerprint}`, err);
-      });
+      runOnProfile(db, config, alert, delegation, opts);
       continue;
     }
     const client = clientForDelegation(db, delegation);
@@ -189,9 +187,15 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
   }
 }
 
-async function dispatchToProfile(db: DbClient, config: Config, alert: AlertRow, delegation: DelegationRow, opts: DispatchOptions): Promise<void> {
-  const prompt = renderDelegationBody(db, alert, delegation, opts.publicUrl ?? "");
-  await runDelegation(db, config.profiles, alert, delegation, { prompt, timeouts: globalTimeouts(opts), onOutcome: opts.onOutcome, onAwaitingInput: opts.onAwaitingInput });
+/** Starts, or after a restart resumes, the built-in agent's run for a delegation. Returns immediately. */
+function runOnProfile(db: DbClient, config: Config, alert: AlertRow, delegation: DelegationRow, opts: DispatchOptions): void {
+  const run = async () => {
+    const prompt = renderDelegationBody(db, alert, delegation, opts.publicUrl ?? "");
+    await runDelegation(db, config.profiles, alert, delegation, { prompt, timeouts: globalTimeouts(opts), onOutcome: opts.onOutcome, onAwaitingInput: opts.onAwaitingInput });
+  };
+  void run().catch((err) => {
+    console.error(`delegate: unexpected error running alert ${alert.fingerprint}`, err);
+  });
 }
 
 /**
@@ -407,10 +411,11 @@ async function trackTask(
  * agent it was sent to, with its original deadline (dispatch time + dispatch
  * timeout + time spent waiting, or when it started waiting + the awaiting-input
  * timeout; not restarted). One whose agent has since been deleted is failed with that
- * reason; a task the agent no longer knows fails too. A run of the built-in
- * agent can't be resumed yet, so it is failed as well. Other delegations without a
- * task ID (still pending) are left to the sweeper. Like dispatch(), it
- * returns immediately and the trackers run on their own.
+ * reason; a task the agent no longer knows fails too. A delegation to an agent
+ * without a task ID (still pending) is left to the sweeper. Runs of the built-in
+ * agent continue from their last saved step, under the same deadlines, and
+ * those that hadn't started yet do so now. Like dispatch(), it
+ * returns immediately and the trackers and runs go on by themselves.
  */
 export function resumeRunningDelegations(db: DbClient, config: Config): void {
   const opts = effectiveDispatchOptions(db, config);
@@ -418,13 +423,14 @@ export function resumeRunningDelegations(db: DbClient, config: Config): void {
     .select({ delegation: delegations, alert: alerts })
     .from(delegations)
     .innerJoin(alerts, eq(delegations.alertId, alerts.id))
-    .where(inArray(delegations.state, ["running", "awaiting_input"]))
+    .where(inArray(delegations.state, ["pending", "running", "awaiting_input"]))
     .all();
 
   for (const { delegation, alert } of rows) {
     if (usesProfile(delegation)) {
-      const summary = "the run was interrupted by a restart of Hermano";
-      if (recordDelegationOutcome(db, alert.id, "failed", summary, delegation.id)) opts.onOutcome?.(alert, "failed", summary);
+      if (cancelIfResolvedMeanwhile(db, alert, delegation)) continue;
+      console.info(`delegate: resuming the ${delegation.state} run for ${alert.fingerprint}`);
+      runOnProfile(db, config, alert, delegation, opts);
       continue;
     }
     if (!delegation.runId) continue;
@@ -440,6 +446,20 @@ export function resumeRunningDelegations(db: DbClient, config: Config): void {
       console.error(`delegate: unexpected error resuming task ${taskId} for ${alert.fingerprint}`, err);
     });
   }
+}
+
+/**
+ * Cancels the built-in agent's delegation if its alert resolved before the run started, or
+ * while it waited for input but Hermano stopped before cancelling it (see
+ * cancelAwaitingForResolvedAlerts). A run that only asked after its alert resolved keeps waiting.
+ */
+function cancelIfResolvedMeanwhile(db: DbClient, alert: AlertRow, { id, state, awaitingSince }: DelegationRow): boolean {
+  if (!alert.resolvedAt) return false;
+  if (state === "pending") cancelRunningDelegation(db, alert.id, "alert resolved before the run started", ["pending"]);
+  else if (state === "awaiting_input" && awaitingSince && alert.resolvedAt >= awaitingSince) cancelAwaitingDelegation(db, alert.id, "alert resolved before input was given", id);
+  else return false;
+  console.info(`delegate: cancelled delegation ${id}, its alert ${alert.fingerprint} resolved`);
+  return true;
 }
 
 /**

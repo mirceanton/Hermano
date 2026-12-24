@@ -5,7 +5,7 @@ import { McpServerError } from "../mcp/client.js";
 import { inputQuestion } from "./approval.js";
 import { ASK_TOOL, parseQuestions } from "./ask.js";
 import { parseArguments, type LlmClient } from "./llm.js";
-import { REPORT_REMINDER } from "./prompt.js";
+import { REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
 import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
 import { isQuestion, isValidQuestion } from "./requests.js";
 import { loadRun, markCallStarted, requestInput, saveCallResult, saveDecisions, saveReport, saveTurn, saveUserMessage, toMessages, type RunState } from "./store.js";
@@ -30,7 +30,8 @@ export interface RunContext {
 /**
  * Runs the built-in agent on a delegation whose run has been started. Every
  * round takes the one step that follows from what is stored, and stores its
- * result: a tool call that has none yet, else another turn of the model.
+ * result: a tool call that has none yet, else another turn of the model. So it
+ * also continues a run that was interrupted by a restart, whatever it was doing.
  * Questions, and calls that need a person's approval, wait until nothing else is left to run.
  */
 export async function runLoop(ctx: RunContext): Promise<RunEnd> {
@@ -41,6 +42,12 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
     const last = run.steps.at(-1);
 
     if (last?.kind === "turn") {
+      // Any call started below gets a result before the next round, so this one was in progress when Hermano stopped. It may have taken effect: it must never be made again.
+      const interrupted = last.calls.find((call) => call.state === "started");
+      if (interrupted) {
+        saveCallResult(db, delegationId, interrupted, UNKNOWN_RESULT);
+        continue;
+      }
       const open = callsToFinish(last.calls);
       const call = open.find((candidate) => !mustAsk(ctx, candidate));
       if (call) {
