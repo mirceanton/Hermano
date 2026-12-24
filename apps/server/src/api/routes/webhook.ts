@@ -3,7 +3,7 @@ import type { WebhookIngestResult } from "@hermano/shared";
 import type { Config } from "../../config.js";
 import type { AlertRow } from "../../db/schema.js";
 import type { DbClient } from "../../db/client.js";
-import { cancelAwaitingForResolvedAlerts, dispatchWithEffectiveConfig } from "../../delegate/delegate.js";
+import { cancelWaitingForResolvedAlerts, dispatchWithEffectiveConfig } from "../../delegate/delegate.js";
 import { processWebhook } from "../../ingest/ingest.js";
 import { webhookPayloadSchema } from "../../ingest/payload.js";
 import { defaultProfileName } from "../../profiles/config.js";
@@ -47,9 +47,9 @@ export function registerWebhookRoute(app: FastifyInstance, db: DbClient, config:
       dispatchWithEffectiveConfig(db, config, result.newlyPending);
     }
 
-    // A resolved alert leaves nothing to answer: cancel the delegations waiting on a human for it.
+    // A resolved alert leaves nothing to answer: cancel the delegations waiting for a human or for their turn.
     if (result.resolvedAlerts.length > 0) {
-      void cancelAwaitingForResolvedAlerts(db, config, result.resolvedAlerts).catch((err) => {
+      void cancelWaitingForResolvedAlerts(db, config, result.resolvedAlerts).catch((err) => {
         console.error("delegate: cancelling delegations awaiting input for resolved alerts failed", err);
       });
     }

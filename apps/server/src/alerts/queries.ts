@@ -10,11 +10,12 @@ import type {
 } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
 import { alerts, delegationEntries, type AlertRow, type AlertTriggerRow, type DelegationEntryRow, type DelegationRow } from "../db/schema.js";
+import { slotShortage } from "../delegate/slots.js";
 import { getAlertTriggers, getDelegationsForAlert, getLatestDelegation } from "../delegate/queries.js";
 
 export const HISTORY_PAGE_SIZE = 25;
 
-export function toDelegation(d: DelegationRow): Delegation {
+export function toDelegation(db: DbClient, d: DelegationRow): Delegation {
   return {
     id: d.id,
     alertId: d.alertId,
@@ -23,6 +24,7 @@ export function toDelegation(d: DelegationRow): Delegation {
     rule: d.ruleSnapshot,
     yolo: d.ruleSnapshot.yolo === true || d.yoloBy != null,
     state: d.state,
+    waitingForSlot: slotShortage(db, d),
     outcome: d.outcome,
     runId: d.runId,
     delegatedAt: d.delegatedAt.getTime(),
@@ -40,10 +42,11 @@ export function toDelegation(d: DelegationRow): Delegation {
   };
 }
 
-function toLatestDelegationSummary(d: DelegationRow): LatestDelegationSummary {
+function toLatestDelegationSummary(db: DbClient, d: DelegationRow): LatestDelegationSummary {
   return {
     id: d.id,
     state: d.state,
+    waitingForSlot: slotShortage(db, d),
     outcome: d.outcome,
     ruleName: d.ruleSnapshot.name,
     summary: d.summary,
@@ -83,7 +86,7 @@ export function toAlertListItem(db: DbClient, alert: AlertRow): AlertListItem {
     timesFired: triggers.length,
     firstFiredAt: triggers.length > 0 ? triggers[0]!.firedAt.getTime() : null,
     lastFiredAt: triggers.length > 0 ? triggers[triggers.length - 1]!.firedAt.getTime() : null,
-    latestDelegation: latest ? toLatestDelegationSummary(latest) : null,
+    latestDelegation: latest ? toLatestDelegationSummary(db, latest) : null,
     episodeCount: countEpisodesForFingerprint(db, alert.fingerprint),
   };
 }
@@ -105,6 +108,7 @@ function getRelatedEpisodes(db: DbClient, alert: AlertRow): RelatedEpisode[] {
       resolvedAt: row.resolvedAt ? row.resolvedAt.getTime() : null,
       timesFired: getAlertTriggers(db, row.id).length,
       latestDelegationState: latest ? latest.state : null,
+      latestDelegationWaitingForSlot: latest ? slotShortage(db, latest) : null,
       latestDelegationOutcome: latest ? latest.outcome : null,
     };
   });
@@ -184,7 +188,7 @@ export function getAlertDetail(db: DbClient, id: number): AlertDetail | null {
   return {
     ...toAlertListItem(db, alert),
     triggers: triggers.map(toAlertTrigger),
-    delegations: delegationRows.map(toDelegation),
+    delegations: delegationRows.map((row) => toDelegation(db, row)),
     timeline: buildTimeline(triggers, delegationRows, replies),
     relatedEpisodes: getRelatedEpisodes(db, alert),
   };

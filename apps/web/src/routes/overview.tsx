@@ -95,7 +95,7 @@ function AlertCard({ alert, onForwardKind }: { alert: AlertListItem; onForwardKi
         <div className={`truncate font-heading text-base font-extrabold ${severityTextClass(alert.severity)}`}>
           {alert.alertName}
         </div>
-        {latest && <StatusBadge state={latest.state} outcome={latest.outcome} />}
+        {latest && <StatusBadge state={latest.state} outcome={latest.outcome} waitingForSlot={latest.waitingForSlot} />}
       </div>
 
       <div className="flex gap-3 text-[11px] text-muted-foreground">

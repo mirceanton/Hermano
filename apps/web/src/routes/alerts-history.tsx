@@ -120,7 +120,7 @@ export function AlertsHistoryPage() {
                     {formatRelativeTime(alert.resolvedAt)}
                   </td>
                   <td className="px-3 py-2">
-                    {alert.latestDelegation ? <StatusBadge state={alert.latestDelegation.state} outcome={alert.latestDelegation.outcome} /> : "—"}
+                    {alert.latestDelegation ? <StatusBadge state={alert.latestDelegation.state} outcome={alert.latestDelegation.outcome} waitingForSlot={alert.latestDelegation.waitingForSlot} /> : "—"}
                   </td>
                   <td className="px-3 py-2 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                     <Button type="button" variant="ghost" size="sm" onClick={() => setForwardAlert(alert)}>

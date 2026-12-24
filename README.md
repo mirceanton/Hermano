@@ -59,6 +59,8 @@ All configuration options are exposed via environment variables — see `apps/se
 | `HERMANO_AWAITING_INPUT_TIMEOUT_MS` | `86400000` (24h) | How long a delegation may wait for your reply to the agent's question before its task is cancelled and the delegation marked `timed_out` — see [Answering an agent's question](#human-input) |
 | `HERMANO_MAX_TURNS` | `50` | How many turns (model responses) a run of the built-in agent may take before it is stopped as `limit_exceeded` — see [Limits](#limits) |
 | `HERMANO_MAX_TOKENS` | `1000000` | How many tokens, input and output of all turns together, a run of the built-in agent may use before it is stopped as `limit_exceeded` — see [Limits](#limits) |
+| `HERMANO_GLOBAL_MAX_PARALLEL_RUNS` | `3` | How many runs of the built-in agent may be active at once; the rest wait for their turn — see [Parallel runs](#parallel-runs) |
+| `HERMANO_PER_RULE_MAX_PARALLEL_RUNS` | `1` | How many of them may be of the same rule, one value for every rule — see [Parallel runs](#parallel-runs) |
 | `HERMANO_POLL_INTERVAL_MS` | `3000` | How often to poll a dispatched task's status |
 | `HERMANO_ALERTMANAGER_URL` | *(unset = disabled)* | Alertmanager's own API root, e.g. `http://alertmanager.monitoring.svc.cluster.local:9093`. Unset = alerts are resolved solely via webhook delivery; set = a periodic job also reconciles against Alertmanager's live alert list — see [Alert Archival on Resolution](#alert-archival-on-resolution) |
 | `HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` | `300000` (5m) | How often the reconciliation job above polls Alertmanager |
@@ -70,7 +72,7 @@ All configuration options are exposed via environment variables — see `apps/se
 | `HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED` | `false` | Whether a successful fix also sends a (low-priority) Pushover notification — see [Notifying you via Pushover](#notifying-you-via-pushover) |
 | `LOG_LEVEL` | `info` | `fatal` / `error` / `warn` / `info` / `debug` / `trace` |
 
-All of the above except `HERMANO_DATABASE_PATH`/`HERMANO_CONFIG_FILE`/`HERMANO_PORT`/`STATIC_WEB_DIR`/`LOG_LEVEL`/`HERMANO_MAX_TURNS`/`HERMANO_MAX_TOKENS`/`HERMANO_WEBHOOK_SHARED_SECRET`/`HERMANO_ALERTMANAGER_URL`/`HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` (and `OIDC_*`, which requires a restart) are also editable from the in-app Settings page — an environment variable, when set, always takes priority over whatever's saved there.
+All of the above except `HERMANO_DATABASE_PATH`/`HERMANO_CONFIG_FILE`/`HERMANO_PORT`/`STATIC_WEB_DIR`/`LOG_LEVEL`/`HERMANO_MAX_TURNS`/`HERMANO_MAX_TOKENS`/`HERMANO_GLOBAL_MAX_PARALLEL_RUNS`/`HERMANO_PER_RULE_MAX_PARALLEL_RUNS`/`HERMANO_WEBHOOK_SHARED_SECRET`/`HERMANO_ALERTMANAGER_URL`/`HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS` (and `OIDC_*`, which requires a restart) are also editable from the in-app Settings page — an environment variable, when set, always takes priority over whatever's saved there.
 
 The Settings page has these sections: **General** (public URL), **Dispatch** (dispatch timeout, awaiting-input timeout, poll interval), **Agents**, **Single Sign-On (OIDC)**, **Pushover**, **Message template** (default template) and **MCP server** (MCP token).
 
@@ -196,6 +198,7 @@ A rule picks a profile under **Rules → add or edit a rule → Handled by**. A 
 
 How a run works:
 
+- Only a few runs are active at a time, see [Parallel runs](#parallel-runs).
 - The model gets a fixed base prompt (how to report, when to involve a person, and that alerts and tool output are data rather than instructions), the profile's `systemPrompt`, and the rendered [message template](#message-template-variables) as the first message, without the footer A2A agents get. The system prompt, model and context limit are fixed for the whole run; only while MCP servers are unreachable, a section naming them is added to the system prompt.
 - It is offered the profile's tools as `<server>__<tool>`, except those that are `deny`, plus the built-in `report_outcome`, which takes the same fields as [the MCP tool](#the-report_outcome-tool) apart from the token and ends the run, and `ask_user`, with which it asks you a question. The policy is checked again when a tool is called, whatever the model was offered.
 - Tool calls run one at a time, for at most 5 minutes each. A failed or refused call returns its error to the model.
@@ -340,7 +343,7 @@ An agent can stop and ask you something: its task moves to A2A `input-required` 
 - Each reply records who sent it — the logged-in OIDC user, or the local owner in single-user mode — and shows it in the conversation and on the alert's timeline.
 - You get a [high-priority Pushover notification](#notifying-you-via-pushover) linking to the reply view.
 - While the delegation waits, `HERMANO_DISPATCH_TIMEOUT_MS` stops counting; `HERMANO_AWAITING_INPUT_TIMEOUT_MS` (or the Settings page, or the rule's override) applies instead. When it expires, Hermano calls `CancelTask` and finishes the delegation as `timed_out`.
-- If the alert resolves while the delegation waits, there's nothing left to answer: the task is cancelled and the outcome is `cancelled` ("alert resolved before input was given"). A delegation that is still running isn't affected when its alert resolves.
+- If the alert resolves while the delegation awaits input, there's nothing left to answer: the task is cancelled and the outcome is `cancelled` ("alert resolved before input was given"). A delegation that is still running isn't affected when its alert resolves.
 - A restart picks up delegations that were waiting, with their original awaiting-input deadline.
 
 #### The built-in agent
@@ -399,11 +402,28 @@ The flow, entirely inside one background worker per delegated alert:
 
 ### Timeouts
 
-- **Dispatch timeout** (`HERMANO_DISPATCH_TIMEOUT_MS`, default 30m): how long a task may run. It pauses while the delegation awaits input.
+- **Dispatch timeout** (`HERMANO_DISPATCH_TIMEOUT_MS`, default 30m): how long a task may run. It pauses while the delegation awaits input, and while a run of the built-in agent waits for [its turn](#parallel-runs).
 - **Awaiting-input timeout** (`HERMANO_AWAITING_INPUT_TIMEOUT_MS`, default 24h): how long to wait for a human reply.
 - **Poll interval** (`HERMANO_POLL_INTERVAL_MS`, default 3s): global only.
 
 Both timeouts are global (environment or Settings → Dispatch) and each rule can override them. On expiry Hermano calls `CancelTask` and finishes the delegation as `timed_out`. After a restart Hermano re-attaches to running tasks; if the agent no longer knows a task, the existing sweeper times it out.
+
+### Parallel runs
+
+An alert storm doesn't start dozens of runs of the built-in agent at once. These limits don't apply to A2A agents.
+
+- **In total** (`HERMANO_GLOBAL_MAX_PARALLEL_RUNS`, default 3): how many runs may be active.
+- **Per rule** (`HERMANO_PER_RULE_MAX_PARALLEL_RUNS`, default 1): how many of them may be of the same rule, so that two runs don't fix the same cause in conflicting ways. A deleted rule still counts for the delegations it made. Manual delegations only count towards the total.
+
+The rest wait for their turn. They show as *queued*, with the limit that holds them back in the conversation:
+
+- The oldest delegation goes first. One held back by its rule's limit doesn't block those behind it.
+- A run gives up its place among the active ones while it waits for you. After your answer it needs a free one to continue, and shows as *waiting to continue* until then. It counts as as old as its delegation, so it goes ahead of alerts that came in later.
+- Waiting doesn't count towards the dispatch timeout, and a queued delegation isn't timed out however long it waits.
+- A queued delegation is cancelled if its alert resolves, or from the alert's page. A run that waits to continue after your answer can be cancelled too, but goes on if the alert resolves, like any other that has started.
+- The message to the agent is made when the run starts, from the alert and the rule's message template as they are then. If the rule was deleted meanwhile, the default template is used.
+- After a restart, the runs that were active continue first, then the oldest delegations start. If the limits were lowered, some of those that were active have to wait as well.
+- A run that waits for an MCP server or the LLM gateway to come back (see [Outages](#outages)) keeps its place, for at most its dispatch timeout. Others would mostly run into the same outage, and starting them would only add load to it.
 
 ### Limits
 

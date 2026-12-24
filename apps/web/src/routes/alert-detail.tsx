@@ -22,7 +22,7 @@ function DelegationDialog({ delegation, alertName, onClose }: { delegation: Dele
           <DialogTitle>{alertName}</DialogTitle>
         </DialogHeader>
         <div className="flex items-center gap-2">
-          <StatusBadge state={delegation.state} outcome={delegation.outcome} />
+          <StatusBadge state={delegation.state} outcome={delegation.outcome} waitingForSlot={delegation.waitingForSlot} />
           <span className="text-sm text-muted-foreground">
             via {delegation.rule.name}
             {agentNameOf(delegation.rule) && ` → ${agentNameOf(delegation.rule)}`}
@@ -93,9 +93,9 @@ export function AlertDetailPage() {
   const canDelegate = alert.resolvedAt == null
   const latest = alert.latestDelegation
   const awaitingInput = latest?.state === "awaiting_input"
-  // A built-in run can already be cancelled while it connects to its MCP servers; an A2A agent has no task to cancel yet.
-  const connecting = alert.delegations.some((d) => d.id === latest?.id && d.state === "pending" && d.rule.profile != null)
-  const inFlight = latest?.state === "running" || awaitingInput || connecting
+  // A built-in run can already be cancelled while it is queued or connects to its MCP servers; an A2A agent has no task to cancel yet.
+  const unstarted = alert.delegations.some((d) => d.id === latest?.id && d.state === "pending" && d.rule.profile != null)
+  const inFlight = latest?.state === "running" || awaitingInput || unstarted
 
   return (
     <div>
@@ -125,7 +125,7 @@ export function AlertDetailPage() {
             variant="destructive"
             disabled={cancelDelegation.isPending}
             onClick={() => {
-              if (window.confirm("Cancel this in-progress delegation? The agent will be asked to cancel its task.")) {
+              if (window.confirm(unstarted ? "Cancel this delegation before it starts?" : "Cancel this in-progress delegation? The agent will be asked to cancel its task.")) {
                 cancelDelegation.mutate()
               }
             }}
@@ -235,7 +235,7 @@ export function AlertDetailPage() {
                   <span className="text-muted-foreground">·</span>
                   <span className="text-muted-foreground">{ep.timesFired}× fired</span>
                 </span>
-                {ep.latestDelegationState && <StatusBadge state={ep.latestDelegationState} outcome={ep.latestDelegationOutcome} />}
+                {ep.latestDelegationState && <StatusBadge state={ep.latestDelegationState} outcome={ep.latestDelegationOutcome} waitingForSlot={ep.latestDelegationWaitingForSlot} />}
               </Link>
             ))}
           </div>
@@ -267,7 +267,7 @@ export function AlertDetailPage() {
                       {agentNameOf(d.rule) && <div className="text-xs text-muted-foreground">→ {agentNameOf(d.rule)}</div>}
                     </td>
                     <td className="px-3 py-2">
-                      <StatusBadge state={d.state} outcome={d.outcome} />
+                      <StatusBadge state={d.state} outcome={d.outcome} waitingForSlot={d.waitingForSlot} />
                     </td>
                     <td className="px-3 py-2 text-muted-foreground">
                       {formatDuration(d.delegatedAt, d.dispatchedAt, d.completedAt) || "—"}

@@ -12,7 +12,12 @@ export type HermanoDelegationOutcome = "timed_out" | "limit_exceeded" | "cancell
 /** How a finished delegation ended. Null until the delegation's state is `finished`. */
 export type DelegationOutcome = AgentDelegationOutcome | HermanoDelegationOutcome;
 
+/** Which limit on parallel runs keeps a run of the built-in agent waiting: the one on all runs, or the one on runs of the same rule. */
+export type ParallelRunLimit = "global" | "rule";
+
 export interface RuleSnapshot {
+  /** The rule's ID, which outlives the rule here. Absent for "manual" delegations and old history. */
+  id?: number;
   name: string;
   /** Absent for "manual" delegations (operator-triggered, not caused by any rule). */
   matchers?: LabelMap;
@@ -181,6 +186,8 @@ export interface Delegation {
   /** Whether tool approvals are being approved automatically: the rule or manual delegation had yolo on, or a user turned it on mid-run. */
   yolo: boolean;
   state: DelegationState;
+  /** Why a `pending` or `running` delegation is waiting for its turn, to start or to continue after an answer. Null when it isn't. */
+  waitingForSlot: ParallelRunLimit | null;
   outcome: DelegationOutcome | null;
   runId: string | null;
   delegatedAt: number;
@@ -292,6 +299,8 @@ export interface DelegationLogEntry extends Delegation {
 export interface LatestDelegationSummary {
   id: number;
   state: DelegationState;
+  /** See Delegation. */
+  waitingForSlot: ParallelRunLimit | null;
   outcome: DelegationOutcome | null;
   ruleName: string;
   summary: string | null;
@@ -334,6 +343,7 @@ export interface RelatedEpisode {
   resolvedAt: number | null;
   timesFired: number;
   latestDelegationState: DelegationState | null;
+  latestDelegationWaitingForSlot: ParallelRunLimit | null;
   latestDelegationOutcome: DelegationOutcome | null;
 }
 

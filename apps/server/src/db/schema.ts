@@ -188,7 +188,10 @@ export const delegations = sqliteTable(
     dispatchedAt: integer("dispatched_at", { mode: "timestamp_ms" }),
     // When the delegation entered `awaiting_input`; null in every other state.
     awaitingSince: integer("awaiting_since", { mode: "timestamp_ms" }),
-    // Total time spent awaiting input so far, which the dispatch timeout doesn't count: the deadline is dispatchedAt + dispatch timeout + this.
+    // Since when a run of the built-in agent waits for a slot (see delegate/slots.ts), to start or to continue after an answer; null when it doesn't.
+    // Meanwhile the dispatch timeout doesn't count. It is left as it was when the delegation ends while waiting.
+    queuedSince: integer("queued_since", { mode: "timestamp_ms" }),
+    // Total time spent awaiting input, and then a slot, so far, which the dispatch timeout doesn't count: the deadline is dispatchedAt + dispatch timeout + this.
     dispatchPausedMs: integer("dispatch_paused_ms").notNull().default(0),
     completedAt: integer("completed_at", { mode: "timestamp_ms" }),
     summary: text("summary"),

@@ -188,6 +188,7 @@ function applyFiring(
           ruleId: rule.id,
           agentId: target.agentId,
           ruleSnapshot: {
+            id: rule.id,
             name: rule.name,
             matchers: rule.matchers,
             ...target.snapshot,
