@@ -127,6 +127,13 @@
       "when": 1792072800000,
       "tag": "0017_redacted_arguments",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "6",
+      "when": 1792159200000,
+      "tag": "0018_tool_approvals",
+      "breakpoints": true
     }
   ]
 }

@@ -1,4 +1,4 @@
-import type { HitlQuestion, HitlRequestPart, HitlSignIn, HitlTool } from "@hermano/shared"
+import { escapeDeceptive, type HitlQuestion, type HitlRequestPart, type HitlSignIn, type HitlTool } from "@hermano/shared"
 import { ExternalLink, KeyRound, ShieldQuestion } from "lucide-react"
 import { Json } from "@/components/json"
 
@@ -20,9 +20,9 @@ export function ToolCallSummary({ tool }: { tool: HitlTool }) {
   return (
     <div className="flex flex-col gap-1">
       <div className="text-sm font-medium">
-        <code>{tool.name || "unknown tool"}</code>
+        <code className="break-all">{escapeDeceptive(tool.name) || "unknown tool"}</code>
       </div>
-      <Json value={tool.args} />
+      <Json value={tool.args} exact />
       {tool.signIn && <SignInLink signIn={tool.signIn} />}
     </div>
   )

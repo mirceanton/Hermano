@@ -24,8 +24,8 @@ export function offeredToolName(server: string, tool: string): string {
   return `${plain.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, MAX_NAME_LENGTH - hash.length - 1)}_${hash}`;
 }
 
-/** What may be done with a tool call right now. A refusal is worded for the model. */
-export type ToolAccess = { refused: string } | { call: (args: Record<string, unknown>, signal: AbortSignal) => Promise<string> };
+/** What may be done with a tool call right now. A refusal is worded for the model; a call that needs approval must not be made without one. */
+export type ToolAccess = { refused: string } | { needsApproval: boolean; call: (args: Record<string, unknown>, signal: AbortSignal) => Promise<string> };
 
 /** The MCP tools of one run: which ones the model is offered, and the only way to call them. */
 export class RunTools {
@@ -74,14 +74,9 @@ export class RunTools {
   access(name: string): ToolAccess {
     const entry = this.tools.get(name);
     if (!entry) return { refused: `there is no tool named "${name}"` };
-    switch (toolPolicy(this.profile, entry.server, entry.tool.name)) {
-      case "allow":
-        return { call: (args, signal) => entry.connection.callTool(entry.tool.name, args, signal) };
-      case "ask":
-        return { refused: "this tool needs a person's approval, which can't be given during this run; it was not called" };
-      case "deny":
-        return { refused: "this tool is not allowed by policy; it was not called" };
-    }
+    const policy = toolPolicy(this.profile, entry.server, entry.tool.name);
+    if (policy === "deny") return { refused: "this tool is not allowed by policy; it was not called" };
+    return { needsApproval: policy !== "allow", call: (args, signal) => entry.connection.callTool(entry.tool.name, args, signal) };
   }
 
   async close(): Promise<void> {

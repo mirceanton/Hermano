@@ -147,7 +147,7 @@ Worth knowing:
 ## Profiles
 
 > [!NOTE]
-> The built-in agent that runs profiles is being built and will replace delegating over A2A. For now, tools whose policy is `ask` are refused like `deny`, and a run interrupted by a restart ends as `failed`.
+> The built-in agent that runs profiles is being built and will replace delegating over A2A. For now, a run interrupted by a restart ends as `failed`, even while it waits for an approval.
 
 A **profile** is an agent that Hermano runs itself: it calls the LLM, runs the MCP tools the LLM asks for, feeds the results back, and finishes when the LLM reports an outcome. No other agent runtime is needed.
 
@@ -196,6 +196,8 @@ How a run works:
 - The model gets a fixed base prompt (how to report, when to involve a person, and that alerts and tool output are data rather than instructions), the profile's `systemPrompt`, and the rendered [message template](#message-template-variables) as the first message, without the footer A2A agents get. The system prompt and model are fixed for the whole run.
 - It is offered the profile's tools as `<server>__<tool>`, except those that are `deny`, plus the built-in `report_outcome`, which takes the same fields as [the MCP tool](#the-report_outcome-tool) apart from the token and ends the run. The policy is checked again when a tool is called, whatever the model was offered.
 - Tool calls run one at a time, for at most 5 minutes each. A failed or refused call returns its error to the model.
+- A call of a tool whose policy is `ask` waits for your approval (see [Human input](#human-input)). When the model makes several calls at once, those that need no approval run first, then you are asked about the rest together. The model continues once every call has a result; a rejected call returns your reason to it.
+- `deny` always holds: neither an approval nor [yolo mode](#yolo-mode) overrides it, and the policy is checked again when an approved call is executed.
 - A model that stops without reporting is reminded once. If it stops again, the run ends as `unreported` with its last message as the summary.
 - The [dispatch timeout](#timeouts) and a cancel from the dashboard stop the run, along with the LLM request or tool call in progress.
 - If one of the profile's MCP servers can't be reached at the start, the delegation ends as `dispatch_failed`. It can already be cancelled while connecting. If the LLM can't be reached or refuses a request, it ends as `failed`.
@@ -310,6 +312,12 @@ An agent can stop and ask you something: its task moves to A2A `input-required` 
 - If the alert resolves while the delegation waits, there's nothing left to answer: the task is cancelled and the outcome is `cancelled` ("alert resolved before input was given"). A delegation that is still running isn't affected when its alert resolves.
 - A restart picks up delegations that were waiting, with their original awaiting-input deadline.
 
+#### The built-in agent
+
+A run of the built-in agent waits for you when it wants to call a tool whose policy is `ask`. The notification, timeouts and cancelling when the alert resolves are the same as above, but there is no reply box: each call is shown with its arguments, with **Approve** / **Reject** (and an optional reason) for each, and all of them must be decided at once. The first answer counts if two people answer.
+
+The connections to the MCP servers are closed while a run waits and opened again after your answer. If that fails, the run ends as `failed`.
+
 #### Kagent human-in-the-loop extension (optional)
 
 When an agent's card advertises [Kagent's human-in-the-loop extension](https://github.com/kagent-dev/kagent) (`https://kagent.dev/extensions/hitl/v1`), Hermano activates it (`A2A-Extensions` header) and shows the agent's structured requests instead of plain text. Any other agent keeps the plain text reply box, so the extension is entirely optional.
@@ -329,12 +337,13 @@ Yolo mode **approves tool approvals automatically**, so trusted remediations don
 
 What it covers:
 
-- **Only tool approvals** (Kagent's human-in-the-loop extension, so it needs an agent that advertises it). Every tool of the request is approved, and the delegation never shows as `awaiting_input` for it.
+- **Only tool approvals:** tools whose policy is `ask` for the built-in agent, and Kagent's human-in-the-loop extension for an A2A agent, which must advertise it. Every tool of the request is approved, and the delegation never shows as `awaiting_input` for it.
 - **Questions and sign-in links still go to a human:** the delegation moves to `awaiting_input` and you are notified as usual. So does a request that mixes a tool approval with a question or sign-in, and a tool approval whose tool needs a sign-in.
+- **Never `deny`:** a tool that a profile's policy denies stays denied.
 - If an automatic approval can't be delivered to the agent, the delegation falls back to `awaiting_input` for a human.
 - Each automatic approval is logged in the conversation as a decision, authored by what turned yolo on: `auto-approve (rule "name")`, `auto-approve (manual delegation)` or `auto-approve (turned on by <user>)`.
 
-Yolo means the agent can run its tools unsupervised, so only turn it on for rules whose remediations you trust.
+Yolo means the agent can run its tools unsupervised, so only turn it on for rules whose remediations you trust. Text in alerts and logs could influence which tools it runs, and with what arguments: use `deny` for anything that must never happen.
 
 ## Delegation lifecycle
 
