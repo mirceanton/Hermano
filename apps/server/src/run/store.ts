@@ -1,13 +1,15 @@
-import { and, asc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import type { ChatCompletionAssistantMessageParam, ChatCompletionMessageParam, ChatCompletionUserMessageParam } from "openai/resources/chat/completions";
-import type { ConversationPart, HitlRequestPart, HitlToolDecision } from "@hermano/shared";
-import { buildHitlResponse } from "../a2a/hitl.js";
+import type { ConversationPart, HitlToolDecision } from "@hermano/shared";
+import { buildHitlResponse, InvalidDecisionError } from "../a2a/hitl.js";
 import type { DbClient } from "../db/client.js";
 import { agentRunMessages, agentRuns, agentRunToolCalls, type AgentRunToolCallRow } from "../db/schema.js";
 import { appendConversationEntries } from "../delegate/conversation.js";
 import { finishWithReport, markAwaitingInput, markResumed, markRunStarted, type OutcomeReport } from "../delegate/queries.js";
-import { decisionText } from "./approval.js";
+import { answersText, decisionText } from "./approval.js";
+import { answersResult } from "./ask.js";
 import { parseArguments, type LlmTurn } from "./llm.js";
+import { approvalRequest, callsAwaitingInput, questionRequest, toRequests } from "./requests.js";
 
 /**
  * Storage of the built-in agent's runs. Each function saves one step, in the
@@ -94,40 +96,27 @@ export function saveTurn(db: DbClient, delegationId: number, turn: LlmTurn): voi
   });
 }
 
-/** The request to approve calls, as it is shown to people. A call is identified by its row: its own ID is only unique within a turn. */
-function approvalRequest(calls: AgentRunToolCallRow[]): HitlRequestPart {
-  return {
-    type: "approval_request",
-    tools: calls.map((call) => ({ id: String(call.id), name: call.name, args: parseArguments(call.arguments) ?? call.arguments })),
-  };
-}
-
-/** Asks a person to approve calls, which moves the delegation to `awaiting_input` until they decided on all of them. */
-export function requestApproval(db: DbClient, delegationId: number, calls: AgentRunToolCallRow[]): void {
+/** Asks a person to approve calls and answer questions, which moves the delegation to `awaiting_input` until they have done so for all of them. */
+export function requestInput(db: DbClient, delegationId: number, calls: AgentRunToolCallRow[]): void {
   db.transaction(() => {
-    if (!markAwaitingInput(db, delegationId)) throw new Error("the delegation ended before its tool calls could be approved");
+    if (!markAwaitingInput(db, delegationId)) throw new Error("the delegation ended before a person could be asked");
     db.update(agentRunToolCalls)
-      .set({ approvalRequestedAt: new Date() })
+      .set({ inputRequestedAt: new Date() })
       .where(inArray(agentRunToolCalls.id, calls.map((call) => call.id)))
       .run();
-    appendConversationEntries(db, delegationId, [{ key: `run-approval:${calls[0]!.id}`, kind: "message", role: "agent", parts: [approvalRequest(calls)] }]);
+    appendConversationEntries(db, delegationId, [{ key: `run-request:${calls[0]!.id}`, kind: "message", role: "agent", parts: toRequests(calls) }]);
   });
 }
 
-/** The calls a person was asked to approve and hasn't decided on yet. */
-export function pendingApprovals(db: DbClient, delegationId: number): AgentRunToolCallRow[] {
-  const turnIds = db.select({ id: agentRunMessages.id }).from(agentRunMessages).where(eq(agentRunMessages.delegationId, delegationId));
-  return db
-    .select()
-    .from(agentRunToolCalls)
-    .where(and(inArray(agentRunToolCalls.messageId, turnIds), isNotNull(agentRunToolCalls.approvalRequestedAt), isNull(agentRunToolCalls.decision)))
-    .orderBy(asc(agentRunToolCalls.id))
-    .all();
+/** Adds a person's answer to the conversation, and returns the delegation to `running` if that was the last thing it waited for. */
+function recordAnswer(db: DbClient, delegationId: number, call: AgentRunToolCallRow, text: string, author: string): void {
+  appendConversationEntries(db, delegationId, [{ key: `run-decision:${call.id}`, kind: "decision", role: "user", author, parts: [{ type: "text", text }] }]);
+  if (callsAwaitingInput(db, delegationId).length === 0) markResumed(db, delegationId);
 }
 
 /**
  * Stores the decisions on `calls`, with who made them, and returns the
- * delegation to `running` if it was waiting for them. Throws an
+ * delegation to `running` if it waits for nothing else. Throws an
  * InvalidDecisionError, storing nothing, unless every call is decided exactly once.
  */
 export function saveDecisions(db: DbClient, delegationId: number, calls: AgentRunToolCallRow[], decisions: HitlToolDecision[], author: string): void {
@@ -139,8 +128,28 @@ export function saveDecisions(db: DbClient, delegationId: number, calls: AgentRu
         .where(eq(agentRunToolCalls.id, Number(id)))
         .run();
     }
-    appendConversationEntries(db, delegationId, [{ key: `run-decision:${calls[0]!.id}`, kind: "decision", role: "user", author, parts: [{ type: "text", text: decisionText(calls, decisions) }] }]);
-    markResumed(db, delegationId);
+    recordAnswer(db, delegationId, calls[0]!, decisionText(calls, decisions), author);
+  });
+}
+
+/**
+ * Stores a person's answers to an `ask_user` call as its result, with who gave
+ * them, and returns the delegation to `running` if it waits for nothing else.
+ * Throws an InvalidDecisionError, storing nothing, unless every question is
+ * answered, with its own choices if it has any.
+ */
+export function saveAnswers(db: DbClient, delegationId: number, call: AgentRunToolCallRow, answers: string[][], author: string): void {
+  const request = questionRequest(call);
+  buildHitlResponse(request, { type: "ask_user", answers });
+  request.questions.forEach(({ choices }, i) => {
+    const picks = answers[i]!;
+    if (choices.length > 0 && picks.some((pick) => !choices.includes(pick))) throw new InvalidDecisionError(`question ${i + 1} has an answer that isn't one of its choices`);
+    if (new Set(picks).size < picks.length) throw new InvalidDecisionError(`question ${i + 1} has the same answer twice`);
+  });
+  db.transaction(() => {
+    db.update(agentRunToolCalls).set({ decidedBy: author, decidedAt: new Date() }).where(eq(agentRunToolCalls.id, call.id)).run();
+    recordAnswer(db, delegationId, call, answersText(request.questions, answers), author);
+    saveCallResult(db, delegationId, call, answersResult(request.questions, answers));
   });
 }
 

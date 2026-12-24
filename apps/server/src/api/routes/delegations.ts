@@ -16,7 +16,7 @@ const decisionBodySchema = z.discriminatedUnion("type", [
     type: z.literal("tool_approval"),
     decisions: z.array(z.object({ id: z.string().min(1), approved: z.boolean(), reason: z.string().trim().optional() })),
   }),
-  z.object({ type: z.literal("ask_user"), answers: z.array(z.array(z.string())) }),
+  z.object({ type: z.literal("ask_user"), id: z.string().min(1).optional(), answers: z.array(z.array(z.string())) }),
   z.object({ type: z.literal("sign_in"), action: z.enum(["continue", "decline"]) }),
 ]);
 

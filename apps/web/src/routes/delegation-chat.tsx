@@ -1,4 +1,4 @@
-import type { ConversationEntry, HitlRequestPart } from "@hermano/shared"
+import type { HitlRequestPart } from "@hermano/shared"
 import { ArrowLeft, CheckCheck, Send } from "lucide-react"
 import { useState, type FormEvent } from "react"
 import { Link, useParams } from "react-router"
@@ -71,11 +71,9 @@ function ApproveAllButton({ delegationId }: { delegationId: number }) {
   )
 }
 
-/** The structured request the agent is waiting on: the latest thing said, if it carries one. */
-function pendingRequest(entries: ConversationEntry[]): HitlRequestPart | undefined {
-  const latest = entries.at(-1)
-  if (latest?.role !== "agent") return undefined
-  return latest.parts.find((part): part is HitlRequestPart => part.type === "approval_request" || part.type === "question_request" || part.type === "sign_in_request")
+/** Identifies a request, so that answering one leaves what was filled in for the others alone. */
+function requestKey(request: HitlRequestPart): string {
+  return `${request.type}:${request.type === "approval_request" ? request.tools.map((tool) => tool.id).join() : request.id}`
 }
 
 /** The chat view of one delegation: what Hermano sent, what the agent did and said, and the outcome it ended with. */
@@ -86,9 +84,8 @@ export function DelegationChatPage() {
   if (isPending) return <Skeleton className="h-64" />
   if (error || !data) return <p className="text-sm text-destructive">{error?.message ?? "Delegation not found."}</p>
 
-  const { delegation, entries, alertName } = data
+  const { delegation, entries, pendingRequests, alertName } = data
   const running = delegation.state !== "finished"
-  const request = pendingRequest(entries)
 
   return (
     <div className="mx-auto max-w-3xl">
@@ -106,8 +103,11 @@ export function DelegationChatPage() {
 
       <ConversationView entries={entries} />
 
-      {delegation.state === "awaiting_input" &&
-        (request ? <HitlRequestForm key={request.type + entries.at(-1)?.id} delegationId={delegation.id} request={request} /> : <ReplyBox delegationId={delegation.id} />)}
+      {pendingRequests.map((request) => (
+        <HitlRequestForm key={requestKey(request)} delegationId={delegation.id} request={request} />
+      ))}
+      {pendingRequests.length > 1 && <p className="mt-4 text-sm text-muted-foreground">The agent continues once all of these are answered.</p>}
+      {delegation.state === "awaiting_input" && pendingRequests.length === 0 && <ReplyBox delegationId={delegation.id} />}
 
       {running && !delegation.yolo && <ApproveAllButton delegationId={delegation.id} />}
       {running && delegation.yolo && <p className="mt-4 text-sm text-muted-foreground">Yolo mode is on: tool approvals are approved automatically.</p>}
