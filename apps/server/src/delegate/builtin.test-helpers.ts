@@ -58,7 +58,7 @@ export interface SetupOptions {
   defaultPolicy?: string;
   env?: Record<string, string>;
   secrets?: Record<string, string>;
-  profile?: { name?: string; model?: string; systemPrompt?: string };
+  profile?: { name?: string; model?: string; systemPrompt?: string; contextLimit?: number };
 }
 
 /** The app with a config file whose only profile, `sre` unless named otherwise, uses the given LLM and MCP servers. */
@@ -74,6 +74,7 @@ profiles:
     llm: gateway
     model: ${profile.model ?? "test-model"}
     systemPrompt: ${profile.systemPrompt ?? "You look after a homelab."}
+    ${profile.contextLimit ? `contextLimit: ${profile.contextLimit}` : ""}
     defaultPolicy: ${defaultPolicy}
     mcpServers: {${entries.map(([name, { tools }]) => `"${name}": { tools: { ${tools ?? ""} } }`).join(", ")}}
 `;

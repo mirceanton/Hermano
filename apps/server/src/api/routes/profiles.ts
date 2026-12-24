@@ -19,6 +19,7 @@ function toProfilesResponse(config: ProfilesConfig | null): ProfilesResponse {
       isDefault: profile.isDefault,
       llm: profile.llm,
       model: profile.model,
+      contextLimit: profile.contextLimit,
       systemPrompt: profile.systemPrompt,
       defaultPolicy: profile.defaultPolicy,
       mcpServers: [...profile.mcpServers].map(([name, toolPolicies]) => ({ name, toolPolicies })),
