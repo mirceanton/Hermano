@@ -3,13 +3,14 @@ import Fastify from "fastify";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { ChatCompletionMessageParam } from "openai/resources/chat/completions";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ConversationPart, DelegationConversation, DelegationRule } from "@hermano/shared";
+import type { ConversationPart, DelegationConversation, DelegationRule, HitlToolDecision } from "@hermano/shared";
 import { createAgent, NO_AUTH } from "../agents/queries.js";
 import { FakeA2aServer } from "../a2a/fake-server.js";
 import { registerAlertRoutes } from "../api/routes/alerts.js";
 import { registerDelegationRoutes } from "../api/routes/delegations.js";
 import { registerRuleRoutes } from "../api/routes/rules.js";
 import { registerWebhookRoute } from "../api/routes/webhook.js";
+import { ensureLocalOwner } from "../auth/session.js";
 import { loadConfig, type Config } from "../config.js";
 import { alerts, delegations } from "../db/schema.js";
 import { createTestDb } from "../db/test-helpers.js";
@@ -40,6 +41,19 @@ async function started<T extends { start(): Promise<unknown>; stop(): Promise<vo
 const startLlm = (...script: ConstructorParameters<typeof FakeLlm>[0]) => started(new FakeLlm(script));
 const startMcp = (options: FakeMcpServerOptions) => started(new FakeMcpServer(options));
 
+const PUSHOVER_ENV = { HERMANO_PUSHOVER_API_TOKEN: "a", HERMANO_PUSHOVER_USER_KEY: "u" };
+/** Collects the notifications sent to Pushover instead of sending them. */
+function stubPushover(): URLSearchParams[] {
+  const pushes: URLSearchParams[] = [];
+  const realFetch = globalThis.fetch;
+  vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
+    if (!String(url instanceof Request ? url.url : url).includes("pushover.net")) return realFetch(url, init);
+    pushes.push(init!.body as URLSearchParams);
+    return new Response("{}");
+  });
+  return pushes;
+}
+
 interface SetupOptions {
   servers?: Record<string, { url: string; auth?: string; tools?: string }>;
   defaultPolicy?: string;
@@ -69,19 +83,23 @@ profiles:
   };
   const db = createTestDb();
   const app = Fastify();
+  const user = { ...ensureLocalOwner(db), name: "Ada" };
+  app.addHook("onRequest", async (request) => {
+    request.user = user;
+  });
   registerWebhookRoute(app, db, config);
   registerAlertRoutes(app, db, config);
   registerDelegationRoutes(app, db);
   registerRuleRoutes(app, db, config);
 
-  const fire = async (fingerprint = "fp") => {
+  const fire = async (fingerprint = "fp", status: "firing" | "resolved" = "firing") => {
     const payload = {
-      alerts: [{ status: "firing", fingerprint, labels: { alertname: "Disk" }, annotations: {}, startsAt: new Date().toISOString(), endsAt: "0001-01-01T00:00:00Z", generatorURL: "" }],
+      alerts: [{ status, fingerprint, labels: { alertname: "Disk" }, annotations: {}, startsAt: new Date().toISOString(), endsAt: "0001-01-01T00:00:00Z", generatorURL: "" }],
     };
     expect((await app.inject({ method: "POST", url: "/api/webhook", payload })).statusCode).toBe(200);
     return db.select().from(alerts).where(eq(alerts.fingerprint, fingerprint)).get()!.id;
   };
-  const addRule = (input: { profile?: string | null; agentId?: number | null; dispatchTimeoutMs?: number; messageTemplate?: string } = {}) =>
+  const addRule = (input: { profile?: string | null; agentId?: number | null; dispatchTimeoutMs?: number; awaitingInputTimeoutMs?: number; messageTemplate?: string; yolo?: boolean } = {}) =>
     createRule(db, { name: "disks", matchers: { alertname: "Disk" }, enabled: true, agentId: null, ...input });
   const latest = (alertId: number) => getLatestDelegation(db, alertId)!;
   const finished = (alertId: number) =>
@@ -94,13 +112,25 @@ profiles:
       { timeout: 4000, interval: 5 },
     );
   const conversation = async (alertId: number) => (await app.inject({ url: `/api/delegations/${latest(alertId).id}/conversation` })).json<DelegationConversation>().entries;
+  const awaitingInput = (alertId: number) => vi.waitFor(() => expect(latest(alertId).state).toBe("awaiting_input"), { timeout: 4000, interval: 5 });
+  /** The tool calls the latest request in the conversation asks to approve. */
+  const requested = async (alertId: number) =>
+    partsOf(await conversation(alertId), "approval_request")
+      .flatMap((part) => (part.type === "approval_request" ? [part.tools] : []))
+      .at(-1)!;
+  const decide = (alertId: number, decisions: HitlToolDecision[]) =>
+    app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/decision`, payload: { type: "tool_approval", decisions } });
+  const approveAll = (alertId: number) => app.inject({ method: "POST", url: `/api/delegations/${latest(alertId).id}/approve-all` });
+  /** The decisions shown in the conversation, as [who, what]. */
+  const decisions = async (alertId: number) =>
+    (await conversation(alertId)).filter((e) => e.kind === "decision").map((e) => [e.author, ...e.parts.map((p) => (p.type === "text" ? p.text : p.type))]);
   /** Fires an alert that a rule delegates to the default profile, and waits for the outcome. */
   const run = async () => {
     addRule();
     const alertId = await fire();
     return { alertId, delegation: await finished(alertId) };
   };
-  return { app, db, config, fire, addRule, latest, finished, conversation, run };
+  return { app, db, config, fire, addRule, latest, finished, conversation, run, awaitingInput, requested, decide, approveAll, decisions };
 }
 
 const toolResults = (messages: ChatCompletionMessageParam[]) => messages.filter((m) => m.role === "tool").map((m) => m.content as string);
@@ -174,9 +204,9 @@ describe("a delegation to a profile", () => {
     expect(other.requests).toEqual([]);
   });
 
-  it("refuses denied, unknown and approval-needing tools without contacting the server, and lets the run continue", async () => {
-    const mcp = await startMcp({ tools: [tool("list"), tool("exec"), tool("delete")], onCall: () => text("ok") });
-    const llm = await startLlm({ calls: [{ name: "k8s__exec" }, { name: "k8s__nope" }, { name: "k8s__delete" }, { name: "k8s__list" }] }, report());
+  it("refuses denied and unknown tools without contacting the server, and lets the run continue", async () => {
+    const mcp = await startMcp({ tools: [tool("list"), tool("exec")], onCall: () => text("ok") });
+    const llm = await startLlm({ calls: [{ name: "k8s__exec" }, { name: "k8s__nope" }, { name: "k8s__list" }] }, report());
     const { run } = setup(llm, { servers: { k8s: { url: mcp.url, tools: "list: allow, exec: deny" } }, defaultPolicy: "ask" });
 
     const { delegation } = await run();
@@ -186,7 +216,6 @@ describe("a delegation to a profile", () => {
     expect(toolResults(llm.requests[1]!.body.messages)).toEqual([
       expect.stringMatching(/^Error: .*not allowed by policy/),
       expect.stringMatching(/^Error: there is no tool named "k8s__nope"/),
-      expect.stringMatching(/^Error: .*approval/),
       "ok",
     ]);
   });
@@ -355,6 +384,236 @@ describe("a batch of tool calls", () => {
   });
 });
 
+describe("tool approvals", () => {
+  const onCall = (name: string, args: Record<string, unknown>) => text(`${name} ${String(args.ns ?? "")} done`);
+  const ask = "allowed: allow, denied: deny";
+  const startK8s = () => startMcp({ tools: ["allowed", "denied", "delete", "restart"].map(tool), onCall });
+
+  it("runs what is allowed in a mixed batch, refuses what is denied, and waits for a decision on the rest", async () => {
+    const pushes = stubPushover();
+    const mcp = await startK8s();
+    const llm = await startLlm(
+      { calls: [{ name: "k8s__delete", args: { ns: "a" } }, { name: "k8s__denied" }, { name: "k8s__restart", args: { ns: "b" } }, { name: "k8s__allowed", args: { ns: "c" } }] },
+      report(),
+    );
+    const s = setup(llm, { servers: { k8s: { url: mcp.url, tools: ask } }, defaultPolicy: "ask", env: PUSHOVER_ENV });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+
+    expect(mcp.calls.map((call) => call.name)).toEqual(["allowed"]);
+    expect(llm.requests).toHaveLength(1);
+    const tools = await s.requested(alertId);
+    expect(tools).toEqual([
+      { id: expect.any(String), name: "k8s__delete", args: { ns: "a" } },
+      { id: expect.any(String), name: "k8s__restart", args: { ns: "b" } },
+    ]);
+    expect((await s.conversation(alertId)).at(-1)).toMatchObject({ role: "agent", parts: [{ type: "approval_request" }] });
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
+    expect(pushes[0]!.get("title")).toContain("needs your input");
+    expect(pushes[0]!.get("message")).toContain('k8s__delete {"ns":"a"}');
+    expect(pushes[0]!.get("url")).toMatch(new RegExp(`/delegations/${s.latest(alertId).id}$`));
+    // Nothing is kept open for what can be a long wait.
+    await vi.waitFor(() => expect(mcp.sessions.size).toBe(0));
+
+    const response = await s.decide(alertId, [
+      { id: tools[0]!.id, approved: false, reason: "wrong namespace" },
+      { id: tools[1]!.id, approved: true },
+    ]);
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json<DelegationConversation>().delegation.state).toBe("running");
+    expect((await s.finished(alertId)).outcome).toBe("resolved");
+    expect(mcp.calls.map((call) => call.name)).toEqual(["allowed", "restart"]);
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual([
+      expect.stringMatching(/^Error: .*rejected.*wrong namespace$/),
+      expect.stringMatching(/^Error: .*not allowed by policy/),
+      "restart b done",
+      "allowed c done",
+    ]);
+    expect(await s.decisions(alertId)).toEqual([["Ada", "Rejected: k8s__delete\nReason: wrong namespace\nApproved: k8s__restart"]]);
+    expect(s.db.$client.prepare("SELECT name, decision, decision_reason, decided_by FROM agent_run_tool_calls WHERE decision IS NOT NULL").all()).toEqual([
+      { name: "k8s__delete", decision: "rejected", decision_reason: "wrong namespace", decided_by: "Ada" },
+      { name: "k8s__restart", decision: "approved", decision_reason: null, decided_by: "Ada" },
+    ]);
+  });
+
+  it("asks before running a report that comes after the call, and never about calls that can't be made", async () => {
+    const mcp = await startK8s();
+    const llm = await startLlm({ calls: [{ name: "k8s__delete", args: "{nope" }, { name: "k8s__delete", args: { ns: "llm-secret" } }, { name: "k8s__delete", args: { ns: "a" } }, ...report().calls] });
+    const s = setup(llm, { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+
+    const tools = await s.requested(alertId);
+    expect(tools).toMatchObject([{ args: { ns: "a" } }]);
+    await s.decide(alertId, [{ id: tools[0]!.id, approved: true }]);
+
+    expect((await s.finished(alertId)).outcome).toBe("resolved");
+    expect(mcp.calls).toEqual([{ name: "delete", args: { ns: "a" } }]);
+  });
+
+  it("accepts one complete decision on the pending calls only, however many are sent", async () => {
+    const mcp = await startK8s();
+    // Models may reuse a call ID in a later turn.
+    const llm = await startLlm({ calls: [{ name: "k8s__delete", id: "same" }] }, { calls: [{ name: "k8s__restart", id: "same" }, { name: "k8s__delete", id: "other" }] }, report());
+    const s = setup(llm, { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    const [first] = await s.requested(alertId);
+
+    const answers = await Promise.all([s.decide(alertId, [{ id: first!.id, approved: true }]), s.decide(alertId, [{ id: first!.id, approved: false }])]);
+    expect(answers.map((r) => r.statusCode)).toEqual([200, 409]);
+    await s.awaitingInput(alertId);
+
+    const [restart, remove] = await s.requested(alertId);
+    const yes = (id: string) => ({ id, approved: true });
+    for (const incomplete of [[], [yes(restart!.id)], [yes(first!.id), yes(restart!.id), yes(remove!.id)], [yes(restart!.id), yes(restart!.id)], [yes("same"), yes("other")]]) {
+      expect((await s.decide(alertId, incomplete)).statusCode).toBe(400);
+    }
+    const url = `/api/delegations/${s.latest(alertId).id}`;
+    expect((await s.app.inject({ method: "POST", url: `${url}/decision`, payload: { type: "ask_user", answers: [["yes"]] } })).statusCode).toBe(400);
+    expect((await s.app.inject({ method: "POST", url: `${url}/reply`, payload: { text: "go ahead" } })).statusCode).toBe(409);
+    expect(s.latest(alertId).state).toBe("awaiting_input");
+    expect(mcp.calls.map((call) => call.name)).toEqual(["delete"]);
+
+    expect((await s.decide(alertId, [yes(remove!.id), yes(restart!.id)])).statusCode).toBe(200);
+    await s.finished(alertId);
+    expect(mcp.calls.map((call) => call.name)).toEqual(["delete", "restart", "delete"]);
+    expect((await s.decide(alertId, [yes(remove!.id)])).statusCode).toBe(409);
+  });
+
+  it("checks the current policy again when an approved call is executed", async () => {
+    const mcp = await startK8s();
+    const llm = await startLlm({ calls: [{ name: "k8s__delete" }] }, report());
+    const s = setup(llm, { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    s.config.profiles!.profiles.get("sre")!.mcpServers.get("k8s")!.delete = "deny";
+
+    await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }]);
+
+    await s.finished(alertId);
+    expect(mcp.calls).toEqual([]);
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual([expect.stringContaining("not allowed by policy")]);
+  });
+
+  it("fails the run when an MCP server is gone by the time of the decision", async () => {
+    const mcp = await startK8s();
+    const s = setup(await startLlm({ calls: [{ name: "k8s__delete" }] }), { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    await mcp.stop();
+
+    await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }]);
+
+    expect(await s.finished(alertId)).toMatchObject({ outcome: "failed", summary: expect.stringContaining("unreachable") });
+  });
+
+  it("doesn't count the wait towards the dispatch timeout", async () => {
+    const mcp = await startK8s();
+    const s = setup(await startLlm({ calls: [{ name: "k8s__delete" }] }, report()), { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    s.addRule({ dispatchTimeoutMs: 500 });
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+
+    await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }]);
+
+    const delegation = await s.finished(alertId);
+    expect(delegation.outcome).toBe("resolved");
+    expect(delegation.dispatchPausedMs).toBeGreaterThanOrEqual(590);
+  });
+
+  it("gives up once the awaiting-input timeout has passed", async () => {
+    const mcp = await startK8s();
+    const s = setup(await startLlm({ calls: [{ name: "k8s__delete" }] }), { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    s.addRule({ awaitingInputTimeoutMs: 50 });
+    const alertId = await s.fire();
+
+    expect(await s.finished(alertId)).toMatchObject({ outcome: "timed_out", summary: "gave up waiting for input: no reply was given in time" });
+    expect((await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }])).statusCode).toBe(409);
+    expect(mcp.calls).toEqual([]);
+  });
+
+  it.each(["the alert resolves", "the user cancels"])("ends the run when %s meanwhile", async (how) => {
+    const mcp = await startK8s();
+    const llm = await startLlm({ calls: [{ name: "k8s__delete" }] }, report());
+    const s = setup(llm, { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+
+    if (how === "the alert resolves") await s.fire("fp", "resolved");
+    else await s.app.inject({ method: "POST", url: `/api/alerts/${alertId}/delegation/cancel` });
+
+    const summary = how === "the alert resolves" ? "alert resolved before input was given" : "cancelled by user";
+    expect(await s.finished(alertId)).toMatchObject({ outcome: "cancelled", summary });
+    expect((await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }])).statusCode).toBe(409);
+    expect((await s.approveAll(alertId)).statusCode).toBe(409);
+    expect(mcp.calls).toEqual([]);
+    expect(llm.requests).toHaveLength(1);
+  });
+
+  describe("in yolo mode", () => {
+    const batch = { calls: [{ name: "k8s__delete" }, { name: "k8s__denied" }, { name: "k8s__allowed" }] };
+
+    it.each([
+      ["a rule", 'auto-approve (rule "disks")'],
+      ["a manual delegation", "auto-approve (manual delegation)"],
+      ["a user mid-run", "auto-approve (turned on by Ada)"],
+    ])("approves calls on its own when %s turned it on, but never denied ones", async (source, author) => {
+      const pushes = stubPushover();
+      const mcp = await startK8s();
+      const llm = await startLlm(async () => {
+        if (source === "a user mid-run") expect((await s.approveAll(1)).statusCode).toBe(200);
+        return batch;
+      }, report({ outcome: "mitigated" }));
+      const s = setup(llm, { servers: { k8s: { url: mcp.url, tools: ask } }, defaultPolicy: "ask", env: PUSHOVER_ENV });
+      if (source !== "a manual delegation") s.addRule({ yolo: source === "a rule" });
+      const alertId = await s.fire();
+      if (source === "a manual delegation") {
+        await vi.waitFor(() => expect(pushes.splice(0)).toHaveLength(1)); // Nobody was watching the alert.
+        await s.app.inject({ method: "POST", url: `/api/alerts/${alertId}/delegate`, payload: { yolo: true } });
+      }
+
+      const delegation = await s.finished(alertId);
+
+      expect(delegation.outcome).toBe("mitigated");
+      expect(mcp.calls.map((call) => call.name)).toEqual(["delete", "allowed"]);
+      expect(toolResults(llm.requests[1]!.body.messages)[1]).toContain("not allowed by policy");
+      expect(await s.decisions(alertId)).toEqual([[author, "Approved: k8s__delete"]]);
+      // It never waited for anyone.
+      expect(delegation.dispatchPausedMs).toBe(0);
+      expect(partsOf(await s.conversation(alertId), "approval_request")).toEqual([]);
+      await vi.waitFor(() => expect(pushes.map((push) => push.get("title"))).toEqual([expect.stringContaining("mitigated")]));
+    });
+
+    it("approves the pending calls as the user with 'Approve all remaining', and later ones automatically", async () => {
+      const mcp = await startK8s();
+      const llm = await startLlm({ calls: [{ name: "k8s__delete" }, { name: "k8s__restart" }] }, { calls: [{ name: "k8s__restart" }] }, report());
+      const s = setup(llm, { servers: { k8s: { url: mcp.url } }, defaultPolicy: "ask" });
+      s.addRule();
+      const alertId = await s.fire();
+      await s.awaitingInput(alertId);
+
+      const response = await s.approveAll(alertId);
+
+      expect(response.json<DelegationConversation>().delegation).toMatchObject({ state: "running", yolo: true });
+      await s.finished(alertId);
+      expect(mcp.calls.map((call) => call.name)).toEqual(["delete", "restart", "restart"]);
+      expect(await s.decisions(alertId)).toEqual([
+        ["Ada", "Approved: k8s__delete\nApproved: k8s__restart"],
+        ["auto-approve (turned on by Ada)", "Approved: k8s__restart"],
+      ]);
+    });
+  });
+});
+
 describe("stopping a run", () => {
   it("can be cancelled while still connecting to its MCP servers", async () => {
     const mcp = await startMcp({ hang: true });
@@ -517,15 +776,9 @@ describe("choosing what handles a delegation", () => {
 
 describe("outcome notifications", () => {
   it("are sent once per run, with the report's sections", async () => {
-    const pushes: URLSearchParams[] = [];
-    const realFetch = globalThis.fetch;
-    vi.stubGlobal("fetch", async (url: string | URL | Request, init?: RequestInit) => {
-      if (!String(url instanceof Request ? url.url : url).includes("pushover.net")) return realFetch(url, init);
-      pushes.push(init!.body as URLSearchParams);
-      return new Response("{}");
-    });
+    const pushes = stubPushover();
     const llm = await startLlm(report({ outcome: "needs_human", root_cause: "a dead disk" }), { failure: { status: 400, body: { error: { message: "unknown model" } } } });
-    const { addRule, fire, finished } = setup(llm, { env: { HERMANO_PUSHOVER_API_TOKEN: "a", HERMANO_PUSHOVER_USER_KEY: "u" } });
+    const { addRule, fire, finished } = setup(llm, { env: PUSHOVER_ENV });
     addRule();
 
     await finished(await fire("one"));

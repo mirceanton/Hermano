@@ -1,10 +1,11 @@
-import { and, asc, eq, inArray } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
 import type { ChatCompletionAssistantMessageParam, ChatCompletionMessageParam, ChatCompletionUserMessageParam } from "openai/resources/chat/completions";
-import type { ConversationPart } from "@hermano/shared";
+import type { ConversationPart, HitlRequestPart, HitlToolDecision } from "@hermano/shared";
+import { buildHitlResponse } from "../a2a/hitl.js";
 import type { DbClient } from "../db/client.js";
 import { agentRunMessages, agentRuns, agentRunToolCalls, type AgentRunToolCallRow } from "../db/schema.js";
 import { appendConversationEntries } from "../delegate/conversation.js";
-import { finishWithReport, markRunStarted, type OutcomeReport } from "../delegate/queries.js";
+import { finishWithReport, markAwaitingInput, markResumed, markRunStarted, type OutcomeReport } from "../delegate/queries.js";
 import { parseArguments, type LlmTurn } from "./llm.js";
 
 /**
@@ -89,6 +90,56 @@ export function saveTurn(db: DbClient, delegationId: number, turn: LlmTurn): voi
       ...turn.toolCalls.map((call) => ({ type: "tool_call" as const, id: call.callId, name: call.name, args: parseArguments(call.arguments) ?? call.arguments })),
     ];
     if (parts.length > 0) appendConversationEntries(db, delegationId, [{ key: `run-message:${id}`, kind: "message", role: "agent", parts }]);
+  });
+}
+
+/** The request to approve calls, as it is shown to people. A call is identified by its row: its own ID is only unique within a turn. */
+function approvalRequest(calls: AgentRunToolCallRow[]): HitlRequestPart {
+  return {
+    type: "approval_request",
+    tools: calls.map((call) => ({ id: String(call.id), name: call.name, args: parseArguments(call.arguments) ?? call.arguments })),
+  };
+}
+
+/** Asks a person to approve calls, which moves the delegation to `awaiting_input` until they decided on all of them. */
+export function requestApproval(db: DbClient, delegationId: number, calls: AgentRunToolCallRow[]): void {
+  db.transaction(() => {
+    if (!markAwaitingInput(db, delegationId)) throw new Error("the delegation ended before its tool calls could be approved");
+    db.update(agentRunToolCalls)
+      .set({ approvalRequestedAt: new Date() })
+      .where(inArray(agentRunToolCalls.id, calls.map((call) => call.id)))
+      .run();
+    appendConversationEntries(db, delegationId, [{ key: `run-approval:${calls[0]!.id}`, kind: "message", role: "agent", parts: [approvalRequest(calls)] }]);
+  });
+}
+
+/** The calls a person was asked to approve and hasn't decided on yet. */
+export function pendingApprovals(db: DbClient, delegationId: number): AgentRunToolCallRow[] {
+  const turnIds = db.select({ id: agentRunMessages.id }).from(agentRunMessages).where(eq(agentRunMessages.delegationId, delegationId));
+  return db
+    .select()
+    .from(agentRunToolCalls)
+    .where(and(inArray(agentRunToolCalls.messageId, turnIds), isNotNull(agentRunToolCalls.approvalRequestedAt), isNull(agentRunToolCalls.decision)))
+    .orderBy(asc(agentRunToolCalls.id))
+    .all();
+}
+
+/**
+ * Stores the decisions on `calls`, with who made them, and returns the
+ * delegation to `running` if it was waiting for them. Throws an
+ * InvalidDecisionError, storing nothing, unless every call is decided exactly once.
+ */
+export function saveDecisions(db: DbClient, delegationId: number, calls: AgentRunToolCallRow[], decisions: HitlToolDecision[], author: string): void {
+  const { text } = buildHitlResponse(approvalRequest(calls), { type: "tool_approval", decisions });
+  db.transaction(() => {
+    for (const { id, approved, reason } of decisions) {
+      db.update(agentRunToolCalls)
+        .set({ decision: approved ? "approved" : "rejected", decisionReason: reason || null, decidedBy: author, decidedAt: new Date() })
+        .where(eq(agentRunToolCalls.id, Number(id)))
+        .run();
+    }
+    appendConversationEntries(db, delegationId, [{ key: `run-decision:${calls[0]!.id}`, kind: "decision", role: "user", author, parts: [{ type: "text", text }] }]);
+    markResumed(db, delegationId);
   });
 }
 

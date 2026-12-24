@@ -236,6 +236,14 @@ export function enableYolo(db: DbClient, delegationId: number, by: string): bool
   return rows.length > 0;
 }
 
+/** Who is recorded as deciding a tool approval that yolo mode approved on its own: what turned yolo on. Null when yolo is off. */
+export function yoloAuthor(delegation: DelegationRow | null): string | null {
+  if (!delegation) return null;
+  if (delegation.yoloBy != null) return `auto-approve (turned on by ${delegation.yoloBy})`;
+  if (delegation.ruleSnapshot.yolo !== true) return null;
+  return delegation.ruleSnapshot.name === "manual" ? "auto-approve (manual delegation)" : `auto-approve (rule "${delegation.ruleSnapshot.name}")`;
+}
+
 export function getDelegation(db: DbClient, delegationId: number): DelegationRow | null {
   return db.select().from(delegations).where(eq(delegations.id, delegationId)).get() ?? null;
 }

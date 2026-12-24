@@ -14,7 +14,7 @@ import { getRule } from "../rules/queries.js";
 import { notifyAwaitingInput, notifyDelegationOutcome, type OutcomeDetails } from "../pushover/notify.js";
 import { effectiveDispatchConfig, effectivePublicUrl } from "../settings/effective.js";
 import { getSettingsRow } from "../settings/queries.js";
-import { runDelegation, stopRun } from "./builtin.js";
+import { approveAllRemainingCalls, runDelegation, stopRun, submitRunDecision } from "./builtin.js";
 import { getPendingRequest, getPendingToolApproval, recordHumanReply, storeTaskHistory } from "./conversation.js";
 import { outcomeOfTask, pollTask, PollTimeoutError } from "./poll.js";
 import { usesProfile } from "./target.js";
@@ -39,6 +39,7 @@ import {
   recordDelegationOutcome,
   ReplyDeliveryError,
   sweepStaleDelegations,
+  yoloAuthor,
   type DelegationTimeouts,
 } from "./queries.js";
 
@@ -190,7 +191,7 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
 
 async function dispatchToProfile(db: DbClient, config: Config, alert: AlertRow, delegation: DelegationRow, opts: DispatchOptions): Promise<void> {
   const prompt = renderDelegationBody(db, alert, delegation, opts.publicUrl ?? "");
-  await runDelegation(db, config.profiles, alert, delegation, { prompt, timeouts: globalTimeouts(opts), onOutcome: opts.onOutcome });
+  await runDelegation(db, config.profiles, alert, delegation, { prompt, timeouts: globalTimeouts(opts), onOutcome: opts.onOutcome, onAwaitingInput: opts.onAwaitingInput });
 }
 
 /**
@@ -473,14 +474,6 @@ export async function submitDecision(db: DbClient, client: A2aClientLike | null,
   await respondToDelegation(db, client, delegationId, { text, author, kind: "decision", payload });
 }
 
-/** Who is recorded as deciding a tool approval that yolo mode approved on its own: what turned yolo on. Null when yolo is off. */
-function yoloAuthor(delegation: DelegationRow | null): string | null {
-  if (!delegation) return null;
-  if (delegation.yoloBy != null) return `auto-approve (turned on by ${delegation.yoloBy})`;
-  if (delegation.ruleSnapshot.yolo !== true) return null;
-  return delegation.ruleSnapshot.name === "manual" ? "auto-approve (manual delegation)" : `auto-approve (rule "${delegation.ruleSnapshot.name}")`;
-}
-
 /** The decision that approves every tool of a request. */
 function approveAll(request: Extract<HitlRequestPart, { type: "approval_request" }>): HitlDecision {
   return { type: "tool_approval", decisions: request.tools.map((tool) => ({ id: tool.id, approved: true })) };
@@ -559,21 +552,25 @@ export function replyToDelegationWithEffectiveConfig(db: DbClient, delegationId:
   return replyToDelegation(db, clientForDelegation(db, getDelegation(db, delegationId)), delegationId, text, author);
 }
 
-/** The entry point route handlers call for "Approve all remaining": builds the client for the agent the delegation was sent to, and hands off to approveAllRemaining(). */
-export function approveAllRemainingWithEffectiveConfig(db: DbClient, delegationId: number, author: string): Promise<void> {
-  return approveAllRemaining(db, clientForDelegation(db, getDelegation(db, delegationId)), delegationId, author);
+/** The entry point route handlers call for "Approve all remaining": hands off to the built-in agent for a delegation to a profile, else to approveAllRemaining() with a client for the agent the delegation was sent to. */
+export async function approveAllRemainingWithEffectiveConfig(db: DbClient, delegationId: number, author: string): Promise<void> {
+  const delegation = getDelegation(db, delegationId);
+  if (delegation && usesProfile(delegation)) return approveAllRemainingCalls(db, delegationId, author);
+  return approveAllRemaining(db, clientForDelegation(db, delegation), delegationId, author);
 }
 
-/** The entry point route handlers call for decisions: builds the client for the agent the delegation was sent to, and hands off to submitDecision(). */
-export function submitDecisionWithEffectiveConfig(db: DbClient, delegationId: number, decision: HitlDecision, author: string): Promise<void> {
-  return submitDecision(db, clientForDelegation(db, getDelegation(db, delegationId)), delegationId, decision, author);
+/** The entry point route handlers call for decisions: hands off to the built-in agent for a delegation to a profile, else to submitDecision() with a client for the agent the delegation was sent to. */
+export async function submitDecisionWithEffectiveConfig(db: DbClient, delegationId: number, decision: HitlDecision, author: string): Promise<void> {
+  const delegation = getDelegation(db, delegationId);
+  if (delegation && usesProfile(delegation)) return submitRunDecision(db, delegationId, decision, author);
+  return submitDecision(db, clientForDelegation(db, delegation), delegationId, decision, author);
 }
 
 /**
  * Cancels the delegations of resolved alerts that were waiting for input: with
  * the alert gone there's nothing left to act on, so the answer is moot. Each
  * becomes `cancelled` ("alert resolved before input was given") and its task
- * is cancelled on the agent, best-effort. Delegations that are still running
+ * is cancelled on the agent, best-effort, or its run stopped. Delegations that are still running
  * are left alone — the agent keeps working on a resolved alert.
  */
 export async function cancelAwaitingForResolvedAlerts(db: DbClient, config: Config, resolvedAlerts: AlertRow[]): Promise<void> {
@@ -588,6 +585,7 @@ export async function cancelAwaitingForResolvedAlerts(db: DbClient, config: Conf
     console.info(`delegate: cancelled delegation ${cancelled.id} awaiting input, its alert ${alert.fingerprint} resolved`);
     if (cancelled.outcome === "cancelled") opts.onOutcome?.(alert, "cancelled", cancelled.summary ?? "");
 
+    if (usesProfile(delegation)) stopRun(delegation.id);
     const client = clientForDelegation(db, delegation);
     if (client && delegation.runId) await cancelTaskBestEffort(client, delegation.runId);
   }
