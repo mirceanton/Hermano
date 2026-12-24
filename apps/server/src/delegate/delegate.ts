@@ -192,10 +192,11 @@ export function dispatchWithEffectiveConfig(db: DbClient, config: Config, alerts
 
 /** Starts, or after a restart resumes, the built-in agent's run for a delegation, as soon as there is a slot for it. Returns immediately. */
 function runOnProfile(db: DbClient, config: Config, alert: AlertRow, delegation: DelegationRow, opts: DispatchOptions, resumed = false): void {
-  // Rendered once the run starts: the alert may have changed while it waited for its turn.
-  const renderPrompt = () => renderDelegationBody(db, getAlertById(db, alert.id) ?? alert, delegation, opts.publicUrl ?? "");
+  // The prompt and the timeouts are only resolved when needed: the alert and the settings may change while the run waits for its turn.
+  const renderPrompt = () => renderDelegationBody(db, getAlertById(db, alert.id) ?? alert, delegation, effectivePublicUrl(config, getSettingsRow(db)));
+  const timeouts = () => effectiveDispatchConfig(config, getSettingsRow(db));
   const { onOutcome, onAwaitingInput } = opts;
-  void runDelegation(db, config.profiles, alert, delegation, { renderPrompt, resumed, timeouts: globalTimeouts(opts), limits: config.limits, parallelRuns: config.parallelRuns, onOutcome, onAwaitingInput }).catch((err) => {
+  void runDelegation(db, config.profiles, alert, delegation, { renderPrompt, resumed, timeouts, limits: config.limits, parallelRuns: config.parallelRuns, onOutcome, onAwaitingInput }).catch((err) => {
     console.error(`delegate: unexpected error running alert ${alert.fingerprint}`, err);
   });
 }
@@ -251,10 +252,10 @@ export async function cancelDelegationWithEffectiveConfig(db: DbClient, alertId:
   return cancelDelegation(db, client, alertId);
 }
 
-/** Renders the message body from the effective template: the matching rule's override, else the Settings-page default, else the built-in. */
+/** Renders the message body from the effective template: the matching rule's override (as it was at match time if the rule is gone), else the Settings-page default, else the built-in. */
 function renderDelegationBody(db: DbClient, alert: AlertRow, delegation: DelegationRow | null, publicUrl: string): string {
   const rule = delegation?.ruleId != null ? getRule(db, delegation.ruleId) : null;
-  const template = effectiveMessageTemplate(rule?.messageTemplate, getSettingsRow(db).messageTemplate);
+  const template = effectiveMessageTemplate(rule ? rule.messageTemplate : delegation?.ruleSnapshot.messageTemplate, getSettingsRow(db).messageTemplate);
   const vars = templateVariables(alert, {
     timesFired: countAlertTriggers(db, alert.id),
     ruleName: delegation?.ruleSnapshot.name ?? "",

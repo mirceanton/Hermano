@@ -421,8 +421,8 @@ The rest wait for their turn. They show as *queued*, with the limit that holds t
 - A run gives up its place among the active ones while it waits for you. After your answer it needs a free one to continue, and shows as *waiting to continue* until then. It counts as as old as its delegation, so it goes ahead of alerts that came in later.
 - Waiting doesn't count towards the dispatch timeout, and a queued delegation isn't timed out however long it waits.
 - A queued delegation is cancelled if its alert resolves, or from the alert's page. A run that waits to continue after your answer can be cancelled too, but goes on if the alert resolves, like any other that has started.
-- The message to the agent is made when the run starts, from the alert and the rule's message template as they are then. If the rule was deleted meanwhile, the default template is used.
-- After a restart, the runs that were active continue first, then the oldest delegations start. If the limits were lowered, some of those that were active have to wait as well.
+- The message to the agent is made when the run starts, from the alert and the rule's message template as they are then. If the rule was deleted meanwhile, its template from when the alert was delegated is used.
+- After a restart, the runs that had started continue first, then the oldest delegations start. If the limits were lowered, some of the runs that had started have to wait as well.
 - A run that waits for an MCP server or the LLM gateway to come back (see [Outages](#outages)) keeps its place, for at most its dispatch timeout. Others would mostly run into the same outage, and starting them would only add load to it.
 
 ### Limits

@@ -197,6 +197,7 @@ function applyFiring(
             ...(rule.awaitingInputTimeoutMs != null && { awaitingInputTimeoutMs: rule.awaitingInputTimeoutMs }),
             ...(rule.maxTurns != null && { maxTurns: rule.maxTurns }),
             ...(rule.maxTokens != null && { maxTokens: rule.maxTokens }),
+            ...(rule.messageTemplate != null && { messageTemplate: rule.messageTemplate }),
           },
           state: "pending",
           delegatedAt: now,

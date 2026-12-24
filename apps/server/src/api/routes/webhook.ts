@@ -50,7 +50,7 @@ export function registerWebhookRoute(app: FastifyInstance, db: DbClient, config:
     // A resolved alert leaves nothing to answer: cancel the delegations waiting for a human or for their turn.
     if (result.resolvedAlerts.length > 0) {
       void cancelWaitingForResolvedAlerts(db, config, result.resolvedAlerts).catch((err) => {
-        console.error("delegate: cancelling delegations awaiting input for resolved alerts failed", err);
+        console.error("delegate: cancelling delegations that were queued or awaiting input for resolved alerts failed", err);
       });
     }
 

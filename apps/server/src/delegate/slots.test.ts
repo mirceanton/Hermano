@@ -3,8 +3,9 @@ import { describe, expect, it, vi } from "vitest";
 import { FakeA2aServer } from "../a2a/fake-server.js";
 import { createAgent, NO_AUTH } from "../agents/queries.js";
 import { delegations } from "../db/schema.js";
-import { deleteRule } from "../rules/queries.js";
+import { deleteRule, updateRule } from "../rules/queries.js";
 import type { FakeLlm } from "../run/fake-llm.js";
+import { updateSettingsRow } from "../settings/queries.js";
 import { partsOf, passTime, report, running, setup, started, startGatedLlm, startLlm, startMcp, stopTime, text, tool } from "./builtin.test-helpers.js";
 import { startSweeper } from "./delegate.js";
 
@@ -243,6 +244,52 @@ describe("a queued delegation", () => {
     s.answerTurn("a", report());
     await s.asking("b");
     expect(s.llm.requests.at(-1)!.body.messages[1]!.content).toContain("Times fired: 2");
+  });
+
+  it.each([
+    ["deleted", "gets its message template as it was when the alert was delegated"],
+    ["edited", "gets its message template as it is when the run starts"],
+    ["cleared", "gets the default template, if that is what the rule uses now"],
+  ])("whose rule is %s %s", async (change) => {
+    const s = await start();
+    const rule = s.addRule({ name: "pods", matchers: { alertname: "Pod" }, messageTemplate: "Fingerprint: {{fingerprint}} NEVER restart the db", yolo: true });
+    await s.fire("a", "firing", "Pod");
+    await s.fire("b", "firing", "Pod");
+    await s.asking("a");
+
+    if (change === "deleted") deleteRule(s.db, rule.id);
+    else updateRule(s.db, rule.id, { messageTemplate: change === "edited" ? "Fingerprint: {{fingerprint}} Be quick" : null });
+    s.answerTurn("a", report());
+    await s.asking("b");
+
+    const expected = { deleted: "Fingerprint: b NEVER restart the db", edited: "Fingerprint: b Be quick", cleared: expect.stringContaining("Alert: Pod") }[change];
+    expect(s.llm.requests.at(-1)!.body.messages[1]!.content).toEqual(expected);
+  });
+
+  it("runs under the timeouts that are set when it runs, and as long as they are, like the sweeper", async () => {
+    const s = await start();
+    updateSettingsRow(s.db, { dispatchTimeoutMs: HOUR });
+    stopTime();
+    running.push({ stop: startSweeper(s.db, s.config, { intervalMs: 60_000 }) });
+    await s.fire("a");
+    const queued = await s.fire("b");
+    await s.asking("a");
+    updateSettingsRow(s.db, { dispatchTimeoutMs: 3 * HOUR });
+    s.answerTurn("a", report());
+    await s.asking("b");
+
+    // Raised once more while it runs.
+    let raised = false;
+    const took = await passTime(() => {
+      if (!raised && Date.now() - s.latest(queued).dispatchedAt!.getTime() > 2 * HOUR) {
+        raised = true;
+        updateSettingsRow(s.db, { dispatchTimeoutMs: 5 * HOUR });
+      }
+      return s.latest(queued).state === "finished";
+    }, 5 * 60_000);
+
+    expect(s.latest(queued).outcome).toBe("timed_out");
+    expect(took).toBeGreaterThan(5 * HOUR - 10 * 60_000);
   });
 });
 

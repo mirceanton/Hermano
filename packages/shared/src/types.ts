@@ -34,6 +34,8 @@ export interface RuleSnapshot {
   /** The rule's overrides of the turn and token limits, frozen at match time. Absent: the defaults apply. Only runs of the built-in agent are limited. */
   maxTurns?: number;
   maxTokens?: number;
+  /** The rule's message template at match time, which is used once the rule is deleted. Absent: the default applied. */
+  messageTemplate?: string;
 }
 
 /** How Hermano authenticates against an agent: not at all, a bearer token, fixed custom headers, or OAuth2 client credentials. */

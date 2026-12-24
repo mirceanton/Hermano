@@ -121,7 +121,8 @@ export interface BuiltinRunOptions {
   renderPrompt: () => string;
   /** Whether Hermano was restarted since the delegation was made. */
   resumed?: boolean;
-  timeouts: DelegationTimeouts;
+  /** The current global timeouts, which the delegation's own win over. Asked for whenever its deadline is checked, as they can change meanwhile. */
+  timeouts: () => DelegationTimeouts;
   /** The default limits, which the delegation's own win over. */
   limits: RunLimits;
   parallelRuns: ParallelRunLimits;
@@ -163,8 +164,8 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
   let connectingSince: number | null = null;
   const deadline = abortAtDeadline(controller, () => {
     const current = getDelegation(db, delegation.id) ?? delegation;
-    if (current.dispatchedAt) return delegationDeadline(current, opts.timeouts);
-    return connectingSince === null ? Infinity : connectingSince + delegationTimeouts(current, opts.timeouts).dispatchTimeoutMs;
+    if (current.dispatchedAt) return delegationDeadline(current, opts.timeouts());
+    return connectingSince === null ? Infinity : connectingSince + delegationTimeouts(current, opts.timeouts()).dispatchTimeoutMs;
   });
   // What is holding the run up, which explains why it ran out of time.
   let problem: string | null = null;
