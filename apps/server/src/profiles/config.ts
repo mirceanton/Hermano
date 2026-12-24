@@ -32,6 +32,8 @@ export interface ProfileConfig {
   /** Name of an entry in ProfilesConfig.llms. */
   llm: string;
   model: string;
+  /** The size of the model's context window, in tokens. */
+  contextLimit: number;
   systemPrompt: string;
   defaultPolicy: ToolPolicy;
   /** The MCP servers it uses, by name, each with the per-tool exceptions to defaultPolicy. */
@@ -51,6 +53,10 @@ export interface ProfilesConfig {
 export function defaultProfileName(config: ProfilesConfig | null): string | null {
   return [...(config?.profiles.values() ?? [])].find((profile) => profile.isDefault)?.name ?? null;
 }
+
+const DEFAULT_CONTEXT_LIMIT = 128_000;
+/** With less, there is hardly room for more than the base prompt and the built-in tools. */
+const MIN_CONTEXT_LIMIT = 4_000;
 
 const policySchema = z.enum(["allow", "ask", "deny"]);
 const text = z.string().trim().min(1, "must not be empty");
@@ -95,6 +101,7 @@ const fileSchema = z.strictObject({
       default: z.boolean().default(false),
       llm: text,
       model: text,
+      contextLimit: z.int("must be a whole number of tokens").min(MIN_CONTEXT_LIMIT, `must be at least ${MIN_CONTEXT_LIMIT} tokens`).default(DEFAULT_CONTEXT_LIMIT),
       systemPrompt: text,
       defaultPolicy: policySchema.default("ask"),
       mcpServers: named(

@@ -5,12 +5,13 @@ import { getDelegation, yoloAuthor, type OutcomeReport } from "../delegate/queri
 import { McpServerError } from "../mcp/client.js";
 import { inputQuestion } from "./approval.js";
 import { ASK_TOOL, parseQuestions } from "./ask.js";
+import { toMessages, underestimate } from "./context.js";
 import { parseArguments, type LlmClient } from "./llm.js";
 import { reachedLimits } from "./limits.js";
 import { LIMIT_RESULT, REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
 import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
 import { isQuestion, isValidQuestion } from "./requests.js";
-import { loadRun, markCallStarted, requestInput, saveCallResult, saveDecisions, saveReport, saveTurn, saveUserMessage, toMessages, type RunState } from "./store.js";
+import { loadRun, markCallStarted, requestInput, saveCallResult, saveDecisions, saveReport, saveTurn, saveUserMessage, type RunState } from "./store.js";
 import type { RunTools } from "./tools.js";
 
 /**
@@ -18,7 +19,7 @@ import type { RunTools } from "./tools.js";
  * with the delegation. A run awaiting input continues, by running the loop
  * again, once a person has answered: `question` is what they were asked.
  */
-export type RunEnd = { type: "reported"; report: OutcomeReport } | { type: "unreported" | "limit_exceeded"; summary: string } | { type: "awaiting_input"; question: string };
+export type RunEnd = { type: "reported"; report: OutcomeReport } | { type: "unreported" | "limit_exceeded" | "failed"; summary: string } | { type: "awaiting_input"; question: string };
 
 /** Another process, which should have been stopped first, is running the same delegation. It is that one's to finish. */
 export class RunTakenOverError extends Error {}
@@ -90,9 +91,12 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
       }
     }
 
-    const turn = await llm.complete({ model: run.model, messages: toMessages(run), tools: [REPORT_TOOL, ASK_TOOL, ...tools.definitions()] }, signal);
+    const offered = [REPORT_TOOL, ASK_TOOL, ...tools.definitions()];
+    const conversation = toMessages(run, offered);
+    if ("tooLong" in conversation) return { type: "failed", summary: conversation.tooLong };
+    const turn = await llm.complete({ model: run.model, messages: conversation.messages, tools: offered }, signal);
     signal.throwIfAborted();
-    if (saveTurn(db, delegationId, turn)) {
+    if (saveTurn(db, delegationId, turn, underestimate(conversation.estimatedTokens, turn.usage.input))) {
       console.warn(`delegate: the LLM gateway didn't report the token usage of a turn of delegation ${delegationId}; the token limit only counts what it does report`);
     }
   }

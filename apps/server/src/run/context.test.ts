@@ -1,0 +1,25 @@
+import { describe, expect, it } from "vitest";
+import { capResult, MAX_RESULT_LENGTH } from "./context.js";
+
+describe("capResult", () => {
+  it("leaves a result of up to the maximum length as it is", () => {
+    const result = "x".repeat(MAX_RESULT_LENGTH);
+    expect(capResult(result)).toBe(result);
+  });
+
+  it("keeps as much of the start as of the end of a longer one, and says exactly how much is gone", () => {
+    for (const length of [MAX_RESULT_LENGTH + 1, 12_345_678]) {
+      const capped = capResult("a".repeat(length / 2) + "b".repeat(Math.ceil(length / 2)));
+      const [, start, removed, end] = /^(a+)\n\n\[([\d,]+) characters removed.*\]\n\n(b+)$/.exec(capped)!;
+      expect(start!.length).toBe(end!.length);
+      expect(start!.length + Number(removed!.replaceAll(",", "")) + end!.length).toBe(length);
+      expect(capped.length).toBeLessThanOrEqual(MAX_RESULT_LENGTH);
+    }
+  });
+
+  it("never cuts through a character", () => {
+    for (const shift of ["", "x"]) {
+      for (const tail of ["", "x"]) expect(capResult(shift + "🚨".repeat(20_000) + tail)).not.toMatch(/\p{Surrogate}/u);
+    }
+  });
+});

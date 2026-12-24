@@ -84,20 +84,21 @@ export class LlmClient {
       response = await this.client.chat.completions.create(request, { signal: AbortSignal.any([signal]) });
     } catch (err) {
       signal.throwIfAborted();
-      throw this.error(describeError(err));
+      throw this.error(describeError(err), isTooLong(err));
     }
     const raw = response?.choices?.[0]?.message;
     if (!raw) {
       // Some gateways report an upstream failure in the body of a 200.
-      const reported = (response as { error?: { message?: unknown } } | undefined)?.error?.message;
-      throw this.error(typeof reported === "string" ? reported : "the response contains no message");
+      const reported = (response as { error?: { message?: unknown } } | undefined)?.error;
+      throw this.error(typeof reported?.message === "string" ? reported.message : "the response contains no message", isTooLong(reported));
     }
     const offered = new Set(request.tools.map((tool) => (tool.type === "function" ? tool.function.name : "")));
     return { ...toTurn(raw, this.redact, offered), usage: toUsage(response.usage) };
   }
 
-  private error(message: string): LlmError {
-    return new LlmError(`the LLM request failed: ${this.redact(message).slice(0, MAX_ERROR_LENGTH)}`);
+  private error(message: string, tooLong: boolean): LlmError {
+    const reason = tooLong ? "the conversation is too long for the model; if its context window is smaller than the profile's contextLimit, lower that: " : "";
+    return new LlmError(`the LLM request failed: ${reason}${this.redact(message).slice(0, MAX_ERROR_LENGTH)}`);
   }
 }
 
@@ -112,6 +113,18 @@ function describeError(err: unknown): string {
   // An APIError's message already starts with the HTTP status.
   if (err instanceof APIError && err.status !== undefined) return `HTTP ${err.message}`;
   return err instanceof Error ? err.message : String(err);
+}
+
+/** The ways gateways and the models behind them say that a request exceeds the context window. There is no common error code. */
+const TOO_LONG = /context_length_exceeded|exceed_context_size|ContextWindowExceeded|context (length|window|size)|(prompt|input|request|conversation)( is)? too (long|large)|(input|prompt) token count .*exceeds|too many (input )?tokens in/i;
+
+/** Whether an error, thrown or in the body of a response, says that the request was too long. */
+function isTooLong(error: unknown): boolean {
+  if (!isObject(error)) return false;
+  const { status, code, type, message } = error;
+  // A request can also be too large for a rate limit, which says nothing about the context window.
+  if (status === 429 || [code, type].some((value) => /rate_limit/.test(String(value)))) return false;
+  return status === 413 || [code, type, message].some((value) => TOO_LONG.test(String(value)));
 }
 
 /** Response-only fields, which mean nothing (or are refused) in a request. */

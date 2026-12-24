@@ -261,6 +261,8 @@ export const agentRuns = sqliteTable("agent_runs", {
     .references(() => delegations.id, { onDelete: "cascade" }),
   systemPrompt: text("system_prompt").notNull(),
   model: text("model").notNull(),
+  // The size of the model's context window in tokens, which goes with the model.
+  contextLimit: integer("context_limit").notNull().default(128_000),
   createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
 });
 
@@ -276,6 +278,8 @@ export const agentRunMessages = sqliteTable(
     kind: text("kind", { enum: ["prompt", "turn", "reminder"] }).notNull(),
     // The Chat Completions message exactly as it is sent to the model.
     message: text("message", { mode: "json" }).$type<ChatCompletionUserMessageParam | ChatCompletionAssistantMessageParam>().notNull(),
+    // For a turn: by how many tokens the request for it was larger than Hermano estimated, null if the gateway didn't say.
+    underestimatedTokens: integer("underestimated_tokens"),
     createdAt: integer("created_at", { mode: "timestamp_ms" }).notNull(),
   },
   (table) => ({

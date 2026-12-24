@@ -144,4 +144,23 @@ describe("LlmClient", () => {
     expect(result).toBeInstanceOf(LlmError);
     expect((result as LlmError).message).toBe(message);
   });
+
+  it.each([
+    [400, { message: "Too much.", code: "context_length_exceeded" }],
+    [400, { message: "This model's maximum context length is 8192 tokens, however you requested 9000 tokens" }],
+    [400, { message: "prompt is too long: 210000 tokens > 200000 maximum" }],
+    [400, { message: "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)." }],
+    [400, { message: "the request exceeds the available context size", type: "exceed_context_size_error" }],
+    [413, { message: "Payload Too Large" }],
+    [200, { message: "maximum context length exceeded" }],
+  ])("says so when the gateway rejects a request as too long: HTTP %i %o", async (status, error) => {
+    const { result } = await complete({ failure: { status, body: { error } } });
+    expect((result as LlmError).message).toMatch(/^the LLM request failed: the conversation is too long for the model; .*contextLimit/);
+    expect((result as LlmError).message).toContain(error.message);
+  });
+
+  it("doesn't take a request too large for a rate limit for one that is too long", async () => {
+    const { result } = await complete({ failure: { status: 413, body: { error: { message: "Request too large for tokens per minute", code: "rate_limit_exceeded" } } } });
+    expect((result as LlmError).message).not.toContain("contextLimit");
+  });
 });

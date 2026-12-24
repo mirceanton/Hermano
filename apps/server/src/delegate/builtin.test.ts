@@ -4,6 +4,7 @@ import { createAgent, NO_AUTH } from "../agents/queries.js";
 import { FakeA2aServer } from "../a2a/fake-server.js";
 import { delegations } from "../db/schema.js";
 import { updateRule } from "../rules/queries.js";
+import type { FakeLlm } from "../run/fake-llm.js";
 import { LIMIT_RESULT, REPORT_REMINDER } from "../run/prompt.js";
 import { partsOf, PUSHOVER_ENV, report, running, setup, started, startLlm, startMcp, stubPushover, text, tool, toolResults } from "./builtin.test-helpers.js";
 import { startSweeper } from "./delegate.js";
@@ -1020,6 +1021,144 @@ describe("the limits of a run", () => {
     const { run } = setup(llm, { servers: { k8s: { url: mcp.url } }, env: { HERMANO_MAX_TOKENS: "100" } });
 
     expect((await run()).delegation).toMatchObject({ outcome: "limit_exceeded", inputTokens: 90, outputTokens: 10, totalTokens: 100, tokensIncomplete: true });
+  });
+});
+
+describe("the context window", () => {
+  /** With this limit, a run has room for its prompts and tools and 4 results of 9,000 characters. */
+  const LIMIT = 20_000;
+  const RESULT = 9_000;
+  const PLACEHOLDER = /^\[An old result of 9,000 characters was left out by Hermano/;
+  const read = (n: number | string) => ({ name: "k8s__read", args: { ns: String(n) }, id: `read-${n}` });
+  /** Answers with a long result that starts with what was asked for. */
+  const readServer = (length = RESULT) => startMcp({ tools: ["read", "ask"].map(tool), onCall: (_, { ns }) => text(String(ns).padEnd(length, ".")) });
+  /** The results in a request in short: what was asked for, or "-" for one that was left out. */
+  const shown = (llm: FakeLlm, request: number) => toolResults(llm.requests[request]!.body.messages).map((result) => (PLACEHOLDER.test(result) ? "-" : result.replace(/\.*$/, "")));
+  const stored = async (conversation: Promise<DelegationConversation["entries"]>) => partsOf(await conversation, "tool_result").map((part) => (part.type === "tool_result" ? part.result : null));
+
+  it("gets the start and end of a long result or error, as stored and shown", async () => {
+    const mcp = await startMcp({ tools: ["read", "fail"].map(tool), onCall: (name) => ({ ...text(`START${"x".repeat(50_000)}END`), isError: name === "fail" }) });
+    const llm = await startLlm({ calls: [{ name: "k8s__read" }, { name: "k8s__fail" }] }, report());
+    const { run, conversation } = setup(llm, { servers: { k8s: { url: mcp.url } } });
+
+    const { alertId } = await run();
+
+    const [result, error] = toolResults(llm.requests[1]!.body.messages);
+    expect(result).toMatch(/^STARTx+\n\n\[20,\d{3} characters removed here by Hermano: .*narrower query.*\]\n\nx+END$/);
+    expect(error).toMatch(/^Error: STARTx+\n\n\[20,\d{3} characters removed .*\]\n\nx+END$/);
+    expect(await stored(conversation(alertId))).toEqual([result, error, "Outcome recorded."]);
+  });
+
+  it("never gets part of a secret that a cut went through", async () => {
+    // One of the offsets puts the secret across the cut, wherever that is.
+    const offsets = Array.from({ length: 10 }, (_, i) => i);
+    const mcp = await startMcp({ tools: [tool("read")], onCall: (_, { ns }) => text(" ".repeat(Number(ns)) + "llm-secret".repeat(5_000)) });
+    const llm = await startLlm({ calls: offsets.map(read) }, report());
+    const { run } = setup(llm, { servers: { k8s: { url: mcp.url } } });
+
+    await run();
+
+    const results = toolResults(llm.requests[1]!.body.messages);
+    expect(results).toHaveLength(offsets.length);
+    for (const result of results) {
+      expect(result).toContain("characters removed");
+      expect(result).not.toMatch(/llm|secret/);
+    }
+  });
+
+  it("loses the oldest results first when it nears the limit, while calls stay paired and the stored conversation stays whole", async () => {
+    const mcp = await readServer();
+    const llm = await startLlm(...[1, 2, 3, 4, 5, 6].map((n) => ({ calls: [read(n)] })), report());
+    const { run, conversation } = setup(llm, { servers: { k8s: { url: mcp.url } }, profile: { contextLimit: LIMIT } });
+
+    const { alertId, delegation } = await run();
+
+    expect(delegation.outcome).toBe("resolved");
+    expect([4, 5, 6].map((request) => shown(llm, request))).toEqual([
+      ["1", "2", "3", "4"],
+      ["-", "2", "3", "4", "5"],
+      ["-", "-", "3", "4", "5", "6"],
+    ]);
+    const { messages } = llm.requests[6]!.body;
+    expect(messages.slice(2).map((m) => (m.role === "tool" ? m.tool_call_id : m.role === "assistant" && m.tool_calls!.map(({ id }) => id).join()))).toEqual([1, 2, 3, 4, 5, 6].flatMap((n) => [`read-${n}`, `read-${n}`]));
+    expect((await stored(conversation(alertId))).slice(0, 6)).toEqual([1, 2, 3, 4, 5, 6].map((n) => String(n).padEnd(RESULT, ".")));
+  });
+
+  it("keeps all results of the last turn with calls, answers of a person, rejections and failures", async () => {
+    const mcp = await startMcp({ tools: ["read", "ask"].map(tool), onCall: (_, { ns }) => ({ ...text(String(ns).padEnd(RESULT, ".")), isError: ns === "1" }) });
+    const llm = await startLlm(
+      { calls: [{ name: "ask_user", args: { questions: [{ question: "Which?" }] } }, { name: "k8s__ask" }] },
+      { calls: [read(1)] },
+      { calls: [read(2), read(3), read(4), read(5)] },
+      { content: "Hm." },
+      report(),
+    );
+    const s = setup(llm, { servers: { k8s: { url: mcp.url, tools: "ask: ask" } }, profile: { contextLimit: LIMIT } });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    const answer = "This one. ".repeat(100).trim();
+    const reason = "Not now. ".repeat(100).trim();
+    await s.answer(alertId, (await s.questions(alertId))[0]!.id, [[answer]]);
+    await s.decide(alertId, (await s.requested(alertId)).map(({ id }) => ({ id, approved: false, reason })));
+
+    expect((await s.finished(alertId)).outcome).toBe("resolved");
+
+    // The last one follows a turn without any calls.
+    for (const request of [3, 4]) {
+      const results = toolResults(llm.requests[request]!.body.messages);
+      expect(results[0]).toContain(answer);
+      expect(results[1]).toContain(reason);
+      expect(results[2]).toMatch(/^Error: \[An old result/);
+      expect(shown(llm, request).slice(3)).toEqual(["2", "3", "4", "5"]);
+    }
+  });
+
+  it("makes room for what the gateway counted beyond the estimate, until it reports another count", async () => {
+    const mcp = await readServer();
+    const usage = (prompt_tokens: number) => ({ prompt_tokens, completion_tokens: 5 });
+    const llm = await startLlm(
+      { calls: [read(1)], usage: usage(10) },
+      { calls: [read(2)], usage: usage(12_000) },
+      { calls: [read(3)], usage: null },
+      { calls: [read(4)], usage: usage(10) },
+      report(),
+    );
+    const { run } = setup(llm, { servers: { k8s: { url: mcp.url } }, profile: { contextLimit: LIMIT } });
+
+    await run();
+
+    expect([1, 2, 3, 4].map((request) => shown(llm, request))).toEqual([["1"], ["-", "2"], ["-", "-", "3"], ["1", "2", "3", "4"]]);
+  });
+
+  it("ends the run as failed when it can't hold the results of a single turn, without another request", async () => {
+    const pushes = stubPushover();
+    const mcp = await readServer();
+    const llm = await startLlm({ calls: [1, 2, 3, 4, 5].map(read) });
+    const { run } = setup(llm, { servers: { k8s: { url: mcp.url } }, env: PUSHOVER_ENV, profile: { contextLimit: LIMIT } });
+
+    const { delegation } = await run();
+
+    expect(delegation).toMatchObject({
+      outcome: "failed",
+      summary: expect.stringMatching(/^the conversation doesn't fit the model's context window, even without its older tool results: it takes about 1\d,\d{3} tokens, plus 5,000 reserved for the response, and the profile's contextLimit is 20,000$/),
+    });
+    expect(llm.requests).toHaveLength(1);
+    await vi.waitFor(() => expect(pushes).toHaveLength(1));
+  });
+
+  it("ends the run as failed when the prompts alone don't fit", async () => {
+    const llm = await startLlm();
+    const { run } = setup(llm, { profile: { contextLimit: 4_000, systemPrompt: "Look. ".repeat(3_000) } });
+
+    expect((await run()).delegation).toMatchObject({ outcome: "failed", summary: expect.stringContaining("doesn't fit the model's context window") });
+    expect(llm.requests).toEqual([]);
+  });
+
+  it("ends the run as failed when the gateway finds the request too long", async () => {
+    const llm = await startLlm({ failure: { status: 400, body: { error: { message: "maximum context length is 8192 tokens" } } } });
+
+    expect((await setup(llm).run()).delegation).toMatchObject({ outcome: "failed", summary: expect.stringMatching(/too long for the model.*8192 tokens/) });
   });
 });
 
