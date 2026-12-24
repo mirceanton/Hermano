@@ -215,10 +215,12 @@ How a run works:
 Large logs or command output don't have to break a run:
 
 - A tool result, or error, of more than 30,000 characters is cut down to its start and end. A marker in between says how much was removed and suggests a narrower query. It is stored, and shown in the conversation, in this shortened form.
-- When the conversation nears the profile's `contextLimit`, the oldest tool results are replaced with short placeholders in the request to the model. The conversation you see keeps them. Never replaced are the results of the last turn that made tool calls, your answers and rejections, and the note that a call's result is unknown after a restart.
-- If the conversation still doesn't fit, the run ends as `failed`, saying so. The same goes for a request that the LLM gateway rejects as too long.
+- When the conversation nears the profile's `contextLimit`, the oldest tool results are replaced with short placeholders in the request to the model, several at a time so that the gateway can cache the start of the conversation between turns. The conversation you see keeps them. Never replaced are the results of the last turn that made tool calls, your answers and rejections, and the note that a call's result is unknown after a restart.
+- If the results of that last turn are too long by themselves, as one big log can be with a small `contextLimit`, they are shortened further in the request, all to the same length but never below 1,000 characters. They too keep their start and end, with the marker in between.
+- If the LLM gateway rejects a request as too long, it is sent again with less, until nothing more can be left out.
+- If the conversation still doesn't fit, the run ends as `failed`, saying so.
 
-Set `contextLimit` to the size of the context window of the profile's model, in tokens (default 128,000, at least 4,000). A quarter of it, but at most 8,000 tokens, is kept free for the response. Hermano can't count tokens exactly for every model: it assumes one per 3 bytes, which is more than most text needs, and adds what the gateway last reported beyond its estimate. If a gateway rejects requests as too long even so, set a lower limit.
+Set `contextLimit` to the size of the context window of the profile's model, in tokens (default 128,000, at least 4,000). A quarter of it, but at most 8,000 tokens, is kept free for the response. Hermano can't count tokens exactly for every model: it assumes one per 3 bytes, which is more than most text needs, and adds what the gateway last reported beyond its estimate. If a gateway keeps rejecting requests as too long, which is logged, set a lower limit.
 
 What counts as a credential:
 

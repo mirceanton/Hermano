@@ -7,14 +7,17 @@ import type { RunState } from "./store.js";
 /**
  * Keeps a run within the context window of its model: every tool result is
  * capped before it is stored, and what is sent to the model leaves out the
- * oldest results once the conversation nears the limit. The request follows
- * from what is stored alone, so it is the same after a restart.
+ * oldest results once the conversation nears the limit. The request follows from
+ * what is stored alone, so it is the same after a restart.
  */
 
 /** The longest tool result, including the marker of what was cut out. */
 export const MAX_RESULT_LENGTH = 30_000;
+/** The least that is left of a result of the last turn, if shortening it is what it takes for the request to fit. */
+const MIN_RESULT_LENGTH = 1_000;
 /** Room for the marker. */
 const MARKER_LENGTH = 200;
+const MARKER = /\n\n\[([\d,]+) characters removed here by Hermano: [^\]]*\]\n\n/;
 
 /**
  * There is no tokenizer for whatever model a gateway serves, so tokens are
@@ -25,19 +28,26 @@ const MARKER_LENGTH = 200;
 const BYTES_PER_TOKEN = 3;
 /** Tokens kept free for the model's response, but never more than a quarter of the limit. */
 const RESERVED_FOR_OUTPUT = 8_000;
+/** How much of the space for the conversation is freed at a time. In smaller steps, nearly every turn would change the start of the request, which gateways can't cache then. */
+const FREED_AT_ONCE = 1 / 4;
+/** How large a request may be after one was rejected as too long, compared to that one. */
+const AFTER_REJECTION = 3 / 4;
 
 const format = (count: number) => count.toLocaleString("en-US");
 
 /** Cuts the middle out of a tool result that is too long. Secrets must have been removed already: a cut could leave an unrecognisable part of one. */
-export function capResult(result: string): string {
-  if (result.length <= MAX_RESULT_LENGTH) return result;
-  const half = (MAX_RESULT_LENGTH - MARKER_LENGTH) / 2;
+export function capResult(result: string, maxLength = MAX_RESULT_LENGTH): string {
+  if (result.length <= maxLength) return result;
+  const half = Math.floor((maxLength - MARKER_LENGTH) / 2);
   let start = half;
   let end = result.length - half;
   // Never through the middle of a character that takes two code units.
   if (/[\uD800-\uDBFF]/.test(result[start - 1]!)) start--;
   if (/[\uDC00-\uDFFF]/.test(result[end]!)) end++;
-  return `${result.slice(0, start)}\n\n[${format(end - start)} characters removed here by Hermano: the result was too long. If you need them, make a narrower query, e.g. with a filter or a limit.]\n\n${result.slice(end)}`;
+  // A capped result that is shortened further already misses some.
+  const earlier = MARKER.exec(result.slice(start, end));
+  const removed = end - start + (earlier ? Number(earlier[1]!.replaceAll(",", "")) - earlier[0].length : 0);
+  return `${result.slice(0, start)}\n\n[${format(removed)} characters removed here by Hermano: the result was too long. If you need them, make a narrower query, e.g. with a filter or a limit.]\n\n${result.slice(end)}`;
 }
 
 /** What the model is sent instead of an old result. Whether the call failed must not get lost. */
@@ -57,48 +67,66 @@ function resultMessage(call: AgentRunToolCallRow, content: string): ChatCompleti
   return { role: "tool", tool_call_id: call.callId, content };
 }
 
-function buildMessages(run: RunState, leftOut: Set<number>): ChatCompletionMessageParam[] {
+/** The conversation, with the results in `replaced` (by the ID of the call's row) instead of the stored ones. */
+function buildMessages(run: RunState, replaced: Map<number, string>): ChatCompletionMessageParam[] {
   return [
     { role: "system", content: run.systemPrompt },
-    ...run.steps.flatMap((step) => [
-      step.message,
-      ...(step.kind === "turn" ? step.calls.map((call) => resultMessage(call, leftOut.has(call.id) ? placeholder(call.result ?? "") : (call.result ?? ""))) : []),
-    ]),
+    ...run.steps.flatMap((step) => [step.message, ...(step.kind === "turn" ? step.calls.map((call) => resultMessage(call, replaced.get(call.id) ?? call.result ?? "")) : [])]),
   ];
 }
 
 /**
  * The conversation as it is sent to the model, along with `tools`: every tool
  * call of a turn is followed by its result. If it would get too close to the
- * context limit, as many of the oldest results as necessary are replaced with
- * placeholders. The most recent ones never are: those of the last turn that made
- * any calls, which the model has yet to act on. Returns the reason if it doesn't fit even so.
+ * context limit, the oldest results are replaced with placeholders. The most
+ * recent ones never are: those of the last turn that made any calls, which the
+ * model has yet to act on. If it doesn't fit even so, these are shortened, all to
+ * the same length. Returns the reason if that isn't enough either.
+ * `rejectedTokens` is the estimate of a request with the same conversation that the gateway found too long.
  */
-export function toMessages(run: RunState, tools: ChatCompletionTool[]): { messages: ChatCompletionMessageParam[]; estimatedTokens: number } | { tooLong: string } {
+export function toMessages(run: RunState, tools: ChatCompletionTool[], rejectedTokens = Infinity): { messages: ChatCompletionMessageParam[]; estimatedTokens: number } | { tooLong: string } {
   const reserved = Math.min(RESERVED_FOR_OUTPUT, Math.floor(run.contextLimit / 4));
   const turns = run.steps.filter((step) => step.kind === "turn");
   const missed = turns.map((turn) => turn.underestimatedTokens).filter((tokens) => tokens !== null).at(-1) ?? 0;
-  const available = run.contextLimit - reserved - missed;
+  const available = Math.min(run.contextLimit - reserved - missed, Math.floor(rejectedTokens * AFTER_REJECTION));
+  const replaceable = turns.filter((turn) => turn.calls.length > 0).map((turn) => turn.calls.filter((call) => !isIrreplaceable(call)));
+  const latest = replaceable.pop() ?? [];
 
-  const leftOut = new Set<number>();
-  let size = sizeOf(buildMessages(run, leftOut)) + sizeOf(tools);
-  const older = turns.filter((turn) => turn.calls.length > 0).slice(0, -1).flatMap((turn) => turn.calls);
-  for (const call of older) {
-    if (toTokens(size) <= available) break;
+  const replaced = new Map<number, string>();
+  let size = sizeOf(buildMessages(run, replaced)) + sizeOf(tools);
+  const replace = (call: AgentRunToolCallRow, result: string) => {
+    size += sizeOf(result) - sizeOf(replaced.get(call.id) ?? call.result ?? "");
+    replaced.set(call.id, result);
+  };
+
+  const step = (run.contextLimit - reserved) * FREED_AT_ONCE;
+  const target = toTokens(size) - Math.ceil(Math.max(toTokens(size) - available, 0) / step) * step;
+  for (const call of replaceable.flat()) {
+    if (toTokens(size) <= target) break;
     const result = call.result ?? "";
-    const saved = sizeOf(result) - sizeOf(placeholder(result));
-    if (saved <= 0 || isIrreplaceable(call)) continue;
-    leftOut.add(call.id);
-    size -= saved;
+    if (sizeOf(placeholder(result)) < sizeOf(result)) replace(call, placeholder(result));
+  }
+
+  if (toTokens(size) > available) {
+    const shorten = (maxLength: number) => latest.forEach((call) => replace(call, capResult(call.result ?? "", maxLength)));
+    // The longest length that fits.
+    let [fits, tooLong] = [MIN_RESULT_LENGTH, MAX_RESULT_LENGTH];
+    while (tooLong - fits > 1) {
+      const middle = Math.floor((fits + tooLong) / 2);
+      shorten(middle);
+      if (toTokens(size) <= available) fits = middle;
+      else tooLong = middle;
+    }
+    shorten(fits);
   }
 
   const estimatedTokens = toTokens(size);
   if (estimatedTokens > available) {
     return {
-      tooLong: `the conversation doesn't fit the model's context window, even without its older tool results: it takes about ${format(estimatedTokens + missed)} tokens, plus ${format(reserved)} reserved for the response, and the profile's contextLimit is ${format(run.contextLimit)}`,
+      tooLong: `the conversation doesn't fit the model's context window, even without its older tool results and with the latest ones shortened: it takes about ${format(estimatedTokens + missed)} tokens, plus ${format(reserved)} reserved for the response, and the profile's contextLimit is ${format(run.contextLimit)}`,
     };
   }
-  return { messages: buildMessages(run, leftOut), estimatedTokens };
+  return { messages: buildMessages(run, replaced), estimatedTokens };
 }
 
 /**

@@ -6,7 +6,7 @@ import { McpServerError } from "../mcp/client.js";
 import { inputQuestion } from "./approval.js";
 import { ASK_TOOL, parseQuestions } from "./ask.js";
 import { toMessages, underestimate } from "./context.js";
-import { parseArguments, type LlmClient } from "./llm.js";
+import { LlmError, parseArguments, type LlmClient, type LlmTurn } from "./llm.js";
 import { reachedLimits } from "./limits.js";
 import { LIMIT_RESULT, REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
 import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
@@ -92,11 +92,25 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
     }
 
     const offered = [REPORT_TOOL, ASK_TOOL, ...tools.definitions()];
-    const conversation = toMessages(run, offered);
-    if ("tooLong" in conversation) return { type: "failed", summary: conversation.tooLong };
-    const turn = await llm.complete({ model: run.model, messages: conversation.messages, tools: offered }, signal);
+    let request = toMessages(run, offered);
+    let turn: LlmTurn | undefined;
+    let underestimatedTokens: number | null = null;
+    while (!turn) {
+      if ("tooLong" in request) return { type: "failed", summary: request.tooLong };
+      const { messages, estimatedTokens } = request;
+      try {
+        turn = await llm.complete({ model: run.model, messages, tools: offered }, signal);
+        underestimatedTokens = underestimate(estimatedTokens, turn.usage.input);
+      } catch (err) {
+        if (!(err instanceof LlmError && err.tooLong)) throw err;
+        // The estimate was too low, or the limit too high. Less is sent each time, until nothing more can be left out.
+        request = toMessages(run, offered, estimatedTokens);
+        if ("tooLong" in request) throw err;
+        console.warn(`delegate: the LLM gateway rejected a request of delegation ${delegationId} as too long; trying again with less of its tool results`);
+      }
+    }
     signal.throwIfAborted();
-    if (saveTurn(db, delegationId, turn, underestimate(conversation.estimatedTokens, turn.usage.input))) {
+    if (saveTurn(db, delegationId, turn, underestimatedTokens)) {
       console.warn(`delegate: the LLM gateway didn't report the token usage of a turn of delegation ${delegationId}; the token limit only counts what it does report`);
     }
   }

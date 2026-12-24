@@ -11,7 +11,11 @@ const NO_TIMEOUT_MS = 2 ** 31 - 1;
 
 /** A failure to get a turn from the LLM. The message is safe to show: it never contains credentials. */
 export class LlmError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    /** Whether a shorter conversation could be accepted. */
+    readonly tooLong = false,
+  ) {
     super(message);
     this.name = "LlmError";
   }
@@ -98,7 +102,7 @@ export class LlmClient {
 
   private error(message: string, tooLong: boolean): LlmError {
     const reason = tooLong ? "the conversation is too long for the model; if its context window is smaller than the profile's contextLimit, lower that: " : "";
-    return new LlmError(`the LLM request failed: ${reason}${this.redact(message).slice(0, MAX_ERROR_LENGTH)}`);
+    return new LlmError(`the LLM request failed: ${reason}${this.redact(message).slice(0, MAX_ERROR_LENGTH)}`, tooLong);
   }
 }
 
@@ -115,16 +119,37 @@ function describeError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** The ways gateways and the models behind them say that a request exceeds the context window. There is no common error code. */
-const TOO_LONG = /context_length_exceeded|exceed_context_size|ContextWindowExceeded|context (length|window|size)|(prompt|input|request|conversation)( is)? too (long|large)|(input|prompt) token count .*exceeds|too many (input )?tokens in/i;
+/** The error codes that say a request exceeds the context window. Most gateways have none, and only explain it. */
+const TOO_LONG_CODE = /context_length_exceeded|exceed_context_size|ContextWindowExceeded|request_too_large/i;
+const TOO_LONG_MESSAGE = new RegExp(
+  [
+    /maximum (context|prompt|input) length/,
+    /exceeds? (the |your |this )?((model'?s?|available|maximum) )*context (length|window|size|limit)/,
+    /context (length|window|size|limit) (is |was )?exceeded/,
+    /(prompt|input|conversation) is too long/,
+    /(input|prompt) token count .*exceeds/,
+    /tokens in the prompt cannot exceed/,
+    /inputs` tokens \+ `max_new_tokens` must be/,
+    /range of input length should be/,
+    /reduce the length of (the|your) (messages|prompt|input)/,
+  ]
+    .map(({ source }) => source)
+    .join("|"),
+  "i",
+);
+/** Errors that may read like one of those: a request too large for a rate limit, and one that quotes what the model wrote. */
+const OTHER_PROBLEM = /rate.?limit|per.?min(ute)?\b|last minute|\b[TR]PM\b|\barguments?\b/i;
 
 /** Whether an error, thrown or in the body of a response, says that the request was too long. */
 function isTooLong(error: unknown): boolean {
   if (!isObject(error)) return false;
-  const { status, code, type, message } = error;
-  // A request can also be too large for a rate limit, which says nothing about the context window.
-  if (status === 429 || [code, type].some((value) => /rate_limit/.test(String(value)))) return false;
-  return status === 413 || [code, type, message].some((value) => TOO_LONG.test(String(value)));
+  const { code, type, message } = error;
+  const statuses = [Number(error.status), Number(code)];
+  if (statuses.includes(429)) return false;
+  if ([code, type].some((value) => TOO_LONG_CODE.test(String(value)))) return true;
+  // The text of a server's own failure says too little: it may be about loading the model.
+  if (statuses.some((status) => status >= 500) || [code, type, message].some((value) => OTHER_PROBLEM.test(String(value)))) return false;
+  return statuses.includes(413) || TOO_LONG_MESSAGE.test(String(message));
 }
 
 /** Response-only fields, which mean nothing (or are refused) in a request. */

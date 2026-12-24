@@ -152,15 +152,36 @@ describe("LlmClient", () => {
     [400, { message: "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)." }],
     [400, { message: "the request exceeds the available context size", type: "exceed_context_size_error" }],
     [413, { message: "Payload Too Large" }],
+    [400, { message: "input length and `max_tokens` exceed context limit: 199000 + 8000 > 200000" }],
+    [400, { message: "This model's maximum prompt length is 131072 but the request contains 140000 tokens." }],
+    [422, { message: "Input validation error: `inputs` tokens + `max_new_tokens` must be <= 4097. Given: 5000 `inputs` tokens" }],
+    [400, { message: "Your input exceeds the context window of this model." }],
+    [400, { message: "Please reduce the length of the messages or completion." }],
+    [400, { message: "Range of input length should be [1, 30720]" }],
+    [200, { message: "Upstream failed.", code: 500, type: "context_length_exceeded" }],
     [200, { message: "maximum context length exceeded" }],
   ])("says so when the gateway rejects a request as too long: HTTP %i %o", async (status, error) => {
     const { result } = await complete({ failure: { status, body: { error } } });
     expect((result as LlmError).message).toMatch(/^the LLM request failed: the conversation is too long for the model; .*contextLimit/);
     expect((result as LlmError).message).toContain(error.message);
+    expect((result as LlmError).tooLong).toBe(true);
   });
 
-  it("doesn't take a request too large for a rate limit for one that is too long", async () => {
-    const { result } = await complete({ failure: { status: 413, body: { error: { message: "Request too large for tokens per minute", code: "rate_limit_exceeded" } } } });
+  it.each([
+    [413, { message: "Request too large for tokens per minute", code: "rate_limit_exceeded" }],
+    [413, { message: "Request too large for model on tokens per min (TPM): Limit 30000" }],
+    [200, { message: "Request too large for model on tokens per min (TPM): Limit 30000" }],
+    [200, { message: "Your input is too long for now", code: 429 }],
+    [200, { message: "Your input is too long for now", code: "429" }],
+    [400, { message: "Rate limit: too many tokens in the last minute" }],
+    [200, { message: "failed to load model: unable to allocate context size 8192: out of memory", code: 500 }],
+    [200, { message: "This model's maximum context length could not be determined", code: 502 }],
+    [400, { message: `invalid tool arguments: {"q":"grep 'request too large' nginx.log"}` }],
+    [400, { message: `invalid tool arguments: {"q":"prompt is too long: 9 tokens"}` }],
+  ])("doesn't take another problem for a request that is too long: HTTP %i %o", async (status, error) => {
+    const { result } = await complete({ failure: { status, body: { error } } });
+    expect(result).toBeInstanceOf(LlmError);
+    expect((result as LlmError).tooLong).toBe(false);
     expect((result as LlmError).message).not.toContain("contextLimit");
   });
 });
