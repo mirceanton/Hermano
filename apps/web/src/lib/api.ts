@@ -48,12 +48,19 @@ export function fetchAlert(id: number): Promise<AlertDetail> {
   return request<AlertDetail>(`/api/alerts/${id}`)
 }
 
-/** Delegates an alert by hand; with `yolo`, the agent's tool approvals are approved automatically. */
-export function delegateAlert(id: number, yolo: boolean): Promise<AlertDetail> {
+export interface DelegateOptions {
+  /** Approve the agent's tool approvals automatically. */
+  yolo?: boolean
+  /** The profile to use instead of the one the server picks (the alert's `manualRoute`). */
+  profile?: string
+}
+
+/** Delegates an alert by hand. */
+export function delegateAlert(id: number, options: DelegateOptions = {}): Promise<AlertDetail> {
   return request<AlertDetail>(`/api/alerts/${id}/delegate`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ yolo }),
+    body: JSON.stringify(options),
   })
 }
 

@@ -9,9 +9,11 @@ import {
   type AlertRow,
   type AlertTriggerRow,
   type DelegationRow,
+  type DelegationRuleRow,
 } from "../db/schema.js";
-import type { AgentDelegationOutcome, DelegationOutcome, DelegationOutcomeStats, DelegationState } from "@hermano/shared";
+import type { AgentDelegationOutcome, DelegationOutcome, DelegationOutcomeStats, DelegationState, LabelMap } from "@hermano/shared";
 import { matchRule } from "../rules/matcher.js";
+import { ruleRunSettings } from "../rules/queries.js";
 import { delegationChanged } from "../run/live.js";
 import type { TokenUsage } from "../run/llm.js";
 
@@ -99,6 +101,18 @@ function hasInFlightDelegation(db: DbClient, alertId: number): boolean {
 }
 
 /**
+ * The rule and profile that delegating an alert by hand uses. The rule is the one that would
+ * delegate it automatically, else the best match among the disabled ones: disabling a
+ * rule means not to delegate by itself, but it still tells who knows about such alerts. As with
+ * automatic delegations, a profile that the rule names is kept even if it doesn't exist.
+ */
+export function manualRoute(db: DbClient, labels: LabelMap, defaultProfile: string | null): { rule: DelegationRuleRow | null; profile: string | null } {
+  const rules = db.select().from(delegationRules).all();
+  const rule = matchRule(labels, rules.filter((candidate) => candidate.enabled)) ?? matchRule(labels, rules);
+  return { rule, profile: rule?.profile ?? defaultProfile };
+}
+
+/**
  * Creates a new pending Delegation for an operator-triggered dispatch (the
  * dashboard's "delegate now"/"retry" action). Unlike an automatic
  * rule-match delegation, this isn't caused by any particular trigger, so
@@ -107,13 +121,13 @@ function hasInFlightDelegation(db: DbClient, alertId: number): boolean {
  * the previous one, so history survives. The caller is responsible for
  * actually dispatching the returned alert.
  *
- * It's not *caused* by a rule, but it is still *routed* by them: the profile
- * comes from whichever enabled rule currently matches the alert, else it is the
- * default one. That keeps a retry of, say, an alert pinned to a specialist
- * profile from quietly landing on the default one, and makes a retry after
- * fixing a rule's profile follow the fix. `yolo` turns on auto-approval of tool approvals. `defaultProfile` names the config file's default profile, if any.
+ * It's not *caused* by a rule, but it is still *routed* by them (see manualRoute). The
+ * rule's message template, timeouts and limits apply too, as they are tuned for the alert,
+ * but never its yolo mode: by hand, only `yolo` turns on auto-approval of tool approvals.
+ * Choosing another `profile` than the rule's leaves the rule out altogether, as its settings
+ * are meant for its own profile. `defaultProfile` names the config file's default profile, if any.
  */
-export function markManualDelegation(db: DbClient, alertId: number, opts: { yolo?: boolean; defaultProfile?: string | null } = {}): AlertRow {
+export function markManualDelegation(db: DbClient, alertId: number, opts: { yolo?: boolean; profile?: string | null; defaultProfile?: string | null } = {}): AlertRow {
   const alert = db
     .select()
     .from(alerts)
@@ -122,14 +136,20 @@ export function markManualDelegation(db: DbClient, alertId: number, opts: { yolo
   if (!alert) throw new AlertNotFoundError();
   if (hasInFlightDelegation(db, alertId)) throw new DelegationInFlightError();
 
-  const rule = matchRule(alert.labels, db.select().from(delegationRules).where(eq(delegationRules.enabled, true)).all());
-  const profile = rule?.profile ?? opts.defaultProfile;
+  const route = manualRoute(db, alert.labels, opts.defaultProfile ?? null);
+  const profile = opts.profile ?? route.profile;
+  const rule = profile === route.profile ? route.rule : null;
 
   const now = new Date();
   db.insert(delegations)
     .values({
       alertId,
-      ruleSnapshot: { name: "manual", ...(profile && { profile }), ...(opts.yolo && { yolo: true }) },
+      ruleSnapshot: {
+        name: "manual",
+        ...(profile && { profile }),
+        ...(opts.yolo && { yolo: true }),
+        ...(rule && { basedOn: rule.name, ...ruleRunSettings(rule) }),
+      },
       state: "pending",
       delegatedAt: now,
       createdAt: now,

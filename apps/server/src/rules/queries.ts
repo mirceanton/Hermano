@@ -1,5 +1,5 @@
 import { desc, eq, ne, sql } from "drizzle-orm";
-import { labelMapsEqual, type LabelMap } from "@hermano/shared";
+import { labelMapsEqual, type LabelMap, type RuleSnapshot } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
 import { delegationRules, delegations, type DelegationRuleRow } from "../db/schema.js";
 import { defaultProfileName, type ProfilesConfig } from "../profiles/config.js";
@@ -47,6 +47,17 @@ export function deleteRule(db: DbClient, id: number): boolean {
       .run();
     return tx.delete(delegationRules).where(eq(delegationRules.id, id)).returning().all().length > 0;
   });
+}
+
+/** What a rule sets for its runs besides the profile and yolo mode, as frozen onto a delegation. What it leaves empty is absent. */
+export function ruleRunSettings(rule: DelegationRuleRow): Pick<RuleSnapshot, "dispatchTimeoutMs" | "awaitingInputTimeoutMs" | "maxTurns" | "maxTokens" | "messageTemplate"> {
+  return {
+    ...(rule.dispatchTimeoutMs != null && { dispatchTimeoutMs: rule.dispatchTimeoutMs }),
+    ...(rule.awaitingInputTimeoutMs != null && { awaitingInputTimeoutMs: rule.awaitingInputTimeoutMs }),
+    ...(rule.maxTurns != null && { maxTurns: rule.maxTurns }),
+    ...(rule.maxTokens != null && { maxTokens: rule.maxTokens }),
+    ...(rule.messageTemplate != null && { messageTemplate: rule.messageTemplate }),
+  };
 }
 
 /**
