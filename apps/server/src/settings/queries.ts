@@ -6,6 +6,7 @@ import { settings, type SettingsRow } from "../db/schema.js";
 /** Always exactly one row. */
 const SETTINGS_ROW_ID = 1;
 
+/** What was saved on the Settings page, whether it applies or not. For what applies, use settingsInForce() in effective.ts. */
 export function getSettingsRow(db: DbClient): SettingsRow {
   const existing = db.select().from(settings).where(eq(settings.id, SETTINGS_ROW_ID)).get();
   if (existing) return existing;
@@ -36,7 +37,7 @@ export function updateSettingsRow(db: DbClient, patch: SettingsPatch): SettingsR
  * Returns the persisted session-signing secret, generating and storing a
  * random one on first use. This is what lets OIDC become fully DB-
  * configured (via the Settings page) without also requiring a manually-set
- * SESSION_SECRET env var — env still wins if one is set (see effective.ts).
+ * SESSION_SECRET env var — env still wins if one is set (see loginSettings in effective.ts).
  */
 export function ensureSessionSecret(db: DbClient): string {
   const row = getSettingsRow(db);

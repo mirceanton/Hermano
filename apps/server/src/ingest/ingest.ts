@@ -1,4 +1,6 @@
-import { and, count, desc, eq, isNull } from "drizzle-orm";
+import { and, count, desc, eq, isNotNull, isNull, lte } from "drizzle-orm";
+import { outcomeIs, type WebhookIngestResult } from "@hermano/shared";
+import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import {
   alertTriggers,
@@ -6,31 +8,28 @@ import {
   delegationRules,
   delegations,
   type AlertRow,
-  type DelegationRow,
 } from "../db/schema.js";
+import { cancelWaitingForResolvedAlert, dispatch } from "../delegate/delegate.js";
+import { delegateByRule } from "../delegate/lifecycle.js";
+import { getLatestDelegation } from "../delegate/queries.js";
+import { defaultProfileName } from "../profiles/config.js";
+import { notifyRecurrence, notifyUnmanagedFiring, notifyUnmanagedResolved } from "../pushover/notify.js";
 import { matchRule } from "../rules/matcher.js";
-import { ruleRunSettings } from "../rules/queries.js";
 import { isZeroTimestamp, type WebhookAlert, type WebhookPayload } from "./payload.js";
 
-export interface IngestResult {
-  created: number;
-  updated: number;
-  resolved: number;
-  /**
-   * Every alert that just matched a delegation rule for the first time (a
-   * pending Delegation row was created). The caller is responsible for
-   * actually starting their runs, which does not belong inside this
-   * function's DB transactions.
-   */
-  newlyPending: AlertRow[];
-  /** New episodes that, on creation, matched no delegation rule — nobody is watching these. Worth a Pushover push. */
-  newlyUnmanaged: AlertRow[];
-  /** Resolved episodes that were never delegated at all (matches AlertManager's own resolved notification for anything not covered by a rule). */
-  resolvedUnmanaged: AlertRow[];
-  /** Active episodes this payload just resolved (not ones first seen already resolved) — anything waiting on a human for them is moot. */
-  resolvedAlerts: AlertRow[];
-  /** Alerts that fired again after the agent resolved or mitigated them — the fix likely didn't hold. */
-  recurrences: AlertRow[];
+/**
+ * Takes in what happens to alerts, whether Alertmanager's webhook says so (processWebhook) or
+ * the reconciler finds out (resolveMissingAlerts). Each change is stored first, and then sets off
+ * what follows from it: the run of a new delegation, the end of one that waits for nothing
+ * anymore, and notifications. Those can't be undone, so they never happen within the transaction,
+ * and they go on by themselves, so nobody has to wait for them.
+ *
+ * Every alert is on its own: if one fails, that is logged, and the others are still handled.
+ */
+
+export interface IngestResult extends WebhookIngestResult {
+  /** The alerts that something went wrong with. They are in none of the other counts. */
+  failed: number;
 }
 
 // The transaction callback's own parameter type, derived structurally so
@@ -38,59 +37,109 @@ export interface IngestResult {
 type IngestTx = Parameters<Parameters<DbClient["transaction"]>[0]>[0];
 
 /**
- * Applies every alert in payload to the store: firing alerts are
+ * Handles every alert in payload, in its order: firing alerts are
  * deduplicated by fingerprint among currently-active episodes (each
  * notification also logs an alert_triggers row instead of just
  * incrementing a counter), and resolved alerts are marked resolved in
- * place. Dispatching newly-pending alerts, and pushing any
- * Pushover notifications, is deliberately not done here — see
- * IngestResult's newlyPending/newlyUnmanaged/resolvedUnmanaged/recurrences.
- * `defaultProfile` names the config file's default profile, if any.
+ * place. The same payload may come again, as Alertmanager retries one that had a failure.
+ * Then nothing is delegated or resolved twice, but a firing alert is counted once more, like with any repeated notification.
  */
-export function processWebhook(db: DbClient, payload: WebhookPayload, defaultProfile: string | null = null): IngestResult {
-  const result: IngestResult = {
-    created: 0,
-    updated: 0,
-    resolved: 0,
-    newlyPending: [],
-    newlyUnmanaged: [],
-    resolvedUnmanaged: [],
-    resolvedAlerts: [],
-    recurrences: [],
-  };
+export function processWebhook(db: DbClient, config: Config, payload: WebhookPayload): IngestResult {
+  const result: IngestResult = { created: 0, updated: 0, resolved: 0, failed: 0 };
 
+  // Nothing is awaited here, so a run started for one alert only gets to do anything once all are
+  // handled. If a later one resolves it, the model is never asked.
   for (const wa of payload.alerts) {
     if (!wa.fingerprint) {
       console.warn("ingest: skipping alert with empty fingerprint", wa.labels);
       continue;
     }
 
-    db.transaction((tx) => {
-      if (wa.status === "firing") {
-        const { alert, created, newlyPending, newlyUnmanaged, recurrence } = applyFiring(tx, wa, defaultProfile);
-        if (created) {
-          result.created++;
-        } else {
-          result.updated++;
-        }
-        if (newlyPending) result.newlyPending.push(newlyPending);
-        if (newlyUnmanaged) result.newlyUnmanaged.push(alert);
-        if (recurrence) result.recurrences.push(alert);
-      } else if (wa.status === "resolved") {
-        const { resolvedUnmanaged, resolvedAlert } = applyResolved(tx, wa);
-        result.resolved++;
-        if (resolvedAlert) result.resolvedAlerts.push(resolvedAlert);
-        if (resolvedUnmanaged) result.resolvedUnmanaged.push(resolvedUnmanaged);
-      } else {
-        console.warn("ingest: unknown alert status", wa.status, wa.fingerprint);
-      }
-    });
+    try {
+      result[wa.status === "firing" ? takeFiring(db, config, wa) : takeResolved(db, config, wa)]++;
+    } catch (err) {
+      console.error(`ingest: handling the ${wa.status} alert ${wa.fingerprint} failed`, err);
+      result.failed++;
+    }
   }
 
   return result;
 }
 
-function findActiveEpisode(tx: IngestTx, fingerprint: string): AlertRow | undefined {
+/**
+ * Marks the given alerts resolved, as Alertmanager doesn't list them anymore. It gives no better
+ * timestamp for that than "now" (see issue #20). One that a webhook has touched since `asOf`, when
+ * Alertmanager was asked, is left alone, so a legitimate concurrent webhook always wins: it'll be
+ * reconsidered on the next reconciliation tick instead of being resolved on stale information. Nobody
+ * is notified, unlike when Alertmanager itself says that an alert resolved. Returns the alerts that this call resolved.
+ */
+export function resolveMissingAlerts(db: DbClient, config: Config, missing: AlertRow[], asOf: Date): AlertRow[] {
+  return missing.flatMap(({ id, fingerprint }) => {
+    try {
+      return resolveEpisode(db, config, id, { untouchedSince: asOf }) ?? [];
+    } catch (err) {
+      console.error(`ingest: resolving the missing alert ${fingerprint} failed`, err);
+      return [];
+    }
+  });
+}
+
+/** An alert is firing, for the first time or still. */
+function takeFiring(db: DbClient, config: Config, wa: WebhookAlert): "created" | "updated" {
+  const { alert, created, newlyPending, newlyUnmanaged, recurrence } = db.transaction((tx) => applyFiring(tx, wa, defaultProfileName(config.profiles)));
+
+  if (newlyPending) dispatch(db, config, [alert]);
+  if (newlyUnmanaged) push(db, config, alert, notifyUnmanagedFiring);
+  if (recurrence) push(db, config, alert, notifyRecurrence);
+  return created ? "created" : "updated";
+}
+
+/** Alertmanager says that an alert resolved. */
+function takeResolved(db: DbClient, config: Config, wa: WebhookAlert): "resolved" {
+  const endsAt = isZeroTimestamp(wa.endsAt) ? new Date() : new Date(wa.endsAt);
+  const active = findActiveEpisode(db, wa.fingerprint);
+
+  // Told again about an episode that has already resolved, by a retry or because the reconciler was
+  // first. If there is an active episode with another start, that one is newer, and hasn't resolved.
+  if (active?.startsAt.getTime() !== new Date(wa.startsAt).getTime() && hasResolvedEpisode(db, wa)) return "resolved";
+
+  if (!active) {
+    recordAlreadyResolved(db, wa, endsAt);
+    return "resolved";
+  }
+
+  const unmanaged = !getLatestDelegation(db, active.id);
+  const resolved = resolveEpisode(db, config, active.id, { endsAt });
+  // Matches Alertmanager's own resolved notification, for anything that no rule covers.
+  if (resolved && unmanaged) push(db, config, resolved, notifyUnmanagedResolved);
+  return "resolved";
+}
+
+/**
+ * Resolves an active episode, whoever found out, and cancels its delegation if that waits for a person
+ * or for its turn. This is a simple in-place update: alert_triggers/delegations reference
+ * the row by id and need no copying. Returns null, doing nothing, if it isn't active, or was touched after `untouchedSince`.
+ */
+function resolveEpisode(db: DbClient, config: Config, alertId: number, { endsAt, untouchedSince }: { endsAt?: Date; untouchedSince?: Date }): AlertRow | null {
+  const now = new Date();
+  const alert = db
+    .update(alerts)
+    .set({ endsAt: endsAt ?? now, resolvedAt: now, updatedAt: now })
+    .where(and(eq(alerts.id, alertId), isNull(alerts.resolvedAt), untouchedSince && lte(alerts.updatedAt, untouchedSince)))
+    .returning()
+    .get();
+  if (!alert) return null;
+  cancelWaitingForResolvedAlert(db, config, alert);
+  return alert;
+}
+
+function push(db: DbClient, config: Config, alert: AlertRow, notify: (db: DbClient, config: Config, alert: AlertRow) => Promise<void>): void {
+  void notify(db, config, alert).catch((err) => {
+    console.error(`pushover: notifying for alert ${alert.fingerprint} failed`, err);
+  });
+}
+
+function findActiveEpisode(tx: Pick<DbClient, "select">, fingerprint: string): AlertRow | undefined {
   return tx
     .select()
     .from(alerts)
@@ -103,15 +152,21 @@ function findMostRecentEpisode(tx: IngestTx, fingerprint: string): AlertRow | un
   return tx.select().from(alerts).where(eq(alerts.fingerprint, fingerprint)).orderBy(desc(alerts.id)).limit(1).get();
 }
 
-function getLatestDelegationTx(tx: IngestTx, alertId: number): DelegationRow | undefined {
-  return tx.select().from(delegations).where(eq(delegations.alertId, alertId)).orderBy(desc(delegations.delegatedAt), desc(delegations.id)).limit(1).get();
+/** Whether the episode that a notification is about is known to have resolved: it has the same start. */
+function hasResolvedEpisode(db: DbClient, wa: WebhookAlert): boolean {
+  const episode = db
+    .select({ id: alerts.id })
+    .from(alerts)
+    .where(and(eq(alerts.fingerprint, wa.fingerprint), eq(alerts.startsAt, new Date(wa.startsAt)), isNotNull(alerts.resolvedAt)))
+    .get();
+  return episode !== undefined;
 }
 
 function applyFiring(
   tx: IngestTx,
   wa: WebhookAlert,
   defaultProfile: string | null,
-): { alert: AlertRow; created: boolean; newlyPending: AlertRow | null; newlyUnmanaged: boolean; recurrence: boolean } {
+): { alert: AlertRow; created: boolean; newlyPending: boolean; newlyUnmanaged: boolean; recurrence: boolean } {
   const now = new Date();
   const labels = wa.labels;
   const annotations = wa.annotations;
@@ -150,6 +205,8 @@ function applyFiring(
         labels,
         annotations,
         severity: labels["severity"] ?? "",
+        // Alertmanager can move it, and takeResolved() tells episodes apart by it.
+        startsAt: new Date(wa.startsAt),
         updatedAt: now,
       })
       .where(eq(alerts.id, existing.id))
@@ -164,45 +221,22 @@ function applyFiring(
     .returning()
     .get();
 
-  let newlyPending: AlertRow | null = null;
   const { value: delegationCount } = tx
     .select({ value: count() })
     .from(delegations)
     .where(eq(delegations.alertId, alert.id))
     .get()!;
 
-  let matchedRule = false;
+  let newlyPending = false;
   if (delegationCount === 0) {
     const rule = matchRule(labels, enabledRules);
     if (rule) {
-      matchedRule = true;
-      // The profile is frozen onto the delegation so a later edit to the rule, or to
-      // what is the default, can't change where an already-created delegation goes. One the
-      // rule names is kept even if it doesn't exist: the dispatch then fails with that reason.
-      const profile = rule.profile ?? defaultProfile;
-      tx.insert(delegations)
-        .values({
-          alertId: alert.id,
-          triggerId: trigger.id,
-          ruleId: rule.id,
-          ruleSnapshot: {
-            id: rule.id,
-            name: rule.name,
-            matchers: rule.matchers,
-            ...(profile && { profile }),
-            ...(rule.yolo && { yolo: true }),
-            ...ruleRunSettings(rule),
-          },
-          state: "pending",
-          delegatedAt: now,
-          createdAt: now,
-        })
-        .run();
-      newlyPending = alert;
+      delegateByRule(tx, trigger, rule, defaultProfile);
+      newlyPending = true;
     }
   }
 
-  const newlyUnmanaged = created && delegationCount === 0 && !matchedRule;
+  const newlyUnmanaged = created && delegationCount === 0 && !newlyPending;
 
   // Recurrence: this firing notification arrives even though the most
   // relevant prior delegation (this episode's own, if it's still active
@@ -211,57 +245,35 @@ function applyFiring(
   // the fix apparently didn't hold.
   const relevantPriorDelegation = created
     ? priorEpisode
-      ? getLatestDelegationTx(tx, priorEpisode.id)
+      ? getLatestDelegation(tx, priorEpisode.id)
       : undefined
-    : getLatestDelegationTx(tx, alert.id);
-  const recurrence = relevantPriorDelegation?.outcome === "resolved" || relevantPriorDelegation?.outcome === "mitigated";
+    : getLatestDelegation(tx, alert.id);
+  const recurrence = outcomeIs("claimsFix", relevantPriorDelegation?.outcome);
 
   return { alert, created, newlyPending, newlyUnmanaged, recurrence };
 }
 
-function applyResolved(tx: IngestTx, wa: WebhookAlert): { resolvedUnmanaged: AlertRow | null; resolvedAlert: AlertRow | null } {
+/**
+ * We never saw this alert firing (e.g. a restart in between): still
+ * record it as an already-resolved episode on a best-effort basis
+ * instead of dropping it. There's nothing left to delegate, and no
+ * meaningful "was it managed?" story to tell, so nothing follows from it.
+ */
+function recordAlreadyResolved(db: DbClient, { fingerprint, labels, annotations, generatorURL, startsAt }: WebhookAlert, endsAt: Date): void {
   const now = new Date();
-  const labels = wa.labels;
-  const annotations = wa.annotations;
-  const endsAt = isZeroTimestamp(wa.endsAt) ? now : new Date(wa.endsAt);
-
-  const existing = findActiveEpisode(tx, wa.fingerprint);
-
-  if (!existing) {
-    // We never saw this alert firing (e.g. a restart in between): still
-    // record it as an already-resolved episode on a best-effort basis
-    // instead of dropping it. There's nothing left to delegate, and no
-    // meaningful "was it managed?" story to tell, so no notification signal.
-    tx.insert(alerts)
-      .values({
-        fingerprint: wa.fingerprint,
-        alertName: labels["alertname"] ?? "",
-        severity: labels["severity"] ?? "",
-        labels,
-        annotations,
-        generatorUrl: wa.generatorURL,
-        startsAt: new Date(wa.startsAt),
-        endsAt,
-        resolvedAt: now,
-        createdAt: now,
-        updatedAt: now,
-      })
-      .run();
-    return { resolvedUnmanaged: null, resolvedAlert: null };
-  }
-
-  const { value: delegationCount } = tx
-    .select({ value: count() })
-    .from(delegations)
-    .where(eq(delegations.alertId, existing.id))
-    .get()!;
-
-  // Resolving is a simple in-place update — alert_triggers/delegations
-  // reference this row by id and need no copying.
-  tx.update(alerts)
-    .set({ endsAt, resolvedAt: now, updatedAt: now })
-    .where(eq(alerts.id, existing.id))
+  db.insert(alerts)
+    .values({
+      fingerprint,
+      alertName: labels["alertname"] ?? "",
+      severity: labels["severity"] ?? "",
+      labels,
+      annotations,
+      generatorUrl: generatorURL,
+      startsAt: new Date(startsAt),
+      endsAt,
+      resolvedAt: now,
+      createdAt: now,
+      updatedAt: now,
+    })
     .run();
-
-  return { resolvedUnmanaged: delegationCount === 0 ? existing : null, resolvedAlert: existing };
 }

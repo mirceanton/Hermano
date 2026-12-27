@@ -8,9 +8,16 @@ import { registerOverviewRoute } from "./overview.js";
 describe("the overview's stats", () => {
   it.each<[DelegationOutcome, number, number]>([
     ["resolved", 0, 1],
+    ["mitigated", 0, 1],
+    ["no_action_needed", 0, 1],
+    ["needs_human", 1, 0],
+    ["failed", 1, 0],
     ["timed_out", 1, 0],
     ["limit_exceeded", 1, 0],
-  ])("count an active alert whose delegation ended as %s %i times as failed", async (outcome, failedActive, successRate) => {
+    ["cancelled", 1, 0],
+    ["dispatch_failed", 1, 0],
+    ["unreported", 1, 0],
+  ])("count an active alert whose delegation ended as %s %i times as needing attention", async (outcome, failedActive, successRate) => {
     const db = createTestDb();
     const now = new Date();
     const alert = db

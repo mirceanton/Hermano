@@ -1,4 +1,4 @@
-import { and, count, desc, eq, inArray, isNotNull, isNull, ne } from "drizzle-orm";
+import { and, count, desc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
 import type {
   AlertDetail,
   AlertListItem,
@@ -9,6 +9,7 @@ import type {
   TimelineEvent,
 } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
+import { containsText, equalsIgnoringCase } from "../db/search.js";
 import { alerts, delegationEntries, type AlertRow, type AlertTriggerRow, type DelegationEntryRow, type DelegationRow } from "../db/schema.js";
 import { slotShortage } from "../delegate/slots.js";
 import { getAlertTriggers, getDelegationsForAlert, getLatestDelegation, manualRoute } from "../delegate/queries.js";
@@ -120,13 +121,25 @@ export function listActiveAlerts(db: DbClient): AlertListItem[] {
   return rows.map((row) => toAlertListItem(db, row));
 }
 
-/** Resolved alerts (resolvedAt IS NOT NULL), most recently resolved first, paginated. */
-export function listResolvedAlerts(db: DbClient, page: number): { data: AlertListItem[]; total: number } {
-  const total = db.select({ value: count() }).from(alerts).where(isNotNull(alerts.resolvedAt)).get()!.value;
+export interface AlertHistoryFilter {
+  severity?: string | undefined;
+  /** Part of "<alert name> <label>=<value> <label>=<value>…", whatever the case. */
+  search?: string | undefined;
+}
+
+/** Resolved alerts (resolvedAt IS NOT NULL) that pass the filter, most recently resolved first, paginated. `total` counts all that pass it. */
+export function listResolvedAlerts(db: DbClient, page: number, { severity, search }: AlertHistoryFilter = {}): { data: AlertListItem[]; total: number } {
+  const labelText = sql`(select coalesce(group_concat(' ' || key || '=' || value, ''), '') from json_each(${alerts.labels}))`;
+  const matches = and(
+    isNotNull(alerts.resolvedAt),
+    severity ? equalsIgnoringCase(alerts.severity, severity) : undefined,
+    search ? containsText(sql`${alerts.alertName} || ${labelText}`, search) : undefined,
+  );
+  const total = db.select({ value: count() }).from(alerts).where(matches).get()!.value;
   const rows = db
     .select()
     .from(alerts)
-    .where(isNotNull(alerts.resolvedAt))
+    .where(matches)
     .orderBy(desc(alerts.resolvedAt))
     .limit(HISTORY_PAGE_SIZE)
     .offset((page - 1) * HISTORY_PAGE_SIZE)

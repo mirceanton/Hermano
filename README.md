@@ -322,7 +322,7 @@ Know the limits:
 | `LOG_LEVEL` | `info` | `fatal`, `error`, `warn`, `info`, `debug` or `trace` |
 | `STATIC_WEB_DIR` | *(none)* | Path of the built web app. Set in the Docker image |
 
-⚙ These can also be changed on the Settings page, along with the default [message template](#message-template). A variable always wins: while it is set, the field is read-only. OIDC settings take effect after a restart, the others right away.
+⚙ These can also be changed on the Settings page, along with the default [message template](#message-template). A variable always wins: while it is set, the field is read-only. OIDC settings take effect after a restart, and so does a changed public URL for the OIDC redirect. The others apply right away.
 
 <details>
 <summary>Screenshot of the Settings page</summary>

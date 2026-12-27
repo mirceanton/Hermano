@@ -74,13 +74,6 @@ export function renderMessageTemplate(template: string, vars: Record<string, str
   );
 }
 
-/** The template a delegation uses: the rule's override, else the default from Settings, else the built-in. Blank counts as unset. */
-export function effectiveMessageTemplate(ruleTemplate: string | null | undefined, defaultTemplate: string | null | undefined): string {
-  if (ruleTemplate?.trim()) return ruleTemplate;
-  if (defaultTemplate?.trim()) return defaultTemplate;
-  return DEFAULT_MESSAGE_TEMPLATE;
-}
-
 function formatLabelMap(m: LabelMap): string {
   const keys = Object.keys(m).sort();
   if (keys.length === 0) return "(none)";

@@ -1,7 +1,10 @@
 import type { ChatCompletionFunctionTool } from "openai/resources/chat/completions";
 import { z } from "zod";
+import { sleep } from "../lib/backoff.js";
+import type { BuiltinTool } from "./builtins.js";
+import { INTERRUPTED_WAIT_RESULT } from "./prompt.js";
 
-export const WAIT_TOOL_NAME = "wait";
+const WAIT_TOOL_NAME = "wait";
 
 /** As long as any other call may take. */
 const MAX_SECONDS = 300;
@@ -12,7 +15,6 @@ const waitSchema = z.object({
   reason: z.string().trim().min(1).max(MAX_REASON_LENGTH).describe("What you are waiting for, in a few words."),
 });
 
-/** The built-in tool a model lets time pass with, instead of spending turns on checking again and again. */
 export const WAIT_TOOL: ChatCompletionFunctionTool = {
   type: "function",
   function: {
@@ -22,11 +24,22 @@ export const WAIT_TOOL: ChatCompletionFunctionTool = {
   },
 };
 
-/** Checks the arguments of a wait call; an error is worded for the model to correct. */
-export function parseWait(args: Record<string, unknown>): { seconds: number } | { error: string } {
-  const parsed = waitSchema.safeParse(args);
-  if (!parsed.success) return { error: `the wait was not accepted:\n${z.prettifyError(parsed.error)}` };
-  return { seconds: parsed.data.seconds };
-}
-
-export const waitResult = (seconds: number) => `Waited ${seconds} s. Check the current state now.`;
+/** The built-in tool a model lets time pass with, instead of spending turns on checking again and again. Only the first valid wait of a turn counts. */
+export const wait: BuiltinTool = {
+  definition: WAIT_TOOL,
+  interruptedResult: INTERRUPTED_WAIT_RESULT,
+  passesTime: true,
+  access(args, turn) {
+    const parsed = waitSchema.safeParse(args);
+    if (!parsed.success) return { refused: `the wait was not accepted:\n${z.prettifyError(parsed.error)}` };
+    if (turn.some((call) => call.name === WAIT_TOOL_NAME && call.startedAt)) return { refused: "you already waited in this turn, so this wait was skipped; check the current state, then wait again if you need to" };
+    const { seconds } = parsed.data;
+    return {
+      needsApproval: false,
+      async call(signal) {
+        await sleep(seconds * 1000, signal);
+        return `Waited ${seconds} s. Check the current state now.`;
+      },
+    };
+  },
+};

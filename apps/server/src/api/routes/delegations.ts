@@ -7,9 +7,10 @@ import type { DbClient } from "../../db/client.js";
 import type { UserRow } from "../../db/schema.js";
 import { getDelegationConversation } from "../../delegate/conversation.js";
 import { approveAllRemainingCalls, submitRunDecision } from "../../delegate/builtin.js";
-import { DELEGATIONS_PAGE_SIZE, DelegationNotFoundError, DelegationNotRunningError, getDelegation, listDelegations, NoPendingRequestError, NotAwaitingInputError } from "../../delegate/queries.js";
+import { DELEGATIONS_PAGE_SIZE, DelegationNotFoundError, DelegationNotRunningError, getDelegation, isDelegationStatus, listDelegations, NoPendingRequestError, NotAwaitingInputError } from "../../delegate/queries.js";
 import { streamDelegation } from "../../delegate/stream.js";
 import { InvalidDecisionError } from "../../run/decisions.js";
+import { parsePage, parseTextFilter } from "../list-query.js";
 
 const decisionBodySchema = z.discriminatedUnion("type", [
   z.object({
@@ -30,9 +31,13 @@ function decisionAuthor(user: UserRow | undefined): string {
 }
 
 export function registerDelegationRoutes(app: FastifyInstance, db: DbClient): void {
-  app.get<{ Querystring: { page?: string } }>("/api/delegations", async (request): Promise<Paginated<DelegationLogEntry>> => {
-    const page = Math.max(1, Number.parseInt(request.query.page ?? "1", 10) || 1);
-    const { data, total } = listDelegations(db, page);
+  app.get<{ Querystring: { page?: string; status?: string; search?: string } }>("/api/delegations", async (request): Promise<Paginated<DelegationLogEntry>> => {
+    const page = parsePage(request.query.page, DELEGATIONS_PAGE_SIZE);
+    const { data, total } = listDelegations(db, page, {
+      // Like a page that isn't a number, a status that doesn't exist is ignored.
+      status: isDelegationStatus(request.query.status) ? request.query.status : undefined,
+      search: parseTextFilter(request.query.search),
+    });
 
     return {
       data: data.map((row) => ({

@@ -5,7 +5,7 @@ import { SESSION_COOKIE_NAME } from "../../auth/constants.js";
 import { readSessionCookie } from "../../auth/cookie.js";
 import { consumePendingAuth, createPendingAuth, getOidcClient, isUserAllowed } from "../../auth/oidc.js";
 import { createSession, deleteSession, ensureLocalOwner, upsertOidcUser } from "../../auth/session.js";
-import type { Config } from "../../config.js";
+import type { OidcConfig } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
 import type { UserRow } from "../../db/schema.js";
 
@@ -13,9 +13,9 @@ function toPublicUser(user: UserRow) {
   return { id: user.id, name: user.name, email: user.email };
 }
 
-export function registerAuthRoutes(app: FastifyInstance, db: DbClient, config: Config): void {
+export function registerAuthRoutes(app: FastifyInstance, db: DbClient, oidcConfig: OidcConfig | null): void {
   app.get("/api/auth/me", async (request): Promise<AuthMe> => {
-    if (!config.oidc) {
+    if (!oidcConfig) {
       return { authenticated: true, user: toPublicUser(ensureLocalOwner(db)), oidcEnabled: false };
     }
     return {
@@ -25,8 +25,7 @@ export function registerAuthRoutes(app: FastifyInstance, db: DbClient, config: C
     };
   });
 
-  if (!config.oidc) return;
-  const oidcConfig = config.oidc;
+  if (!oidcConfig) return;
 
   app.get("/auth/login", async (request, reply) => {
     let oidc: client.Configuration;

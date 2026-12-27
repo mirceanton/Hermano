@@ -1,13 +1,10 @@
 import { count, eq, isNotNull, isNull } from "drizzle-orm";
 import type { FastifyInstance } from "fastify";
-import type { DelegationOutcome, OverviewStats } from "@hermano/shared";
+import { outcomeIs, type OverviewStats } from "@hermano/shared";
 import type { DbClient } from "../../db/client.js";
 import { alerts, delegationRules, delegations } from "../../db/schema.js";
 import { getDelegationStats, getLatestDelegation } from "../../delegate/queries.js";
 import { getUsageStats } from "../../delegate/usage.js";
-
-/** Outcomes that count as the delegation not having worked out (previously the failed / timed_out / cancelled statuses). */
-const UNSUCCESSFUL_OUTCOMES: DelegationOutcome[] = ["failed", "timed_out", "limit_exceeded", "cancelled", "dispatch_failed"];
 
 function getOverviewStats(db: DbClient): OverviewStats {
   const openAlerts = db.select({ value: count() }).from(alerts).where(isNull(alerts.resolvedAt)).get()!.value;
@@ -31,7 +28,7 @@ function getOverviewStats(db: DbClient): OverviewStats {
     const latest = getLatestDelegation(db, alert.id);
     if (!latest) {
       undelegatedActive++;
-    } else if (latest.outcome != null && UNSUCCESSFUL_OUTCOMES.includes(latest.outcome)) {
+    } else if (outcomeIs("needsAttention", latest.outcome)) {
       failedActive++;
     }
   }

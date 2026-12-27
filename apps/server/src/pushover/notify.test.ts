@@ -190,6 +190,27 @@ describe("pushover/notify", () => {
       expect(body.get("message")).toContain("needs a human");
     });
 
+    it.each([
+      ["needs_human", "The agent needs a human to deal with this alert."],
+      ["failed", "The agent failed to fix this alert."],
+      ["timed_out", "The agent timed out trying to fix this alert."],
+      ["limit_exceeded", "The agent was stopped at a limit before it could fix this alert."],
+      ["unreported", "The agent finished without reporting an outcome for this alert."],
+      // It never got to try, so it can't have failed to fix anything.
+      ["dispatch_failed", "The agent couldn't be started, so it did nothing about this alert."],
+    ] as const)("says what %s means before the summary", async (outcome, meaning) => {
+      const db = createTestDb();
+      const config = loadConfig(BASE_ENV);
+      updateSettingsRow(db, { pushoverApiToken: "app-token", pushoverUserKey: "user-key" });
+      const alert = insertAlert(db);
+      const fetchSpy = vi.fn(async () => new Response("{}", { status: 200 }));
+      vi.stubGlobal("fetch", fetchSpy);
+
+      await notifyDelegationOutcome(db, config, alert, outcome, "the summary");
+
+      expect(fetchCalls(fetchSpy)[0]?.get("message")).toBe(`${meaning}\n\nthe summary`);
+    });
+
     it("skips no_action_needed unless notifyOnCompleted is on", async () => {
       const db = createTestDb();
       const config = loadConfig(BASE_ENV);

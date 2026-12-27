@@ -1,5 +1,5 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import type { DelegationConversation, HitlDecision, LabelMap, SettingsUpdateInput } from "@hermano/shared"
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import type { DelegationConversation, HitlDecision, RuleUpdateInput, SettingsUpdateInput } from "@hermano/shared"
 import {
   cancelDelegation,
   createRule,
@@ -89,6 +89,8 @@ export function useAlerts(filters: AlertFilters = {}) {
     queryKey: ["alerts", filters],
     queryFn: () => fetchAlerts(filters),
     refetchInterval: REFETCH_INTERVAL_MS,
+    // While another page or filter loads, the list stays as it was.
+    placeholderData: keepPreviousData,
   })
 }
 
@@ -132,6 +134,8 @@ export function useDelegations(filters: DelegationFilters = {}) {
     queryKey: ["delegations", filters],
     queryFn: () => fetchDelegations(filters),
     refetchInterval: REFETCH_INTERVAL_MS,
+    // While another page or filter loads, the list stays as it was.
+    placeholderData: keepPreviousData,
   })
 }
 
@@ -182,7 +186,7 @@ export function useRules() {
 export function useCreateRule() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: (input: { name: string; matchers: LabelMap; enabled: boolean; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }) => createRule(input),
+    mutationFn: createRule,
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
     },
@@ -192,13 +196,7 @@ export function useCreateRule() {
 export function useUpdateRule() {
   const queryClient = useQueryClient()
   return useMutation({
-    mutationFn: ({
-      id,
-      patch,
-    }: {
-      id: number
-      patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }>
-    }) => updateRule(id, patch),
+    mutationFn: ({ id, patch }: { id: number; patch: RuleUpdateInput }) => updateRule(id, patch),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["rules"] })
     },

@@ -2,8 +2,8 @@ import { AlertmanagerClient, type AlertmanagerClientLike } from "../alertmanager
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AlertRow } from "../db/schema.js";
-import { cancelWaitingForResolvedAlerts } from "../delegate/delegate.js";
-import { getActiveAlertRows, resolveMissingAlerts } from "./queries.js";
+import { resolveMissingAlerts } from "../ingest/ingest.js";
+import { getActiveAlertRows } from "./queries.js";
 
 export interface ReconcileResult {
   /** Alerts marked resolved this run because Alertmanager no longer lists them as active — the whole point of this job, see issue #20. */
@@ -21,16 +21,16 @@ export interface ReconcileResult {
  * the active list can get to one reconciliation interval. No-ops (without
  * touching the DB at all) when client isn't configured.
  */
-export async function reconcileActiveAlerts(db: DbClient, client: AlertmanagerClientLike): Promise<ReconcileResult> {
+export async function reconcileActiveAlerts(db: DbClient, config: Config, client: AlertmanagerClientLike): Promise<ReconcileResult> {
   if (!client.enabled()) return { resolved: [] };
 
   const asOf = new Date();
   const stillActive = await client.listActiveFingerprints();
 
   const locallyActive = getActiveAlertRows(db);
-  const staleIds = locallyActive.filter((alert) => !stillActive.has(alert.fingerprint)).map((alert) => alert.id);
+  const missing = locallyActive.filter((alert) => !stillActive.has(alert.fingerprint));
 
-  const resolved = resolveMissingAlerts(db, staleIds, asOf);
+  const resolved = resolveMissingAlerts(db, config, missing, asOf);
   return { resolved };
 }
 
@@ -42,7 +42,7 @@ export async function reconcileActiveAlerts(db: DbClient, client: AlertmanagerCl
  */
 export function reconcileWithEffectiveConfig(db: DbClient, config: Config): Promise<ReconcileResult> {
   const client = new AlertmanagerClient({ baseUrl: config.alertmanager.baseUrl });
-  return reconcileActiveAlerts(db, client);
+  return reconcileActiveAlerts(db, config, client);
 }
 
 export interface ReconcilerOptions {
@@ -68,7 +68,6 @@ export function startReconciler(db: DbClient, config: Config, opts: ReconcilerOp
       .then(({ resolved }) => {
         if (resolved.length > 0) {
           console.info(`reconcile: marked ${resolved.length} alert(s) resolved (no longer active in alertmanager)`);
-          cancelWaitingForResolvedAlerts(db, config, resolved);
         }
       })
       .catch((err) => {

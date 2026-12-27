@@ -3,14 +3,15 @@ import { and, asc, eq, inArray } from "drizzle-orm";
 import type { ChatCompletionAssistantMessageParam, ChatCompletionUserMessageParam } from "openai/resources/chat/completions";
 import type { ConversationPart, HitlToolDecision } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
-import { agentRunMessages, agentRuns, agentRunToolCalls, delegationEntries, type AgentRunToolCallRow } from "../db/schema.js";
+import { agentRunMessages, agentRuns, agentRunToolCalls, delegationEntries, delegations, type AgentRunToolCallRow } from "../db/schema.js";
 import { appendConversationEntries } from "../delegate/conversation.js";
-import { addTokenUsage, finishWithReport, markAwaitingInput, markResumed, markRunStarted, type OutcomeReport } from "../delegate/queries.js";
+import { recordInputGiven, recordInputRequested, recordReport, recordRunStarted } from "../delegate/lifecycle.js";
+import { getDelegation, type OutcomeReport } from "../delegate/queries.js";
 import { answersText, decisionText } from "./approval.js";
 import { answersResult } from "./ask.js";
 import { capResult } from "./context.js";
 import { checkAnswers, checkDecisions } from "./decisions.js";
-import { parseArguments, type LlmTurn } from "./llm.js";
+import { parseArguments, type LlmTurn, type TokenUsage } from "./llm.js";
 import { callsAwaitingInput, questionRequest, toRequests } from "./requests.js";
 import type { ServerStatus } from "./tools.js";
 
@@ -44,7 +45,7 @@ export interface RunState {
 /** Moves a pending delegation to `running`, freezing what the whole run uses. Returns false, storing nothing, if it isn't pending anymore. */
 export function startRun(db: DbClient, delegationId: number, run: { systemPrompt: string; model: string; contextLimit: number; prompt: string }): boolean {
   return db.transaction(() => {
-    if (!markRunStarted(db, delegationId)) return false;
+    if (!recordRunStarted(db, delegationId)) return false;
     db.insert(agentRuns).values({ delegationId, systemPrompt: run.systemPrompt, model: run.model, contextLimit: run.contextLimit, createdAt: new Date() }).run();
     saveUserMessage(db, delegationId, "prompt", run.prompt);
     return true;
@@ -118,6 +119,21 @@ export function saveServerStatus(db: DbClient, delegationId: number, servers: Se
   return true;
 }
 
+/** Adds the usage of one turn to a delegation's token counts. Returns whether they became incomplete with it: this is the first turn whose usage is (partly) unknown. */
+function addTokenUsage(db: DbClient, delegationId: number, { input, output }: TokenUsage): boolean {
+  const delegation = getDelegation(db, delegationId);
+  if (!delegation) return false;
+  const add = (sum: number | null, tokens: number | null) => (tokens == null ? sum : (sum ?? 0) + tokens);
+  const inputTokens = add(delegation.inputTokens, input);
+  const outputTokens = add(delegation.outputTokens, output);
+  const incomplete = input == null || output == null;
+  db.update(delegations)
+    .set({ inputTokens, outputTokens, totalTokens: add(inputTokens, outputTokens), tokensIncomplete: delegation.tokensIncomplete || incomplete })
+    .where(eq(delegations.id, delegationId))
+    .run();
+  return incomplete && !delegation.tokensIncomplete;
+}
+
 /** Stores a turn of the model, with its tool calls still to be executed, and counts its tokens. `underestimatedTokens` is about the request for it (see RunStep). Returns whether the count became incomplete with it (see addTokenUsage). */
 export function saveTurn(db: DbClient, delegationId: number, turn: LlmTurn, underestimatedTokens: number | null): boolean {
   return db.transaction(() => {
@@ -140,7 +156,7 @@ export function saveTurn(db: DbClient, delegationId: number, turn: LlmTurn, unde
 /** Asks a person to approve calls and answer questions, which moves the delegation to `awaiting_input` until they have done so for all of them. */
 export function requestInput(db: DbClient, delegationId: number, calls: AgentRunToolCallRow[]): void {
   db.transaction(() => {
-    if (!markAwaitingInput(db, delegationId)) throw new Error("the delegation ended before a person could be asked");
+    if (!recordInputRequested(db, delegationId)) throw new Error("the delegation ended before a person could be asked");
     db.update(agentRunToolCalls)
       .set({ inputRequestedAt: new Date() })
       .where(inArray(agentRunToolCalls.id, calls.map((call) => call.id)))
@@ -152,7 +168,7 @@ export function requestInput(db: DbClient, delegationId: number, calls: AgentRun
 /** Adds a person's answer to the conversation, and returns the delegation to `running` if that was the last thing it waited for. It then still needs a slot to continue. */
 function recordAnswer(db: DbClient, delegationId: number, call: AgentRunToolCallRow, text: string, author: string): void {
   appendConversationEntries(db, delegationId, [{ key: `run-decision:${call.id}`, kind: "decision", role: "user", author, parts: [{ type: "text", text }] }]);
-  if (callsAwaitingInput(db, delegationId).length === 0) markResumed(db, delegationId, { needsSlot: true });
+  if (callsAwaitingInput(db, delegationId).length === 0) recordInputGiven(db, delegationId);
 }
 
 /**
@@ -213,10 +229,10 @@ export function saveCallResult(db: DbClient, delegationId: number, call: AgentRu
   });
 }
 
-/** Finishes the delegation with the outcome the agent reported in `call`. Returns false, storing nothing, if it had ended already. */
+/** Finishes the delegation with the outcome the agent reported in `call`. The run must end after it, for the outcome to be passed on (see runEnded). Returns false, storing nothing, if it had ended already. */
 export function saveReport(db: DbClient, delegationId: number, call: AgentRunToolCallRow, report: OutcomeReport): boolean {
   return db.transaction(() => {
-    if (!finishWithReport(db, delegationId, report)) return false;
+    if (!recordReport(db, delegationId, report)) return false;
     saveCallResult(db, delegationId, call, "Outcome recorded.");
     return true;
   });

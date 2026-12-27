@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import type { Config } from "../config.js";
+import type { OidcConfig } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import { readSessionCookie } from "./cookie.js";
 import { ensureLocalOwner, getUserBySession } from "./session.js";
@@ -39,8 +39,8 @@ function isPublic(request: FastifyRequest): boolean {
  * which auth mode it's running in. In OIDC mode, unauthenticated requests
  * to any route that isn't public get a 401.
  */
-export function registerAuthGuard(app: FastifyInstance, db: DbClient, config: Config): void {
-  if (!config.oidc) {
+export function registerAuthGuard(app: FastifyInstance, db: DbClient, oidc: OidcConfig | null): void {
+  if (!oidc) {
     const localOwner = ensureLocalOwner(db);
     app.addHook("onRequest", async (request) => {
       request.user = localOwner;

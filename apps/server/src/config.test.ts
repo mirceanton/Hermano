@@ -10,32 +10,15 @@ describe("loadConfig", () => {
     const config = loadConfig(BASE_ENV);
     expect(config.port).toBe(8080);
     expect(config.webhookSharedSecret).toBeNull();
-    expect(config.dispatch).toEqual({
-      dispatchTimeoutMs: 30 * 60_000,
-      awaitingInputTimeoutMs: 24 * 60 * 60_000,
-    });
     expect(config.limits).toEqual({ maxTurns: 50, maxTokens: 1_000_000 });
-    expect(config.pushover).toEqual({
-      apiToken: undefined,
-      userKey: undefined,
-      notifyOnCompleted: false,
-    });
     expect(config.alertmanager).toEqual({
       baseUrl: "",
       reconcileIntervalMs: 5 * 60_000,
     });
     expect(config.logLevel).toBe("info");
     expect(config.staticWebDir).toBeNull();
-    expect(config.publicUrl).toBe(config.webBaseUrl);
-    expect(config.envLocks).toEqual({
-      dispatchTimeoutMs: false,
-      awaitingInputTimeoutMs: false,
-      oidc: false,
-      pushoverApiToken: false,
-      pushoverUserKey: false,
-      pushoverNotifyOnCompleted: false,
-      publicUrl: false,
-    });
+    // Their defaults apply only after the Settings page, see settings/effective.test.ts.
+    expect(Object.values(config.settingsFromEnv).every((value) => value === undefined)).toBe(true);
   });
 
   it("limits parallel runs to 3, and 1 per rule, by default", () => {
@@ -84,30 +67,21 @@ describe("loadConfig", () => {
     });
     expect(config.port).toBe(5050);
     expect(config.webhookSharedSecret).toBe("shh");
-    expect(config.dispatch).toEqual({
-      dispatchTimeoutMs: 60_000,
-      awaitingInputTimeoutMs: 90_000,
-    });
     expect(config.limits).toEqual({ maxTurns: 7, maxTokens: 5000 });
-    expect(config.pushover).toEqual({
-      apiToken: "app-token",
-      userKey: "user-key",
-      notifyOnCompleted: true,
-    });
     expect(config.alertmanager).toEqual({
       baseUrl: "http://alertmanager.internal:9093",
       reconcileIntervalMs: 120_000,
     });
     expect(config.logLevel).toBe("debug");
-    expect(config.publicUrl).toBe("https://hermano.example.com");
-    expect(config.envLocks).toEqual({
-      dispatchTimeoutMs: true,
-      awaitingInputTimeoutMs: true,
-      oidc: false,
-      pushoverApiToken: true,
-      pushoverUserKey: true,
+    expect(config.settingsFromEnv).toEqual({
+      publicUrl: "https://hermano.example.com",
+      dispatchTimeoutMs: 60_000,
+      awaitingInputTimeoutMs: 90_000,
+      pushoverApiToken: "app-token",
+      pushoverUserKey: "user-key",
       pushoverNotifyOnCompleted: true,
-      publicUrl: true,
+      oidc: undefined,
+      sessionSecret: undefined,
     });
   });
 
@@ -116,28 +90,18 @@ describe("loadConfig", () => {
     expect(config.webBaseUrl).toBe("http://127.0.0.1:5050");
   });
 
-  it("falls back to webBaseUrl for publicUrl when HERMANO_PUBLIC_URL is unset", () => {
-    const config = loadConfig({ ...BASE_ENV, HERMANO_PORT: "5050" });
-    expect(config.publicUrl).toBe("http://127.0.0.1:5050");
-  });
-
-  it("honors HERMANO_PUBLIC_URL when set", () => {
-    const config = loadConfig({ ...BASE_ENV, HERMANO_PUBLIC_URL: "https://hermano.example.com" });
-    expect(config.publicUrl).toBe("https://hermano.example.com");
-  });
-
   it("fails fast with a clear error when HERMANO_DATABASE_PATH is missing", () => {
     expect(() => loadConfig({})).toThrow(/HERMANO_DATABASE_PATH/);
   });
 
-  it("defaults to single-user mode (oidc: null) when no OIDC_* vars are set", () => {
+  it("has no OIDC when no OIDC_* vars are set", () => {
     const config = loadConfig(BASE_ENV);
-    expect(config.oidc).toBeNull();
+    expect(config.settingsFromEnv.oidc).toBeUndefined();
   });
 
   const SESSION_SECRET = "x".repeat(32);
 
-  it("enables OIDC when all three required vars plus SESSION_SECRET are set", () => {
+  it("reads OIDC when all three required vars plus SESSION_SECRET are set", () => {
     const config = loadConfig({
       ...BASE_ENV,
       OIDC_ISSUER_URL: "https://auth.example.com",
@@ -145,15 +109,15 @@ describe("loadConfig", () => {
       OIDC_CLIENT_SECRET: "secret",
       SESSION_SECRET,
     });
-    expect(config.oidc).toEqual({
+    expect(config.settingsFromEnv.oidc).toEqual({
       issuerUrl: "https://auth.example.com",
       clientId: "hermano",
       clientSecret: "secret",
-      redirectUrl: `${config.webBaseUrl}/auth/callback`,
+      redirectUrl: null,
       requiredGroup: null,
       groupsClaim: "groups",
     });
-    expect(config.envLocks.oidc).toBe(true);
+    expect(config.settingsFromEnv.sessionSecret).toBe(SESSION_SECRET);
   });
 
   it("reads OIDC_REQUIRED_GROUP and OIDC_GROUPS_CLAIM", () => {
@@ -166,8 +130,8 @@ describe("loadConfig", () => {
       OIDC_GROUPS_CLAIM: "roles",
       SESSION_SECRET,
     });
-    expect(config.oidc?.requiredGroup).toBe("ai");
-    expect(config.oidc?.groupsClaim).toBe("roles");
+    expect(config.settingsFromEnv.oidc?.requiredGroup).toBe("ai");
+    expect(config.settingsFromEnv.oidc?.groupsClaim).toBe("roles");
   });
 
   it("honors an explicit OIDC_REDIRECT_URL override", () => {
@@ -179,19 +143,7 @@ describe("loadConfig", () => {
       OIDC_REDIRECT_URL: "https://hermano.example.com/auth/callback",
       SESSION_SECRET,
     });
-    expect(config.oidc?.redirectUrl).toBe("https://hermano.example.com/auth/callback");
-  });
-
-  it("defaults the OIDC redirect URL to HERMANO_PUBLIC_URL when set", () => {
-    const config = loadConfig({
-      ...BASE_ENV,
-      OIDC_ISSUER_URL: "https://auth.example.com",
-      OIDC_CLIENT_ID: "hermano",
-      OIDC_CLIENT_SECRET: "secret",
-      HERMANO_PUBLIC_URL: "https://hermano.example.com",
-      SESSION_SECRET,
-    });
-    expect(config.oidc?.redirectUrl).toBe("https://hermano.example.com/auth/callback");
+    expect(config.settingsFromEnv.oidc?.redirectUrl).toBe("https://hermano.example.com/auth/callback");
   });
 
   it("fails fast when only some OIDC_* vars are set", () => {

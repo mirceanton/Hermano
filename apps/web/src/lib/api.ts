@@ -5,13 +5,16 @@ import type {
   DelegationConversation,
   HitlDecision,
   DelegationLogEntry,
+  DelegationOutcome,
   DelegationRule,
-  LabelMap,
+  DelegationState,
   McpServerStatus,
   MessageTemplatePreview,
   OverviewStats,
   Paginated,
   ProfilesResponse,
+  RuleCreateInput,
+  RuleUpdateInput,
   SettingsResponse,
   SettingsUpdateInput,
   TemplateVariable,
@@ -34,12 +37,17 @@ export function fetchOverview(): Promise<OverviewStats> {
 export interface AlertFilters {
   status?: "firing" | "resolved"
   page?: number
+  /** Only for resolved alerts, like the search: every firing one is returned. */
+  severity?: string
+  search?: string
 }
 
 export function fetchAlerts(filters: AlertFilters = {}): Promise<Paginated<AlertListItem>> {
   const params = new URLSearchParams()
   if (filters.status) params.set("status", filters.status)
   if (filters.page) params.set("page", String(filters.page))
+  if (filters.severity) params.set("severity", filters.severity)
+  if (filters.search) params.set("search", filters.search)
   const query = params.toString()
   return request<Paginated<AlertListItem>>(`/api/alerts${query ? `?${query}` : ""}`)
 }
@@ -70,11 +78,15 @@ export function cancelDelegation(id: number): Promise<AlertDetail> {
 
 export interface DelegationFilters {
   page?: number
+  status?: DelegationState | DelegationOutcome
+  search?: string
 }
 
 export function fetchDelegations(filters: DelegationFilters = {}): Promise<Paginated<DelegationLogEntry>> {
   const params = new URLSearchParams()
   if (filters.page) params.set("page", String(filters.page))
+  if (filters.status) params.set("status", filters.status)
+  if (filters.search) params.set("search", filters.search)
   const query = params.toString()
   return request<Paginated<DelegationLogEntry>>(`/api/delegations${query ? `?${query}` : ""}`)
 }
@@ -101,18 +113,7 @@ export function fetchRules(): Promise<DelegationRule[]> {
   return request<DelegationRule[]>("/api/rules")
 }
 
-export function createRule(input: {
-  name: string
-  matchers: LabelMap
-  enabled: boolean
-  profile: string | null
-  messageTemplate: string | null
-  yolo: boolean
-  dispatchTimeoutMs: number | null
-  awaitingInputTimeoutMs: number | null
-  maxTurns: number | null
-  maxTokens: number | null
-}): Promise<DelegationRule> {
+export function createRule(input: RuleCreateInput): Promise<DelegationRule> {
   return request<DelegationRule>("/api/rules", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -120,10 +121,7 @@ export function createRule(input: {
   })
 }
 
-export function updateRule(
-  id: number,
-  patch: Partial<{ name: string; matchers: LabelMap; enabled: boolean; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }>,
-): Promise<DelegationRule> {
+export function updateRule(id: number, patch: RuleUpdateInput): Promise<DelegationRule> {
   return request<DelegationRule>(`/api/rules/${id}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },

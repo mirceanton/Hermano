@@ -4,13 +4,14 @@ import { getAlertById, getAlertDetail, HISTORY_PAGE_SIZE, listActiveAlerts, list
 import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
 import { cancelDelegation, dispatch } from "../../delegate/delegate.js";
-import { AlertNotFoundError, DelegationInFlightError, markManualDelegation, NoCancellableDelegationError } from "../../delegate/queries.js";
+import { AlertNotFoundError, delegateManually, DelegationInFlightError, NoCancellableDelegationError } from "../../delegate/lifecycle.js";
 import { defaultProfileName } from "../../profiles/config.js";
+import { parsePage, parseTextFilter } from "../list-query.js";
 
 export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: Config): void {
   const defaultProfile = defaultProfileName(config.profiles);
 
-  app.get<{ Querystring: { status?: string; page?: string } }>("/api/alerts", async (request): Promise<Paginated<AlertListItem>> => {
+  app.get<{ Querystring: { status?: string; page?: string; severity?: string; search?: string } }>("/api/alerts", async (request): Promise<Paginated<AlertListItem>> => {
     const status = request.query.status === "resolved" ? "resolved" : "firing";
 
     if (status === "firing") {
@@ -18,8 +19,11 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
       return { data, total: data.length, page: 1, pageSize: data.length || 1 };
     }
 
-    const page = Math.max(1, Number.parseInt(request.query.page ?? "1", 10) || 1);
-    const { data, total } = listResolvedAlerts(db, page);
+    const page = parsePage(request.query.page, HISTORY_PAGE_SIZE);
+    const { data, total } = listResolvedAlerts(db, page, {
+      severity: parseTextFilter(request.query.severity),
+      search: parseTextFilter(request.query.search),
+    });
     return { data, total, page, pageSize: HISTORY_PAGE_SIZE };
   });
 
@@ -51,7 +55,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
     }
 
     try {
-      const delegatedAlert = markManualDelegation(db, id, { yolo: request.body?.yolo === true, profile: profile ?? null, defaultProfile });
+      const delegatedAlert = delegateManually(db, id, { yolo: request.body?.yolo === true, profile: profile ?? null, defaultProfile });
       dispatch(db, config, [delegatedAlert]);
     } catch (err) {
       if (err instanceof AlertNotFoundError) {
@@ -77,7 +81,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
     }
 
     try {
-      cancelDelegation(db, id);
+      cancelDelegation(db, config, id);
     } catch (err) {
       if (err instanceof NoCancellableDelegationError) {
         reply.code(409).send({ error: err.message });

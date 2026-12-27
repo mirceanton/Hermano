@@ -1,8 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
-import { effectivePublicUrl } from "../settings/effective.js";
-import { getSettingsRow } from "../settings/queries.js";
+import { settingsInForce } from "../settings/effective.js";
 
 const READ_METHODS = ["GET", "HEAD", "OPTIONS"];
 
@@ -23,10 +22,10 @@ export function registerCrossSiteGuard(app: FastifyInstance, db: DbClient, confi
   });
 }
 
-/** The public URL as set by the user. Its default is not where a browser on another machine would find Hermano. */
+/** The public URL, unless it is the default, which is not where a browser on another machine would find Hermano. */
 function configuredPublicUrl(db: DbClient, config: Config): string | null {
-  const url = effectivePublicUrl(config, getSettingsRow(db));
-  return url === config.webBaseUrl ? null : url;
+  const { publicUrl, publicUrlIsDefault } = settingsInForce(db, config);
+  return publicUrlIsDefault ? null : publicUrl;
 }
 
 function isFromAnotherSite({ headers }: FastifyRequest, publicUrl: () => string | null): boolean {

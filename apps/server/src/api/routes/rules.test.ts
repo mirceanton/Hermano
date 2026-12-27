@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { DelegationRule } from "@hermano/shared";
 import { createTestDb } from "../../db/test-helpers.js";
 import { parseProfilesConfig } from "../../profiles/config.js";
-import { createRule } from "../../rules/queries.js";
+import { createRule, getRule, listRules } from "../../rules/queries.js";
 import { registerRuleRoutes } from "./rules.js";
 
 const profiles = parseProfilesConfig(
@@ -65,6 +65,40 @@ describe("a rule's timeouts and limits", () => {
     for (const value of [0, -1, 1.5, "5", 1e300]) {
       expect((await post({ matchers: { c: "d" }, [field]: value })).statusCode).toBe(400);
       expect((await patch(id, { [field]: value })).json()).toEqual({ error: expect.stringContaining("must be positive whole numbers") });
+    }
+  });
+});
+
+describe("refusals", () => {
+  it("are the same for a new rule and an edited one", async () => {
+    const { db, post, patch } = setup();
+    createRule(db, { name: "other", matchers: { taken: "yes" }, enabled: false });
+    const { id } = (await post({})).json<DelegationRule>();
+
+    const refusals = [
+      [{ name: "  " }, 400, "name is required"],
+      [{ matchers: {} }, 400, "at least one matcher is required"],
+      [{ name: 5 }, 400, "name must be text"],
+      [{ matchers: { taken: "yes" } }, 409, "a rule with these exact matchers already exists"],
+    ] as const;
+    for (const [payload, status, error] of refusals) {
+      for (const response of [await post({ matchers: { new: "yes" }, ...payload }), await patch(id, payload)]) {
+        expect(response.statusCode).toBe(status);
+        expect(response.json()).toEqual({ error });
+      }
+    }
+    expect((await patch(id, { name: "  ", matchers: {} })).statusCode).toBe(400);
+    expect(getRule(db, id)).toMatchObject({ name: "r", matchers: { a: "b" } });
+    expect(listRules(db)).toHaveLength(2);
+  });
+
+  it("of an edit are 404 for an unknown rule, whatever else is wrong with it", async () => {
+    const { post, patch } = setup();
+    await post({});
+    for (const payload of [{}, { name: "renamed" }, { name: "" }, { matchers: { a: "b" } }, { profile: "nope" }, { maxTurns: 0 }]) {
+      const response = await patch(99, payload);
+      expect(response.statusCode).toBe(404);
+      expect(response.json()).toEqual({ error: "rule not found" });
     }
   });
 });
