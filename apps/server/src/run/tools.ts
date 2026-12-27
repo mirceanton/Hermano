@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
 import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { ChatCompletionFunctionTool } from "openai/resources/chat/completions";
-import type { ToolPolicy } from "@hermano/shared";
 import { backoffDelay, sleep } from "../lib/backoff.js";
 import { connectMcpServer, McpServerError, type McpConnection } from "../mcp/client.js";
-import type { ProfileConfig, ProfilesConfig } from "../profiles/config.js";
-import { toolPolicy } from "../profiles/policy.js";
+import type { ArgumentRule, ProfileConfig, ProfilesConfig, ToolSetting } from "../profiles/config.js";
+import { argumentRefusal, callPolicy, isUsable, toolSetting } from "../profiles/policy.js";
 
 /** Bounds connecting to an MCP server. Different ones are connected to at the same time. */
 const CONNECT_TIMEOUT_MS = 15_000;
@@ -36,8 +35,8 @@ export function offeredToolName(server: string, tool: string): string {
   return `${plain.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, MAX_NAME_LENGTH - hash.length - 1)}_${hash}`;
 }
 
-/** What may be done with a tool call right now. A refusal is worded for the model; a call that needs approval must not be made without one. */
-export type ToolAccess = { refused: string } | { needsApproval: boolean; call: (args: Record<string, unknown>, signal: AbortSignal) => Promise<string> };
+/** What may be done with a tool call right now. A refusal is worded for the model; a call that needs approval must not be made without one. `call` passes on the arguments that were checked. */
+export type ToolAccess = { refused: string } | { needsApproval: boolean; call: (signal: AbortSignal) => Promise<string> };
 
 /** Whether an MCP server of the profile is reachable: `error` is why the last attempt to connect to it failed, null unless it did. */
 export interface ServerStatus {
@@ -185,7 +184,7 @@ export class RunTools {
   async reach(names: string[]): Promise<void> {
     const servers = names.flatMap((name) => {
       const found = this.find(name);
-      return found && this.policy(found) !== "deny" ? [found.server] : [];
+      return found && isUsable(this.setting(found)) ? [found.server] : [];
     });
     await Promise.all([...new Set(servers)].map((server) => this.reconnect(server)));
     this.signal.throwIfAborted();
@@ -210,15 +209,15 @@ export class RunTools {
     return null;
   }
 
-  private policy({ server, toolName }: { server: Server; toolName: string }): ToolPolicy {
-    return toolPolicy(this.profile, server.name, toolName);
+  private setting({ server, toolName }: { server: Server; toolName: string }): ToolSetting {
+    return toolSetting(this.profile, server.name, toolName);
   }
 
-  /** The tools to offer the model: all but the denied ones, which it could never use. */
+  /** The tools to offer the model: all but those it could never use. */
   definitions(): ChatCompletionFunctionTool[] {
     return this.servers.flatMap((server) =>
       server.tools
-        .filter((tool) => this.policy({ server, toolName: tool.name }) !== "deny")
+        .filter((tool) => isUsable(this.setting({ server, toolName: tool.name })))
         .map((tool) => ({
           type: "function" as const,
           function: { name: offeredToolName(server.name, tool.name), ...(tool.description && { description: tool.description }), parameters: tool.inputSchema },
@@ -226,14 +225,20 @@ export class RunTools {
     );
   }
 
-  /** Looks a tool up under the name the model used, applying the policy. Whatever the model was offered, this is where the policy is enforced. */
-  access(name: string): ToolAccess {
+  /**
+   * Looks a tool up under the name the model used, applying the policy to a call with these arguments,
+   * null if they aren't valid. Whatever the model was offered, this is where the policy is enforced.
+   */
+  access(name: string, args: Record<string, unknown> | null): ToolAccess {
     const found = this.find(name);
     if (!found) return { refused: `there is no tool named "${name}"` };
-    const policy = this.policy(found);
-    if (policy === "deny") return { refused: "this tool is not allowed by policy; it was not called" };
+    const setting = this.setting(found);
+    if (!isUsable(setting)) return { refused: "this tool is not allowed by policy; it was not called" };
+    if (!args) return { refused: "the arguments are not a valid JSON object" };
+    const policy = callPolicy(setting, args);
+    if (policy === "deny") return { refused: argumentRefusal(setting as ArgumentRule[]) };
     if (!found.server.connection) return { refused: this.notCalled(found.server) };
-    return { needsApproval: policy !== "allow", call: (args, signal) => this.call(name, found, args, signal) };
+    return { needsApproval: policy !== "allow", call: (signal) => this.call(name, found, args, signal) };
   }
 
   /** Makes a call, a second time only if it certainly didn't reach the server the first time. */
@@ -246,7 +251,7 @@ export class RunTools {
     await this.reconnect(server);
     signal.throwIfAborted();
     // What the server offers may have changed.
-    const access = this.access(name);
+    const access = this.access(name, args);
     if ("refused" in access) throw new McpServerError(access.refused);
     try {
       return await this.send(server, toolName, args, signal);

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -57,6 +57,9 @@ profiles:
     systemPrompt: Hello
 ${extra}`;
 }
+
+/** A profile with this setting for the tool `t`. */
+const toolConfig = (setting: string) => profile(`    mcpServers: { kubernetes: { tools: { t: ${setting} } } }`);
 
 function server(fields: string): string {
   return `mcpServers:\n  k8s: { url: http://k8s/mcp, ${fields} }`;
@@ -132,6 +135,20 @@ describe("parseProfilesConfig", () => {
     ["an undefined MCP server", profile("    mcpServers: { nope: {} }"), /profiles\.sre\.mcpServers:.*"nope"/],
     ["an unknown policy", profile("    defaultPolicy: always"), /profiles\.sre\.defaultPolicy/],
     ["an unknown tool policy", profile("    mcpServers: { kubernetes: { tools: { a: maybe } } }"), /kubernetes\.tools\.a/],
+    ["a rule outside a list", toolConfig("{ when: { a: b }, policy: allow }"), /tools\.t: must be allow, ask or deny, or a list of rules/],
+    ["an empty list of rules", toolConfig("[]"), /tools\.t: add at least one rule/],
+    ["a rule that is only a policy", toolConfig("[allow]"), /tools\.t\.0: /],
+    ["a rule without conditions", toolConfig("[{ policy: allow }]"), /tools\.t\.0\.when: /],
+    ["a rule with empty conditions", toolConfig("[{ when: {}, policy: allow }]"), /tools\.t\.0\.when: add at least one argument/],
+    ["a rule without a policy", toolConfig("[{ when: { a: b } }]"), /tools\.t\.0\.policy: /],
+    ["a rule with an unknown policy", toolConfig("[{ when: { a: b }, policy: allow }, { when: { a: c }, policy: maybe }]"), /tools\.t\.1\.policy: /],
+    ["an unknown key in a rule", toolConfig("[{ when: { a: b }, policy: allow, unless: { c: d } }]"), /tools\.t\.0: unknown key "unless"/],
+    ["a list as a pattern", toolConfig("[{ when: { a: [b] }, policy: allow }]"), /when\.a: must be a string, number or boolean/],
+    ["a pattern without a value", toolConfig("[{ when: { a: }, policy: allow }]"), /when\.a: must be a string, number or boolean/],
+    ["a number that can't be held exactly", toolConfig("[{ when: { a: 9007199254740993 }, policy: allow }]"), /when\.a: quote/],
+    ["a padded argument name", toolConfig('[{ when: { " a": b }, policy: allow }]'), /when\. a: .*spaces/],
+    ["an argument name that would be lost", toolConfig("[{ when: { a: b, __proto__: c }, policy: allow }]"), /tools\.t\.0\.when: __proto__ can't/],
+    ["an unset variable in a rule", toolConfig("[{ when: { a: '${NOPE}' }, policy: allow }]"), /when\.a:.*NOPE is not set/],
     ["a profile without a model", profile().replace("    model: some-model\n", ""), /profiles\.sre\.model/],
     ["no default profile", profile().replace("default: true", "default: false"), /exactly one.*default.*none/],
     ["two default profiles", FULL.replace("  careful:", "  careful:\n    default: true"), /exactly one.*default.*sre, careful/],
@@ -150,6 +167,29 @@ describe("parseProfilesConfig", () => {
     expect(() => parseProfilesConfig(yaml, { ...ENV, EMPTY: "" })).toThrow(message);
   });
 
+  it("reads rules by argument, next to plain policies", () => {
+    const yaml = profile(`    mcpServers:
+      kubernetes:
+        tools:
+          list: allow
+          delete:
+            - { when: { owner: "\${OWNER}", kind: Job, count: 3, force: false }, policy: allow }
+            - { when: { kind: "*", note: "x inline-secret" }, policy: ask }`).replace("url: http://k8s:8080/mcp", "url: http://k8s:8080/mcp, bearerToken: inline-secret");
+    expect(parseProfilesConfig(yaml, { OWNER: "me" }).profiles.get("sre")?.mcpServers.get("kubernetes")).toEqual({
+      list: "allow",
+      delete: [
+        { when: { owner: "me", kind: "Job", count: "3", force: "false" }, shownWhen: { owner: "${OWNER}", kind: "Job", count: "3", force: "false" }, policy: "allow" },
+        { when: { kind: "*", note: "x inline-secret" }, shownWhen: { kind: "*", note: "x [redacted]" }, policy: "ask" },
+      ],
+    });
+  });
+
+  it("accepts the example file", () => {
+    const yaml = readFileSync(new URL("../../../../hermano.example.yaml", import.meta.url), "utf8");
+    const env = { LLM_API_KEY: "a", KUBERNETES_MCP_TOKEN: "b", GRAFANA_MCP_KEY: "c", STORAGE_MCP_SECRET: "d" };
+    expect(parseProfilesConfig(yaml, env).profiles.get("sre")?.mcpServers.get("kubernetes")?.resources_delete).toHaveLength(2);
+  });
+
   it("reports every problem at once", () => {
     const yaml = `${server("bearerToken: ${ONE}")}\nllms:\n  a: { baseUrl: http://a, apiKey: \${TWO} }`;
     expect(() => parseProfilesConfig(yaml, {})).toThrow(/ONE[^]*TWO/);
@@ -163,6 +203,8 @@ describe("parseProfilesConfig", () => {
       ["mcpServers:\n  k8s: { url: http://k8s/mcp, bearerToken: hunter2", {}],
       [profile().replace("llm: gateway", "llm: ${T}"), { T: "hunter2" }],
       ["${T}: 1", { T: "hunter2" }],
+      [toolConfig('"${T}"'), { T: "hunter2" }],
+      [toolConfig('[{ when: { a: "${T}" }, policy: "${T}" }]'), { T: "hunter2" }],
       // A missing space makes the value part of the key.
       [server("bearerToken:hunter2"), {}],
       [server("headers: { Authorization:hunter2 }"), {}],

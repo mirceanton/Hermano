@@ -26,6 +26,18 @@ export interface McpServerConfig {
   auth: McpServerAuth;
 }
 
+/** A policy for the calls of a tool whose arguments match. */
+export interface ArgumentRule {
+  /** The pattern each of these arguments has to match (see callPolicy). May hold the value of a variable: never show it. */
+  when: Record<string, string>;
+  /** The same as written in the file, without its credentials: safe to show. */
+  shownWhen: Record<string, string>;
+  policy: ToolPolicy;
+}
+
+/** One policy for every call of a tool, or rules of which the first that matches a call applies. */
+export type ToolSetting = ToolPolicy | ArgumentRule[];
+
 export interface ProfileConfig {
   name: string;
   isDefault: boolean;
@@ -37,7 +49,7 @@ export interface ProfileConfig {
   systemPrompt: string;
   defaultPolicy: ToolPolicy;
   /** The MCP servers it uses, by name, each with the per-tool exceptions to defaultPolicy. */
-  mcpServers: Map<string, Record<string, ToolPolicy>>;
+  mcpServers: Map<string, Record<string, ToolSetting>>;
 }
 
 /** The parsed config file. Holds secrets: never log it or return it from the API. */
@@ -83,6 +95,20 @@ function named<T extends z.ZodType>(entry: T) {
   return z.record(entryName, entry).nullish().transform((v) => v ?? {});
 }
 
+/** Unquoted, YAML reads some values as a number or boolean; they are compared as text. A number it can't hold exactly would become a different one. */
+const argumentPattern = z
+  .union([z.string(), z.number(), z.boolean()], "must be a string, number or boolean")
+  .refine((v) => typeof v !== "number" || !Number.isInteger(v) || Number.isSafeInteger(v), "quote a number this large")
+  .transform(String);
+const argumentRule = z.strictObject({
+  when: z
+    // A record leaves out this name without an error, and the rule would match more than it says.
+    .custom((v) => !(v && typeof v === "object" && Object.hasOwn(v, "__proto__")), "__proto__ can't be used as an argument name")
+    .pipe(z.record(entryName, argumentPattern).refine((v) => Object.keys(v).length > 0, "add at least one argument")),
+  policy: policySchema,
+});
+const toolSetting = z.union([z.enum(policySchema.options, "must be allow, ask or deny, or a list of rules"), z.array(argumentRule).min(1, "add at least one rule")]);
+
 const fileSchema = z.strictObject({
   llms: named(z.strictObject({ baseUrl: httpUrl, apiKey: headerValue.optional() })),
   mcpServers: named(
@@ -110,7 +136,7 @@ const fileSchema = z.strictObject({
       defaultPolicy: policySchema.default("ask"),
       mcpServers: named(
         z
-          .strictObject({ tools: named(policySchema) })
+          .strictObject({ tools: named(toolSetting) })
           .nullable()
           .transform((v) => v?.tools ?? {}),
       ),
@@ -181,8 +207,17 @@ function parseYaml(yaml: string): unknown {
   }
 }
 
+const valueIn = (file: unknown, path: PropertyKey[]) => path.reduce<unknown>((node, key) => (node as Record<PropertyKey, unknown> | null | undefined)?.[key], file);
+
+/** Of a tool's setting, which is a policy or a list of rules, the problems of the kind that was written. */
+function settingIssues(issue: z.core.$ZodIssue, file: unknown): z.core.$ZodIssue[] {
+  if (issue.code !== "invalid_union" || issue.errors.length !== 2) return [issue];
+  const nested = issue.errors[Array.isArray(valueIn(file, issue.path)) ? 1 : 0]!;
+  return nested.map((inner) => ({ ...inner, path: [...issue.path, ...inner.path] }));
+}
+
 function describeIssue(issue: z.core.$ZodIssue, file: unknown): string {
-  const valueAt = (path: PropertyKey[]) => path.reduce<unknown>((node, key) => (node as Record<PropertyKey, unknown> | null | undefined)?.[key], file);
+  const valueAt = (path: PropertyKey[]) => valueIn(file, path);
   // An unquoted comma inside `{ ... }` turns the rest of a value into a key without a value, so such a key isn't quoted.
   if (issue.path[2] === "headers" && issue.path.length === 4 && valueAt(issue.path) === null) {
     return `${describePath(issue.path.slice(0, 3))}: a header without a value (quote values that contain a comma)`;
@@ -299,10 +334,13 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
   if (problems.length > 0) fail(problems);
 
   const result = fileSchema.safeParse(resolved);
-  if (!result.success) fail(result.error.issues.map((issue) => describeIssue(issue, resolved)));
+  if (!result.success) fail(result.error.issues.flatMap((issue) => settingIssues(issue, resolved)).map((issue) => describeIssue(issue, resolved)));
   const { llms, mcpServers, profiles } = result.data;
 
-  const raw = mapStrings(tree, unmarkReferences) as { mcpServers: Record<string, { url: string }>; profiles: Record<string, { llm: string }> };
+  const raw = mapStrings(tree, unmarkReferences) as {
+    mcpServers: Record<string, { url: string }>;
+    profiles: Record<string, { llm: string; mcpServers: Record<string, { tools: Record<string, { when: Record<string, unknown> }[]> }> }>;
+  };
   for (const [name, profile] of Object.entries(profiles)) {
     if (!Object.hasOwn(llms, profile.llm)) problems.push(`profiles.${name}.llm: no LLM named "${raw.profiles[name]!.llm}" is defined under llms`);
     for (const server of Object.keys(profile.mcpServers)) {
@@ -334,6 +372,12 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
   const byName = <T, U>(entries: Record<string, T>, build: (entry: T, name: string) => U) =>
     new Map(Object.entries(entries).map(([name, entry]) => [name, build(entry, name)]));
 
+  const withShown = (setting: z.infer<typeof toolSetting>, [profile, server, tool]: [string, string, string]): ToolSetting => {
+    if (typeof setting === "string") return setting;
+    const written = raw.profiles[profile]!.mcpServers[server]!.tools[tool]!;
+    return setting.map((rule, i) => ({ ...rule, shownWhen: Object.fromEntries(Object.keys(rule.when).map((argument) => [argument, redact(String(written[i]!.when[argument]))])) }));
+  };
+
   return {
     llms: byName(llms, (llm, name) => ({ name, baseUrl: llm.baseUrl, apiKey: llm.apiKey })),
     mcpServers: byName(mcpServers, ({ url, bearerToken, headers, oauth }, name) => ({
@@ -352,7 +396,7 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
       name,
       isDefault,
       ...profile,
-      mcpServers: new Map(Object.entries(servers)),
+      mcpServers: byName(servers, (tools, server) => Object.fromEntries(Object.entries(tools).map(([tool, setting]) => [tool, withShown(setting, [name, server, tool])]))),
     })),
     redact,
     redactPartial,

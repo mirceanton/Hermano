@@ -1,6 +1,7 @@
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
+import { FakeMcpServer } from "../mcp/fake-server.js";
 import { parseProfilesConfig } from "../profiles/config.js";
 import { offeredToolName, RunTools } from "./tools.js";
 
@@ -32,6 +33,51 @@ describe("offeredToolName", () => {
 });
 
 describe("RunTools", () => {
+  async function connect(tools: string) {
+    const mcp = await new FakeMcpServer({ tools: ["delete", "never"].map((name) => ({ name, inputSchema: { type: "object" } })), onCall: () => ({ content: [{ type: "text", text: "done" }] }) }).start();
+    const config = parseProfilesConfig(
+      `
+llms: { g: { baseUrl: "http://g.test" } }
+mcpServers: { k8s: { url: "${mcp.url}" } }
+profiles: { p: { default: true, llm: g, model: m, systemPrompt: x, defaultPolicy: allow, mcpServers: { k8s: { tools: { ${tools} } } } } }`,
+      {},
+    );
+    const { signal } = new AbortController();
+    const profile = config.profiles.get("p")!;
+    const runTools = await RunTools.connect(config, profile, signal, { patient: false });
+    running.push(() => runTools.close(), () => mcp.stop());
+    return { mcp, tools: runTools, signal, settings: profile.mcpServers.get("k8s")! };
+  }
+  const RULES = "delete: [{ when: { kind: Job }, policy: allow }, { when: { kind: Pod }, policy: ask }], never: [{ when: { kind: Job }, policy: deny }]";
+
+  it("applies rules by argument, and only offers tools that some call could use", async () => {
+    const { mcp, tools, signal } = await connect(RULES);
+    expect(tools.definitions().map((definition) => definition.function.name)).toEqual(["k8s__delete"]);
+    expect(tools.access("k8s__delete", { kind: "Pod" })).toMatchObject({ needsApproval: true });
+    expect(tools.access("k8s__delete", { kind: "Node" })).toEqual({ refused: expect.stringContaining("because of its arguments; it was not made.") });
+    expect(tools.access("k8s__delete", null)).toEqual({ refused: "the arguments are not a valid JSON object" });
+    expect(tools.access("k8s__never", { kind: "Job" })).toEqual({ refused: "this tool is not allowed by policy; it was not called" });
+
+    const access = tools.access("k8s__delete", { kind: "Job", name: "a" });
+    if ("refused" in access) throw new Error(access.refused);
+    expect(access.needsApproval).toBe(false);
+    expect(await access.call(signal)).toBe("done");
+    expect(mcp.calls).toEqual([{ name: "delete", args: { kind: "Job", name: "a" } }]);
+  });
+
+  it("applies the rules again before a call is sent a second time", async () => {
+    const { mcp, tools, signal, settings } = await connect(RULES);
+    const access = tools.access("k8s__delete", { kind: "Job" });
+    if ("refused" in access) throw new Error(access.refused);
+    // The call can't be sent, and nor can a new connection be made. The rules come first even so.
+    await mcp.stop();
+    await new Promise((resolve) => setTimeout(resolve, 50)); // Until the client has seen its connections close.
+    settings.delete = [{ when: { kind: "Pod" }, shownWhen: { kind: "Pod" }, policy: "allow" }];
+
+    await expect(access.call(signal)).rejects.toThrow("because of its arguments");
+    expect(mcp.calls).toEqual([]);
+  });
+
   it("never repeats a call that the server got, even if it fails while its request is still open", async () => {
     let received = 0;
     let events: ServerResponse | undefined;
@@ -72,10 +118,10 @@ profiles: { p: { default: true, llm: g, model: m, systemPrompt: x, defaultPolicy
     const { signal } = new AbortController();
     const tools = await RunTools.connect(config, config.profiles.get("p")!, signal, { patient: false });
     running.unshift(() => tools.close());
-    const access = tools.access("odd__delete");
+    const access = tools.access("odd__delete", {});
     if ("refused" in access) throw new Error(access.refused);
 
-    await expect(access.call({}, signal)).rejects.toThrow("the server sent an invalid response; the call may still have taken effect");
+    await expect(access.call(signal)).rejects.toThrow("the server sent an invalid response; the call may still have taken effect");
     expect(received).toBe(1);
   });
 });

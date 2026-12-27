@@ -146,7 +146,7 @@ function mustAsk({ db, delegationId, tools }: RunContext, call: AgentRunToolCall
   // Yolo mode has no say in this: it only approves.
   if (isQuestion(call)) return isValidQuestion(call);
   if (call.name === REPORT_TOOL_NAME || call.decision || call.argumentsRedacted || !args) return false;
-  const access = tools.access(call.name);
+  const access = tools.access(call.name, args);
   return "needsApproval" in access && access.needsApproval && !yoloAuthor(getDelegation(db, delegationId));
 }
 
@@ -166,14 +166,14 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
     throw new Error("a question can only be answered by a person");
   }
   // The current policy applies, even to a call approved earlier.
-  const access = call.name === REPORT_TOOL_NAME ? null : tools.access(call.name);
-  if (access && "refused" in access) return fail(access.refused);
   const args = parseArguments(call.arguments);
-  if (!args) return fail("the arguments are not a valid JSON object");
+  const access = call.name === REPORT_TOOL_NAME ? null : tools.access(call.name, args);
+  if (access && "refused" in access) return fail(access.refused);
   // Only a report may go ahead without the secret it contained: nothing acts on it.
   if (access && call.argumentsRedacted) return fail("the arguments contained one of Hermano's own credentials, which must not be passed to tools; the tool was not called");
 
   if (!access) {
+    if (!args) return fail("the arguments are not a valid JSON object");
     // The report was written without knowing the answer, which the model would never get to see.
     if (turn.some(isValidQuestion)) return fail("the outcome was not recorded: you asked a question in the same turn; read the answer first, then report");
     const parsed = parseReport(args);
@@ -190,7 +190,7 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
   if (!markCallStarted(db, call.id)) throw new RunTakenOverError(`another process is already making the call of ${call.name}`);
   let result: string;
   try {
-    result = await access.call(args, signal);
+    result = await access.call(signal);
   } catch (err) {
     if (!(err instanceof McpServerError)) throw err;
     return fail(err.message);

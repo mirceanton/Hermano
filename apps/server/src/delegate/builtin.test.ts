@@ -372,6 +372,69 @@ describe("tool approvals", () => {
     expect(toolResults(llm.requests[1]!.body.messages)).toEqual([expect.stringContaining("not allowed by policy")]);
   });
 
+  const rules = 'delete: [{ when: { ns: "dev-*", kind: Job }, policy: allow }, { when: { ns: "dev-*" }, policy: ask }]';
+  const remove = (args: object) => ({ name: "k8s__delete", args });
+
+  it("decides by the arguments: runs a call, asks about it, or refuses it and tells the model what is permitted", async () => {
+    const mcp = await startK8s();
+    const llm = await startLlm(
+      { calls: [remove({ ns: "dev-a", kind: "Job" }), remove({ ns: "dev-a", kind: "Pod" }), remove({ ns: "prod", kind: "Job" }), remove({ kind: "Job" }), remove({ ns: ["dev-a"], kind: "Job" })] },
+      { calls: [remove({ ns: "dev-b", kind: "Job" })] },
+      report(),
+    );
+    const s = setup(llm, { servers: { k8s: { url: mcp.url, tools: rules } } });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+
+    const requested = await s.requested(alertId);
+    expect(requested).toHaveLength(1);
+    expect(mcp.calls).toEqual([{ name: "delete", args: { ns: "dev-a", kind: "Job" } }]);
+    await s.decide(alertId, [{ id: requested[0]!.id, approved: true }]);
+
+    expect((await s.finished(alertId)).outcome).toBe("resolved");
+    expect(mcp.calls.map((call) => call.args)).toEqual([
+      { ns: "dev-a", kind: "Job" },
+      { ns: "dev-a", kind: "Pod" },
+      { ns: "dev-b", kind: "Job" },
+    ]);
+    const results = toolResults(llm.requests[1]!.body.messages);
+    expect(results).toHaveLength(5);
+    for (const result of results.slice(2)) {
+      expect(result).toMatch(/^Error: this call was refused by policy because of its arguments/);
+      expect(result).toContain('- ns = "dev-*" and kind = "Job": allowed\n- ns = "dev-*": allowed after a person\'s approval');
+    }
+  });
+
+  it("doesn't let yolo mode make a call that the rules deny", async () => {
+    const mcp = await startK8s();
+    const llm = await startLlm({ calls: [remove({ ns: "prod", kind: "Job" }), remove({ ns: "dev-a", kind: "Pod" })] }, report());
+    const s = setup(llm, { servers: { k8s: { url: mcp.url, tools: rules } } });
+    s.addRule({ yolo: true });
+    const alertId = await s.fire();
+
+    expect((await s.finished(alertId)).dispatchPausedMs).toBe(0);
+    expect(mcp.calls.map((call) => call.args)).toEqual([{ ns: "dev-a", kind: "Pod" }]);
+    expect(toolResults(llm.requests[1]!.body.messages)[0]).toContain("because of its arguments");
+    expect(await s.decisions(alertId)).toHaveLength(1);
+  });
+
+  it("refuses an approved call if the rules no longer permit its arguments", async () => {
+    const mcp = await startK8s();
+    const llm = await startLlm({ calls: [remove({ ns: "dev-a", kind: "Pod" })] }, report());
+    const s = setup(llm, { servers: { k8s: { url: mcp.url, tools: rules } } });
+    s.addRule();
+    const alertId = await s.fire();
+    await s.awaitingInput(alertId);
+    s.config.profiles!.profiles.get("sre")!.mcpServers.get("k8s")!.delete = [{ when: { kind: "Job" }, shownWhen: { kind: "Job" }, policy: "allow" }];
+
+    await s.decide(alertId, [{ id: (await s.requested(alertId))[0]!.id, approved: true }]);
+
+    await s.finished(alertId);
+    expect(mcp.calls).toEqual([]);
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual([expect.stringContaining("because of its arguments")]);
+  });
+
   it("keeps the decision when an MCP server is gone by then, and makes the call once it is back", async () => {
     const mcp = await startK8s();
     const llm = await startLlm({ calls: [{ name: "k8s__delete" }] }, report());

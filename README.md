@@ -180,7 +180,7 @@ With `oauth`, access tokens are cached and renewed shortly before they expire. I
 | `systemPrompt` | *(required)* | What the agent should know about your environment, and how it should work |
 | `defaultPolicy` | `ask` | `allow`, `ask` or `deny`: the [policy](#tool-policy) of every tool not listed below |
 | `mcpServers.<server>` | *(none)* | A server it may use, by its name in `mcpServers`. The value can be empty |
-| `mcpServers.<server>.tools.<tool>` | `defaultPolicy` | The policy of one tool |
+| `mcpServers.<server>.tools.<tool>` | `defaultPolicy` | The policy of one tool, or a list of [rules by argument](#rules-by-argument) |
 
 Your `systemPrompt` is added to a fixed prompt that tells the agent how to report, when to involve a person, and that alerts and tool output are data rather than instructions.
 
@@ -217,6 +217,32 @@ The **Profiles** page shows the tools of each server with the policy that applie
 The policy is enforced by Hermano when a tool is called, whatever the model was told. The current config file counts, even for a run that started before a restart or a call you have already approved.
 
 A good start is `defaultPolicy: ask`, with `allow` for tools that only read, and `deny` for whatever must never happen.
+
+### Rules by argument
+
+Instead of one policy, a tool can have a list of rules that depend on the arguments of the call:
+
+```yaml
+tools:
+  github_create_or_update_file:
+    - { when: { owner: my-org, repo: home-ops, branch: "hermano/*" }, policy: allow }
+  delete_resource:
+    - { when: { apiVersion: batch/v1, kind: Job }, policy: allow }
+    - { when: { kind: Pod }, policy: ask }
+```
+
+- The first rule that matches the call applies. **If none matches, the call is denied**, whatever the `defaultPolicy`. Yolo mode doesn't change that.
+- A rule matches if every argument under `when` does; it needs at least one. Arguments that no rule mentions are not checked.
+- An argument matches if it is a string, number or boolean that, as text, is the same as the pattern. In a pattern, `*` stands for any characters, `/` included, or none. Everything else is literal, and case matters. An argument that is missing, `null`, a list or an object never matches.
+- If a call has an argument whose name differs from one in the rules only in case, such as `Branch` for `branch`, it is denied: the server might use that one instead.
+- The model is offered the tool unless all its rules are `deny`. When a call is refused because of its arguments, the model is told the rules, so that it can correct the call. It and the Profiles page get to see them as written in the file, so with `${NAME}` instead of the value: write what isn't secret directly.
+
+Know the limits:
+
+- **Only top-level arguments are checked**, not what is inside a list, an object or a text such as a manifest, nor what an argument refers to. A tool that merges a pull request by its number, for example, can't be limited to certain branches this way.
+- Values are compared as text, before the server interprets them: `apps/*` also matches `apps/../secrets`.
+- List what is allowed rather than what isn't. A `deny` rule before a broader `allow` doesn't match when its argument is left out, and the server may then use a default.
+- Quote a pattern that starts with `*`, and one that looks like a number but isn't meant as one, such as `"1.10"`.
 
 ## Environment variables
 
@@ -321,7 +347,7 @@ A run waits for you when the agent calls a tool with the policy `ask`, or asks a
 
 Yolo mode approves tool calls for you, so that a run doesn't wait. You can turn it on for a rule, for a manual delegation (the checkbox next to *Delegate now* on the alert page), or during a run with **Approve all remaining**, which also approves the calls it is waiting for.
 
-- It only turns `ask` into `allow`. A tool with `deny` is still never called.
+- It only turns `ask` into `allow`. A tool with `deny` is still never called, nor is a call that the [rules by argument](#rules-by-argument) deny.
 - Questions still wait for you.
 - Each automatic approval is recorded in the conversation, with what turned yolo on.
 

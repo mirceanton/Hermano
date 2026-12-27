@@ -1,13 +1,16 @@
 import type { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import type { McpServerStatus, ProfilesResponse } from "@hermano/shared";
+import type { McpServerStatus, ProfilesResponse, ToolPolicySetting } from "@hermano/shared";
 import type { Config } from "../../config.js";
 import { listMcpTools } from "../../mcp/client.js";
 import { McpStatusChecker } from "../../mcp/status.js";
-import type { ProfilesConfig } from "../../profiles/config.js";
-import { toolPolicy } from "../../profiles/policy.js";
+import type { ProfilesConfig, ToolSetting } from "../../profiles/config.js";
+import { toolSetting } from "../../profiles/policy.js";
 
 /** How long the Profiles page waits for one MCP server before showing it as unreachable. */
 const DISCOVERY_TIMEOUT_MS = 10_000;
+
+const toResponseSetting = (setting: ToolSetting): ToolPolicySetting =>
+  typeof setting === "string" ? setting : setting.map(({ shownWhen, policy }) => ({ when: shownWhen, policy }));
 
 // Built field by field: the config itself holds secrets.
 function toProfilesResponse(config: ProfilesConfig | null): ProfilesResponse {
@@ -22,7 +25,7 @@ function toProfilesResponse(config: ProfilesConfig | null): ProfilesResponse {
       contextLimit: profile.contextLimit,
       systemPrompt: profile.systemPrompt,
       defaultPolicy: profile.defaultPolicy,
-      mcpServers: [...profile.mcpServers].map(([name, toolPolicies]) => ({ name, toolPolicies })),
+      mcpServers: [...profile.mcpServers].map(([name, tools]) => ({ name, toolPolicies: Object.fromEntries(Object.entries(tools).map(([tool, setting]) => [tool, toResponseSetting(setting)])) })),
     })),
     mcpServers: [...config.mcpServers.values()].map((server) => ({ name: server.name, url: server.displayUrl, authType: server.auth.type })),
   };
@@ -38,7 +41,7 @@ async function checkServer(config: ProfilesConfig, name: string, timeoutMs: numb
         name: tool.name,
         description: tool.description ?? "",
         readOnly: tool.annotations?.readOnlyHint === true,
-        policies: Object.fromEntries(users.map((profile) => [profile.name, toolPolicy(profile, name, tool.name)])),
+        policies: Object.fromEntries(users.map((profile) => [profile.name, toResponseSetting(toolSetting(profile, name, tool.name))])),
       })),
       omittedTools,
     };
