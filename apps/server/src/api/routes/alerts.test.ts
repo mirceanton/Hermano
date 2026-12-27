@@ -83,6 +83,17 @@ describe("the alert history", () => {
     expect(await list({ page: "2", search: " ", severity: "" })).toMatchObject({ ids: ids.slice(25), total: 27, page: 2 });
   });
 
+  it("answers a page too large to be an offset with the last page that isn't, as empty as any past the end", async () => {
+    const { add, list } = await withHistory();
+    add("Disk", "warning");
+    const lastPage = Math.floor(Number.MAX_SAFE_INTEGER / 25);
+
+    for (const page of [lastPage - 1, lastPage]) expect(await list({ page: `${page}` })).toMatchObject({ ids: [], total: 1, page });
+    for (const page of [`${lastPage + 1}`, `${Number.MAX_SAFE_INTEGER}`, "99999999999999999999", "9".repeat(400)]) {
+      expect(await list({ page })).toMatchObject({ ids: [], total: 1, page: lastPage });
+    }
+  });
+
   it("filters by severity, whatever the case, and pages through the matches only", async () => {
     const { add, list } = await withHistory();
     const critical: number[] = [];

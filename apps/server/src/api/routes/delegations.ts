@@ -32,7 +32,7 @@ function decisionAuthor(user: UserRow | undefined): string {
 
 export function registerDelegationRoutes(app: FastifyInstance, db: DbClient): void {
   app.get<{ Querystring: { page?: string; status?: string; search?: string } }>("/api/delegations", async (request): Promise<Paginated<DelegationLogEntry>> => {
-    const page = parsePage(request.query.page);
+    const page = parsePage(request.query.page, DELEGATIONS_PAGE_SIZE);
     const { data, total } = listDelegations(db, page, {
       // Like a page that isn't a number, a status that doesn't exist is ignored.
       status: isDelegationStatus(request.query.status) ? request.query.status : undefined,

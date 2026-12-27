@@ -45,6 +45,17 @@ describe("GET /api/delegations", () => {
     expect(await list({ page: "2" })).toMatchObject({ ids: ids.slice(25), total: 27, page: 2 });
   });
 
+  it("answers a page too large to be an offset with the last page that isn't, as empty as any past the end", async () => {
+    const { add, list } = setupLog();
+    add("Disk", "disks", "running");
+    const lastPage = Math.floor(Number.MAX_SAFE_INTEGER / 25);
+
+    for (const page of [lastPage - 1, lastPage]) expect(await list({ page: `${page}` })).toMatchObject({ ids: [], total: 1, page });
+    for (const page of [`${lastPage + 1}`, `${Number.MAX_SAFE_INTEGER}`, "99999999999999999999", "9".repeat(400)]) {
+      expect(await list({ page })).toMatchObject({ ids: [], total: 1, page: lastPage });
+    }
+  });
+
   it("finds a delegation awaiting input that is older than a page of others", async () => {
     const { add, list } = setupLog();
     const waiting = add("Disk", "disks", "awaiting_input");

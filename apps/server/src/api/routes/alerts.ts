@@ -19,7 +19,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
       return { data, total: data.length, page: 1, pageSize: data.length || 1 };
     }
 
-    const page = parsePage(request.query.page);
+    const page = parsePage(request.query.page, HISTORY_PAGE_SIZE);
     const { data, total } = listResolvedAlerts(db, page, {
       severity: parseTextFilter(request.query.severity),
       search: parseTextFilter(request.query.search),
