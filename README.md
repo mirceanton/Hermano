@@ -298,7 +298,7 @@ A delegation has a state, and once it is finished, an outcome.
 
 During a run:
 
-- The model gets the system prompt, then the alert, rendered through the [message template](#message-template). It is offered the profile's tools as `<server>__<tool>` (with a changed name if that is too long or has special characters), and two built-in ones: `ask_user` to ask you something, and `report_outcome` to end the run with a report.
+- The model gets the system prompt, then the alert, rendered through the [message template](#message-template). It is offered the profile's tools as `<server>__<tool>` (with a changed name if that is too long or has special characters), and three built-in ones: `ask_user` to ask you something, `wait` to let up to 5 minutes pass while something is in progress (a check, a rollout), and `report_outcome` to end the run with a report.
 - Tool calls are made one at a time, and each may take up to 5 minutes. If one fails or is refused, the model gets the error and can react to it.
 - A model that stops without a report is reminded once. If it stops again, the run ends as `unreported`.
 - **View** on the alert page or the Delegations page shows everything about a delegation: its details, the report, and the whole conversation, which is stored. While it runs, you see what the model writes as it writes it, without the arguments of a tool call, which appear once they are complete. Tokens used are shown too, if the LLM API reports them.
@@ -339,7 +339,7 @@ A run waits for you when the agent calls a tool with the policy `ask`, or asks a
 
 - **Approvals:** you see each call with its exact arguments, and approve or reject it. The model is told the reason you give for a rejection. If it asks for several at once, you decide on all of them together.
 - **Questions** are answered in free text or by picking from the given choices.
-- If the agent makes several calls at once, those that are allowed run first. It continues when everything it waits for is answered.
+- If the agent makes several calls at once, those that are allowed run first, except that a `wait` stays behind the calls before it. It continues when everything it waits for is answered.
 - The first answer counts if two people answer. The conversation records who it was.
 - An unanswered request ends the run as `timed_out` after the awaiting-input [timeout](#timeouts). If the alert resolves while it is open, the delegation is cancelled.
 
@@ -357,7 +357,7 @@ The agent then works unsupervised, see [Security](#security).
 
 ### Timeouts
 
-- **Dispatch timeout** (default 30 minutes): how long a run may take. Time spent waiting for you, or for [its turn](#parallel-runs), doesn't count.
+- **Dispatch timeout** (default 30 minutes): how long a run may take. Time spent waiting for you, or for [its turn](#parallel-runs), doesn't count, but the agent's own `wait` calls do.
 - **Awaiting-input timeout** (default 24 hours): how long it may wait for your answer. It starts anew with each request.
 
 When one passes, the request or call in progress is stopped and the delegation ends as `timed_out`. A tool that was already working on the call may still finish it.

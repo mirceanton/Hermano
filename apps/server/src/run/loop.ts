@@ -2,18 +2,20 @@ import type { RunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AgentRunToolCallRow } from "../db/schema.js";
 import { getDelegation, yoloAuthor, type OutcomeReport } from "../delegate/queries.js";
+import { sleep } from "../lib/backoff.js";
 import { McpServerError } from "../mcp/client.js";
 import { inputQuestion } from "./approval.js";
 import { ASK_TOOL, parseQuestions } from "./ask.js";
 import { toMessages, underestimate } from "./context.js";
 import { LlmError, parseArguments, type LlmClient, type LlmTurn } from "./llm.js";
 import { reachedLimits } from "./limits.js";
-import { LIMIT_RESULT, REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
+import { INTERRUPTED_WAIT_RESULT, LIMIT_RESULT, REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
 import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
 import { isQuestion, isValidQuestion } from "./requests.js";
 import { loadRun, markCallStarted, requestInput, saveCallResult, saveDecisions, saveReport, saveServerStatus, saveTurn, saveUserMessage, type RunState } from "./store.js";
 import { requestTurn } from "./retry.js";
 import type { RunTools } from "./tools.js";
+import { parseWait, WAIT_TOOL, WAIT_TOOL_NAME, waitResult } from "./wait.js";
 
 /**
  * Why the loop stopped by itself. A reported outcome has already been stored
@@ -58,7 +60,7 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
     // Any call started below gets a result before the next round, so this one was in progress when Hermano stopped. It may have taken effect: it must never be made again.
     const interrupted = calls.find((call) => call.state === "started");
     if (interrupted) {
-      saveCallResult(db, delegationId, interrupted, UNKNOWN_RESULT);
+      saveCallResult(db, delegationId, interrupted, interrupted.name === WAIT_TOOL_NAME ? INTERRUPTED_WAIT_RESULT : UNKNOWN_RESULT);
       continue;
     }
 
@@ -79,15 +81,17 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
       const open = callsToFinish(last.calls);
       // Comes first, as it decides what is done with them. Nobody should be asked about a call that can't be made either.
       await tools.reach(open.map((candidate) => candidate.name));
-      const call = open.find((candidate) => !mustAsk(ctx, candidate));
+      const toAsk = open.filter((candidate) => mustAsk(ctx, candidate));
+      // A wait is usually for what the calls before it set off, so it doesn't overtake those that a person has to decide on.
+      const call = open.find((candidate) => !toAsk.includes(candidate) && !(candidate.name === WAIT_TOOL_NAME && toAsk.some(({ id }) => id < candidate.id)));
       if (call) {
         const report = await executeCall(ctx, call, last.calls);
         if (report) return { type: "reported", report };
         continue;
       }
-      if (open.length > 0) {
-        requestInput(db, delegationId, open);
-        return { type: "awaiting_input", question: inputQuestion(open) };
+      if (toAsk.length > 0) {
+        requestInput(db, delegationId, toAsk);
+        return { type: "awaiting_input", question: inputQuestion(toAsk) };
       }
       if (last.calls.length === 0) {
         if (run.steps.some((step) => step.kind === "reminder")) return { type: "unreported", summary: lastWords(run) ?? "the agent finished without reporting an outcome" };
@@ -99,7 +103,7 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
     await tools.refresh();
     if (saveServerStatus(db, delegationId, tools.status())) continue;
 
-    const offered = [REPORT_TOOL, ASK_TOOL, ...tools.definitions()];
+    const offered = [REPORT_TOOL, ASK_TOOL, WAIT_TOOL, ...tools.definitions()];
     let request = toMessages(run, offered);
     let turn: LlmTurn | undefined;
     let underestimatedTokens: number | null = null;
@@ -145,7 +149,7 @@ function mustAsk({ db, delegationId, tools }: RunContext, call: AgentRunToolCall
   const args = parseArguments(call.arguments);
   // Yolo mode has no say in this: it only approves.
   if (isQuestion(call)) return isValidQuestion(call);
-  if (call.name === REPORT_TOOL_NAME || call.decision || call.argumentsRedacted || !args) return false;
+  if (call.name === REPORT_TOOL_NAME || call.name === WAIT_TOOL_NAME || call.decision || call.argumentsRedacted || !args) return false;
   const access = tools.access(call.name, args);
   return "needsApproval" in access && access.needsApproval && !yoloAuthor(getDelegation(db, delegationId));
 }
@@ -164,6 +168,16 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
     const parsed = args ? parseQuestions(args) : { error: "the arguments are not a valid JSON object" };
     if ("error" in parsed) return fail(parsed.error);
     throw new Error("a question can only be answered by a person");
+  }
+  if (call.name === WAIT_TOOL_NAME) {
+    const args = parseArguments(call.arguments);
+    const parsed = args ? parseWait(args) : { error: "the arguments are not a valid JSON object" };
+    if ("error" in parsed) return fail(parsed.error);
+    if (turn.some((other) => other.name === WAIT_TOOL_NAME && other.startedAt)) return fail("you already waited in this turn, so this wait was skipped; check the current state, then wait again if you need to");
+    if (!markCallStarted(db, call.id)) throw new RunTakenOverError("another process is already waiting");
+    await sleep(parsed.seconds * 1000, signal);
+    saveCallResult(db, delegationId, call, waitResult(parsed.seconds));
+    return null;
   }
   // The current policy applies, even to a call approved earlier.
   const args = parseArguments(call.arguments);
