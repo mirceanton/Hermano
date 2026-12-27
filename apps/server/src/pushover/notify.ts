@@ -1,10 +1,9 @@
-import type { Config, PushoverConfig } from "../config.js";
+import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AlertRow } from "../db/schema.js";
 import type { DelegationOutcome } from "@hermano/shared";
-import { effectivePublicUrl, effectivePushoverConfig } from "../settings/effective.js";
-import { getSettingsRow } from "../settings/queries.js";
-import { PushoverClient } from "./client.js";
+import { settingsInForce, type SettingsInForce } from "../settings/effective.js";
+import { PushoverClient, type PushoverPriority } from "./client.js";
 
 function truncate(s: string, max: number): string {
   const trimmed = s.trim();
@@ -19,14 +18,9 @@ function delegationUrl(publicUrl: string, delegationId: number): string {
   return `${publicUrl}/delegations/${delegationId}`;
 }
 
-function resolvePushover(db: DbClient, config: Config): { pushover: PushoverConfig; client: PushoverClient; publicUrl: string } {
-  const settings = getSettingsRow(db);
-  const pushover = effectivePushoverConfig(config, settings);
-  return {
-    pushover,
-    client: new PushoverClient({ apiToken: pushover.apiToken, userKey: pushover.userKey }),
-    publicUrl: effectivePublicUrl(config, settings),
-  };
+function resolvePushover(db: DbClient, config: Config): Pick<SettingsInForce, "pushover" | "publicUrl"> & { client: PushoverClient } {
+  const { pushover, publicUrl } = settingsInForce(db, config);
+  return { pushover, publicUrl, client: new PushoverClient({ apiToken: pushover.apiToken, userKey: pushover.userKey }) };
 }
 
 /** An alert just started firing and matches no delegation rule — nobody (human or agent) is on it. */
@@ -99,11 +93,34 @@ function outcomeMessage(summary: string, details: OutcomeDetails): string {
   return truncate(sections.filter((section): section is string => Boolean(section)).join("\n\n"), 1000);
 }
 
-/**
- * A delegation reached an outcome — reported by the agent, or set by Hermano
- * when the task ended. "cancelled" is never notified; "resolved" and
- * "no_action_needed" are skipped unless notifyOnCompleted is on (default off).
- */
+interface OutcomePush {
+  title: (alertName: string) => string;
+  /** Low-priority ones are only sent if notifyOnCompleted is on (default off). */
+  priority: PushoverPriority;
+  /** What the outcome means, shown before the summary. */
+  meaning?: string;
+}
+
+function needsYou(meaning: string): OutcomePush {
+  return { title: (alertName) => `🚨 ${alertName} needs you`, priority: 1, meaning };
+}
+
+/** How each outcome is pushed; null for never. */
+const OUTCOME_PUSHES: Record<DelegationOutcome, OutcomePush | null> = {
+  resolved: { title: (alertName) => `🤖 ${alertName} fixed`, priority: -1 },
+  mitigated: { title: (alertName) => `🩹 ${alertName} mitigated`, priority: 0 },
+  no_action_needed: { title: (alertName) => `🤖 ${alertName} needs no action`, priority: -1 },
+  needs_human: needsYou("The agent needs a human to deal with this alert."),
+  failed: needsYou("The agent failed to fix this alert."),
+  timed_out: needsYou("The agent timed out trying to fix this alert."),
+  limit_exceeded: needsYou("The agent was stopped at a limit before it could fix this alert."),
+  // Either you did it yourself, or the alert resolved.
+  cancelled: null,
+  dispatch_failed: needsYou("The agent couldn't be started, so it did nothing about this alert."),
+  unreported: needsYou("The agent finished without reporting an outcome for this alert."),
+};
+
+/** A delegation reached an outcome — reported by the agent, or set by Hermano when the task ended. */
 export async function notifyDelegationOutcome(
   db: DbClient,
   config: Config,
@@ -113,44 +130,15 @@ export async function notifyDelegationOutcome(
   details: OutcomeDetails = {},
 ): Promise<void> {
   const { pushover, client, publicUrl } = resolvePushover(db, config);
-  if (outcome === "cancelled") return;
-  const quiet = outcome === "resolved" || outcome === "no_action_needed";
-  if (quiet && !pushover.notifyOnCompleted) return;
+  const push = OUTCOME_PUSHES[outcome];
+  if (!push || (push.priority < 0 && !pushover.notifyOnCompleted)) return;
   if (!client.enabled()) return;
 
   const message = outcomeMessage(summary, details);
-  if (quiet) {
-    await client.send({
-      title: outcome === "resolved" ? `🤖 ${alert.alertName} fixed` : `🤖 ${alert.alertName} needs no action`,
-      message,
-      priority: -1,
-      url: alertUrl(publicUrl, alert),
-      urlTitle: "View in Hermano",
-    });
-    return;
-  }
-
-  if (outcome === "mitigated") {
-    await client.send({
-      title: `🩹 ${alert.alertName} mitigated`,
-      message,
-      priority: 0,
-      url: alertUrl(publicUrl, alert),
-      urlTitle: "View in Hermano",
-    });
-    return;
-  }
-
-  const label = {
-    needs_human: "needs a human to deal with this alert",
-    timed_out: "timed out trying to fix this alert",
-    limit_exceeded: "was stopped at a limit before it could fix this alert",
-    unreported: "finished without reporting an outcome for this alert",
-  }[outcome as string] ?? "failed to fix this alert";
   await client.send({
-    title: `🚨 ${alert.alertName} needs you`,
-    message: `The agent ${label}.\n\n${message}`,
-    priority: 1,
+    title: push.title(alert.alertName),
+    message: push.meaning ? `${push.meaning}\n\n${message}` : message,
+    priority: push.priority,
     url: alertUrl(publicUrl, alert),
     urlTitle: "View in Hermano",
   });

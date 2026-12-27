@@ -5,8 +5,7 @@ import { getAlertById, getLatestAlert } from "../../alerts/queries.js";
 import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
 import { countAlertTriggers } from "../../delegate/queries.js";
-import { effectivePublicUrl } from "../../settings/effective.js";
-import { getSettingsRow } from "../../settings/queries.js";
+import { settingsInForce } from "../../settings/effective.js";
 
 export function registerMessageTemplateRoutes(app: FastifyInstance, db: DbClient, config: Config): void {
   app.get("/api/message-template/variables", async () => TEMPLATE_VARIABLES);
@@ -27,7 +26,7 @@ export function registerMessageTemplateRoutes(app: FastifyInstance, db: DbClient
       const vars = templateVariables(row, {
         timesFired: countAlertTriggers(db, row.id),
         ruleName: ruleName?.trim() || "(rule name)",
-        publicUrl: effectivePublicUrl(config, getSettingsRow(db)),
+        publicUrl: settingsInForce(db, config).publicUrl,
       });
       return {
         alertId: row.id,

@@ -88,6 +88,16 @@ describe("the message to the agent", () => {
 
     expect(prompt(llm)).toBe("RULE Disk");
   });
+
+  it("is the Settings-page template if the rule's own is blank", async () => {
+    const llm = await startLlm(report());
+    const s = setup(llm);
+    updateSettingsRow(s.db, { messageTemplate: "DEFAULT" });
+    s.addRule({ messageTemplate: "  " });
+    await s.finished(await s.fire());
+
+    expect(prompt(llm)).toBe("DEFAULT");
+  });
 });
 
 describe("cancelling", () => {

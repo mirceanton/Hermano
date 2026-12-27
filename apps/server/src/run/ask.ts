@@ -1,6 +1,7 @@
 import type { ChatCompletionFunctionTool } from "openai/resources/chat/completions";
 import { z } from "zod";
 import { escapeDeceptiveProse, type HitlQuestion } from "@hermano/shared";
+import type { BuiltinTool } from "./builtins.js";
 
 export const ASK_TOOL_NAME = "ask_user";
 
@@ -35,7 +36,6 @@ const askSchema = z.object({
     .max(MAX_QUESTIONS),
 });
 
-/** The built-in tool a model asks a person with. */
 export const ASK_TOOL: ChatCompletionFunctionTool = {
   type: "function",
   function: {
@@ -57,6 +57,15 @@ export function parseQuestions(args: Record<string, unknown>): { questions: Hitl
     })),
   };
 }
+
+/** The built-in tool a model asks a person with. A valid question gets its result from them (see saveAnswers); one that isn't is returned to the model, without bothering anyone. */
+export const askUser: BuiltinTool = {
+  definition: ASK_TOOL,
+  access(args) {
+    const parsed = parseQuestions(args);
+    return "error" in parsed ? { refused: parsed.error } : parsed;
+  },
+};
 
 /** What the model is told: each question with its answer, a list where several could be picked. */
 export function answersResult(questions: HitlQuestion[], answers: string[][]): string {

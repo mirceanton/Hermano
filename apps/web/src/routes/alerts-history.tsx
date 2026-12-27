@@ -1,6 +1,7 @@
 import type { AlertListItem } from "@hermano/shared"
 import { useState } from "react"
 import { useNavigate } from "react-router"
+import { Pager } from "@/components/pager"
 import { RuleDialog } from "@/components/rule-dialog"
 import { StatusBadge } from "@/components/status-badge"
 import { Badge } from "@/components/ui/badge"
@@ -8,33 +9,25 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { formatExactTime, formatRelativeTime, truncate } from "@/lib/format"
+import { usePage, useSearchTerm } from "@/lib/paging"
 import { useAlerts } from "@/lib/queries"
 import { severityTextClass } from "@/lib/severity"
 
 type SeverityFilter = "all" | "critical" | "warning"
 
 export function AlertsHistoryPage() {
-  const [page, setPage] = useState(1)
   const [search, setSearch] = useState("")
   const [severity, setSeverity] = useState<SeverityFilter>("all")
   const [forwardAlert, setForwardAlert] = useState<AlertListItem | null>(null)
 
-  const { data, isPending } = useAlerts({ status: "resolved", page })
+  const searchTerm = useSearchTerm(search)
+  const [page, setPage] = usePage(severity, searchTerm)
+  const isFiltered = severity !== "all" || searchTerm !== ""
+
+  const { data, isPending, isPlaceholderData } = useAlerts({ status: "resolved", page, severity: severity === "all" ? undefined : severity, search: searchTerm })
   const rows = data?.data ?? []
-
-  // Filtering a single already-fetched page (capped at pageSize) is cheap
-  // enough to redo on every render — no need for useMemo here.
-  const q = search.trim().toLowerCase()
-  const filtered = rows.filter((alert) => {
-    if (severity !== "all" && alert.severity.toLowerCase() !== severity) return false
-    if (!q) return true
-    const haystack = [alert.alertName, ...Object.entries(alert.labels).map(([k, v]) => `${k}=${v}`)]
-      .join(" ")
-      .toLowerCase()
-    return haystack.includes(q)
-  })
-
-  const totalPages = data ? Math.max(1, Math.ceil(data.total / data.pageSize)) : 1
+  // An empty list says nothing about the filters that are still loading.
+  const isLoading = isPending || (isPlaceholderData && rows.length === 0)
   const navigate = useNavigate()
 
   return (
@@ -65,7 +58,7 @@ export function AlertsHistoryPage() {
         </div>
       </div>
 
-      {isPending && (
+      {isLoading && (
         <div className="flex flex-col gap-2">
           {Array.from({ length: 5 }).map((_, i) => (
             <Skeleton key={i} className="h-10" />
@@ -73,11 +66,11 @@ export function AlertsHistoryPage() {
         </div>
       )}
 
-      {!isPending && filtered.length === 0 && (
-        <p className="text-sm text-muted-foreground">No resolved alerts{search ? " matching your search" : ""}.</p>
+      {!isLoading && rows.length === 0 && (
+        <p className="text-sm text-muted-foreground">{isFiltered ? "No resolved alerts match your filters." : "No resolved alerts yet."}</p>
       )}
 
-      {filtered.length > 0 && (
+      {rows.length > 0 && (
         <div className="overflow-x-auto rounded-xl border">
           <table className="w-full text-sm">
             <thead>
@@ -93,7 +86,7 @@ export function AlertsHistoryPage() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((alert) => (
+              {rows.map((alert) => (
                 <tr
                   key={alert.id}
                   className="cursor-pointer border-b last:border-b-0 hover:bg-muted/40"
@@ -134,21 +127,7 @@ export function AlertsHistoryPage() {
         </div>
       )}
 
-      {data && data.total > data.pageSize && (
-        <div className="mt-4 flex items-center justify-between text-sm text-muted-foreground">
-          <span>
-            Page {page} of {totalPages}
-          </span>
-          <div className="flex gap-2">
-            <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
-              Previous
-            </Button>
-            <Button variant="outline" size="sm" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>
-              Next
-            </Button>
-          </div>
-        </div>
-      )}
+      <Pager list={data} page={page} onPageChange={setPage} />
 
       {forwardAlert && (
         <RuleDialog

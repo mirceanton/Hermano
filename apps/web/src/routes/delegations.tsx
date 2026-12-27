@@ -1,11 +1,13 @@
-import type { DelegationLogEntry, DelegationOutcome, DelegationState } from "@hermano/shared"
+import { DELEGATION_OUTCOMES, type DelegationOutcome, type DelegationState } from "@hermano/shared"
 import { useState } from "react"
 import { Link, useSearchParams } from "react-router"
-import { StatusBadge } from "@/components/status-badge"
+import { Pager } from "@/components/pager"
+import { outcomeLabel, StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { agentNameOf, formatExactTime, formatRelativeTime } from "@/lib/format"
+import { usePage, useSearchTerm } from "@/lib/paging"
 import { useDelegations } from "@/lib/queries"
 
 type StatusFilter = "all" | DelegationState | DelegationOutcome
@@ -15,45 +17,27 @@ const STATUS_FILTERS: Array<{ label: string; value: StatusFilter }> = [
   { label: "Queued or starting", value: "pending" },
   { label: "Running", value: "running" },
   { label: "Awaiting input", value: "awaiting_input" },
-  { label: "Resolved", value: "resolved" },
-  { label: "Mitigated", value: "mitigated" },
-  { label: "No action needed", value: "no_action_needed" },
-  { label: "Needs human", value: "needs_human" },
-  { label: "Failed", value: "failed" },
-  { label: "Timed out", value: "timed_out" },
-  { label: "Limit exceeded", value: "limit_exceeded" },
-  { label: "Cancelled", value: "cancelled" },
-  { label: "Dispatch failed", value: "dispatch_failed" },
-  { label: "Unreported", value: "unreported" },
+  ...DELEGATION_OUTCOMES.map((outcome) => ({ label: outcomeLabel(outcome), value: outcome })),
 ]
 
 function parseStatusFilter(value: string | null): StatusFilter {
   return STATUS_FILTERS.find((f) => f.value === value)?.value ?? "all"
 }
 
-function matchesFilter(entry: DelegationLogEntry, filter: StatusFilter): boolean {
-  return filter === "all" || entry.state === filter || entry.outcome === filter
-}
-
 export function DelegationsPage() {
-  const [page, setPage] = useState(1)
   const [searchParams, setSearchParams] = useSearchParams()
   const status = parseStatusFilter(searchParams.get("status"))
   const setStatus = (value: StatusFilter) =>
     setSearchParams(value === "all" ? {} : { status: value }, { replace: true })
   const [search, setSearch] = useState("")
+  const searchTerm = useSearchTerm(search)
+  const [page, setPage] = usePage(status, searchTerm)
+  const isFiltered = status !== "all" || searchTerm !== ""
 
-  const { data, isPending } = useDelegations({ page })
+  const { data, isPending, isPlaceholderData } = useDelegations({ page, status: status === "all" ? undefined : status, search: searchTerm })
   const rows = data?.data ?? []
-
-  const filtered = rows.filter((entry) => {
-    if (!matchesFilter(entry, status)) return false
-    const q = search.trim().toLowerCase()
-    if (!q) return true
-    return `${entry.alertName} ${entry.rule.name}`.toLowerCase().includes(q)
-  })
-
-  const totalPages = data ? Math.max(1, Math.ceil(data.total / data.pageSize)) : 1
+  // An empty list says nothing about the filters that are still loading.
+  const isLoading = isPending || (isPlaceholderData && rows.length === 0)
 
   return (
     <div>
@@ -83,7 +67,7 @@ export function DelegationsPage() {
         </div>
       </div>
 
-      {isPending && (
+      {isLoading && (
         <div className="flex flex-col gap-2">
           {Array.from({ length: 5 }).map((_, i) => (
             <Skeleton key={i} className="h-10" />
@@ -91,9 +75,11 @@ export function DelegationsPage() {
         </div>
       )}
 
-      {!isPending && filtered.length === 0 && <p className="text-sm text-muted-foreground">No delegations yet.</p>}
+      {!isLoading && rows.length === 0 && (
+        <p className="text-sm text-muted-foreground">{isFiltered ? "No delegations match your filters." : "No delegations yet."}</p>
+      )}
 
-      {filtered.length > 0 && (
+      {rows.length > 0 && (
         <div className="overflow-x-auto rounded-xl border">
           <table className="w-full text-sm">
             <thead>
@@ -106,7 +92,7 @@ export function DelegationsPage() {
               </tr>
             </thead>
             <tbody>
-              {filtered.map((entry) => (
+              {rows.map((entry) => (
                 <tr key={entry.id} className="border-b last:border-b-0">
                   <td className="px-3 py-2">
                     <div className="font-medium">{entry.alertName}</div>
@@ -134,21 +120,7 @@ export function DelegationsPage() {
         </div>
       )}
 
-      {data && data.total > data.pageSize && (
-        <div className="mt-4 flex items-center justify-between text-sm text-muted-foreground">
-          <span>
-            Page {page} of {totalPages}
-          </span>
-          <div className="flex gap-2">
-            <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
-              Previous
-            </Button>
-            <Button variant="outline" size="sm" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>
-              Next
-            </Button>
-          </div>
-        </div>
-      )}
+      <Pager list={data} page={page} onPageChange={setPage} />
     </div>
   )
 }

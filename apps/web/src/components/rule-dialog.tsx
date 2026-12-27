@@ -1,4 +1,4 @@
-import type { LabelMap } from "@hermano/shared"
+import type { DelegationRule, LabelMap, RuleInput } from "@hermano/shared"
 import { useState, type FormEvent } from "react"
 import { MatcherBuilder } from "@/components/matcher-builder"
 import { Button } from "@/components/ui/button"
@@ -19,8 +19,8 @@ interface RuleDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   /** Present when editing an existing rule; absent for create (optionally pre-filled via initial). */
-  rule?: { id: number; name: string; matchers: LabelMap; enabled: boolean; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }
-  initial?: { name?: string; matchers?: LabelMap }
+  rule?: DelegationRule
+  initial?: Partial<Pick<RuleInput, "name" | "matchers">>
 }
 
 /**
@@ -60,8 +60,7 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
     e.preventDefault()
     setError(null)
 
-    const trimmedName = name.trim()
-    if (!trimmedName) {
+    if (!name.trim()) {
       setError("Name is required.")
       return
     }
@@ -81,10 +80,8 @@ export function RuleDialog({ open, onOpenChange, rule, initial }: RuleDialogProp
       return
     }
 
-    const promise = isEdit
-      ? updateRule.mutateAsync({ id: rule.id, patch: { name: trimmedName, matchers, enabled, profile: profile || null, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts, ...limits },
-        })
-      : createRule.mutateAsync({ name: trimmedName, matchers, enabled, profile: profile || null, messageTemplate: messageTemplate.trim() ? messageTemplate : null, yolo, ...timeouts, ...limits })
+    const input: RuleInput = { name, matchers, enabled, profile: profile || null, messageTemplate, yolo, ...timeouts, ...limits }
+    const promise = isEdit ? updateRule.mutateAsync({ id: rule.id, patch: input }) : createRule.mutateAsync(input)
 
     promise
       .then(() => onOpenChange(false))

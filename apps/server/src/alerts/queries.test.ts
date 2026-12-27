@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createTestDb } from "../db/test-helpers.js";
+import { loadConfig } from "../config.js";
 import { processWebhook } from "../ingest/ingest.js";
 import type { WebhookPayload } from "../ingest/payload.js";
 import { getAlertDetail, listResolvedAlerts } from "./queries.js";
@@ -38,12 +39,14 @@ function resolvedPayload(fingerprint: string, alertname: string): WebhookPayload
   };
 }
 
+const config = loadConfig({ HERMANO_DATABASE_PATH: "/data/hermano.sqlite3" });
+
 describe("episode grouping", () => {
   it("gives a never-recurred alert an episodeCount of 1 and no related episodes", () => {
     const db = createTestDb();
 
-    processWebhook(db, firingPayload("fp1", "TestAlert"));
-    processWebhook(db, resolvedPayload("fp1", "TestAlert"));
+    processWebhook(db, config, firingPayload("fp1", "TestAlert"));
+    processWebhook(db, config, resolvedPayload("fp1", "TestAlert"));
 
     const { data } = listResolvedAlerts(db, 1);
     expect(data).toHaveLength(1);
@@ -57,11 +60,11 @@ describe("episode grouping", () => {
     const db = createTestDb();
 
     // Fires, resolves, fires again, resolves again, fires a third time (still active).
-    processWebhook(db, firingPayload("fp1", "OOMKilled"));
-    processWebhook(db, resolvedPayload("fp1", "OOMKilled"));
-    processWebhook(db, firingPayload("fp1", "OOMKilled"));
-    processWebhook(db, resolvedPayload("fp1", "OOMKilled"));
-    processWebhook(db, firingPayload("fp1", "OOMKilled"));
+    processWebhook(db, config, firingPayload("fp1", "OOMKilled"));
+    processWebhook(db, config, resolvedPayload("fp1", "OOMKilled"));
+    processWebhook(db, config, firingPayload("fp1", "OOMKilled"));
+    processWebhook(db, config, resolvedPayload("fp1", "OOMKilled"));
+    processWebhook(db, config, firingPayload("fp1", "OOMKilled"));
 
     const { data, total } = listResolvedAlerts(db, 1);
     expect(total).toBe(2);
@@ -78,10 +81,10 @@ describe("episode grouping", () => {
   it("does not link episodes of a different fingerprint even with the same alert name", () => {
     const db = createTestDb();
 
-    processWebhook(db, firingPayload("fp1", "OOMKilled"));
-    processWebhook(db, resolvedPayload("fp1", "OOMKilled"));
-    processWebhook(db, firingPayload("fp2", "OOMKilled"));
-    processWebhook(db, resolvedPayload("fp2", "OOMKilled"));
+    processWebhook(db, config, firingPayload("fp1", "OOMKilled"));
+    processWebhook(db, config, resolvedPayload("fp1", "OOMKilled"));
+    processWebhook(db, config, firingPayload("fp2", "OOMKilled"));
+    processWebhook(db, config, resolvedPayload("fp2", "OOMKilled"));
 
     const { data } = listResolvedAlerts(db, 1);
     expect(data.every((row) => row.episodeCount === 1)).toBe(true);

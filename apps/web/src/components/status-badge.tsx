@@ -29,11 +29,10 @@ const OUTCOME_BADGE: Record<DelegationOutcome, { label: string; variant: Variant
   unreported: { label: "unreported", variant: "outline" },
 }
 
-/** Outcomes after which an operator will usually want to retry the delegation. */
-const RETRYABLE_OUTCOMES: DelegationOutcome[] = ["failed", "timed_out", "limit_exceeded", "cancelled", "dispatch_failed"]
-
-export function isRetryableOutcome(outcome: DelegationOutcome | null | undefined): boolean {
-  return outcome != null && RETRYABLE_OUTCOMES.includes(outcome)
+/** The outcome's name as on its badge, but starting with a capital, for filters and tiles. */
+export function outcomeLabel(outcome: DelegationOutcome): string {
+  const { label } = OUTCOME_BADGE[outcome]
+  return label.charAt(0).toUpperCase() + label.slice(1)
 }
 
 /** A finished delegation shows its outcome; one still in flight shows its state, or that it waits for its turn: to start, or to continue after an answer. */

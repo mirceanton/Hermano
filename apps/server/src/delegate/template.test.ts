@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AlertRow } from "../db/schema.js";
-import { DEFAULT_MESSAGE_TEMPLATE, effectiveMessageTemplate, renderMessageTemplate, templateVariables } from "./template.js";
+import { DEFAULT_MESSAGE_TEMPLATE, renderMessageTemplate, templateVariables } from "./template.js";
 
 const alert = {
   id: 7,
@@ -51,15 +51,5 @@ describe("renderMessageTemplate", () => {
     expect(out).toContain("Times fired: 3");
     expect(out).toContain("Labels: job=api, namespace=prod");
     expect(out).toContain("Dashboard: https://hermano.example.com/alerts/7");
-  });
-});
-
-describe("effectiveMessageTemplate", () => {
-  it("prefers the rule override, then the default, then the built-in", () => {
-    expect(effectiveMessageTemplate("rule", "default")).toBe("rule");
-    expect(effectiveMessageTemplate(null, "default")).toBe("default");
-    expect(effectiveMessageTemplate("  ", "default")).toBe("default");
-    expect(effectiveMessageTemplate(null, null)).toBe(DEFAULT_MESSAGE_TEMPLATE);
-    expect(effectiveMessageTemplate("", "")).toBe(DEFAULT_MESSAGE_TEMPLATE);
   });
 });

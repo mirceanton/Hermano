@@ -1,5 +1,5 @@
-import { desc, eq, ne, sql } from "drizzle-orm";
-import { labelMapsEqual, type LabelMap, type RuleSnapshot } from "@hermano/shared";
+import { desc, eq, sql } from "drizzle-orm";
+import type { RuleCreateInput, RuleInput, RuleSnapshot, RuleUpdateInput } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
 import { delegationRules, delegations, type DelegationRuleRow } from "../db/schema.js";
 import { defaultProfileName, type ProfilesConfig } from "../profiles/config.js";
@@ -12,10 +12,8 @@ export function getRule(db: DbClient, id: number): DelegationRuleRow | null {
   return db.select().from(delegationRules).where(eq(delegationRules.id, id)).get() ?? null;
 }
 
-export function createRule(
-  db: DbClient,
-  input: { name: string; matchers: LabelMap; enabled: boolean; profile?: string | null; messageTemplate?: string | null; yolo?: boolean; dispatchTimeoutMs?: number | null; awaitingInputTimeoutMs?: number | null; maxTurns?: number | null; maxTokens?: number | null },
-): DelegationRuleRow {
+/** Stores a rule as it is given. Input from outside goes through `addRule`, which checks it. */
+export function createRule(db: DbClient, input: RuleCreateInput & Pick<RuleInput, "enabled">): DelegationRuleRow {
   const now = new Date();
   return db
     .insert(delegationRules)
@@ -24,11 +22,8 @@ export function createRule(
     .get();
 }
 
-export function updateRule(
-  db: DbClient,
-  id: number,
-  input: Partial<{ name: string; matchers: LabelMap; enabled: boolean; profile: string | null; messageTemplate: string | null; yolo: boolean; dispatchTimeoutMs: number | null; awaitingInputTimeoutMs: number | null; maxTurns: number | null; maxTokens: number | null }>,
-): DelegationRuleRow | null {
+/** Stores a change as it is given. Input from outside goes through `editRule`, which checks it. */
+export function updateRule(db: DbClient, id: number, input: RuleUpdateInput): DelegationRuleRow | null {
   const rows = db
     .update(delegationRules)
     .set({ ...input, updatedAt: new Date() })
@@ -58,19 +53,6 @@ export function ruleRunSettings(rule: DelegationRuleRow): Pick<RuleSnapshot, "di
     ...(rule.maxTokens != null && { maxTokens: rule.maxTokens }),
     ...(rule.messageTemplate != null && { messageTemplate: rule.messageTemplate }),
   };
-}
-
-/**
- * Reports whether any existing rule (other than excludeId, used when
- * editing a rule against itself) already has exactly matchers as its
- * matcher set, regardless of name or enabled state.
- */
-export function ruleMatchersExist(db: DbClient, matchers: LabelMap, excludeId?: number): boolean {
-  const rows =
-    excludeId == null
-      ? db.select().from(delegationRules).all()
-      : db.select().from(delegationRules).where(ne(delegationRules.id, excludeId)).all();
-  return rows.some((rule) => labelMapsEqual(rule.matchers, matchers));
 }
 
 /**

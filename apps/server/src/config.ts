@@ -10,9 +10,10 @@ const envSchema = z.object({
   // YAML file defining LLM connections, MCP servers and profiles, read once
   // at startup. Unset, none are defined.
   HERMANO_CONFIG_FILE: z.string().min(1).optional(),
-  HERMANO_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().default(30 * 60_000),
+  // The defaults of what is also on the Settings page are in settings/effective.ts.
+  HERMANO_DISPATCH_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
   // How long a delegation may wait for a human reply before its run is given up.
-  HERMANO_AWAITING_INPUT_TIMEOUT_MS: z.coerce.number().int().positive().default(24 * 60 * 60_000),
+  HERMANO_AWAITING_INPUT_TIMEOUT_MS: z.coerce.number().int().positive().optional(),
   // When a run of the agent is stopped as limit_exceeded: after this
   // many model responses, or input and output tokens over all of them.
   HERMANO_MAX_TURNS: z.coerce.number().int().positive().default(50),
@@ -76,11 +77,6 @@ export interface OidcConfig {
   groupsClaim: string;
 }
 
-export interface DispatchConfig {
-  dispatchTimeoutMs: number;
-  awaitingInputTimeoutMs: number;
-}
-
 /** Limits of the agent's runs. */
 export interface RunLimits {
   /** Model responses. */
@@ -97,12 +93,6 @@ export interface ParallelRunLimits {
   perRule: number;
 }
 
-export interface PushoverConfig {
-  apiToken: string | undefined;
-  userKey: string | undefined;
-  notifyOnCompleted: boolean;
-}
-
 export interface AlertmanagerConfig {
   /** Alertmanager's API root, e.g. "http://alertmanager.monitoring.svc.cluster.local:9093" — no trailing slash or path. Empty string (the default) disables the reconciliation job entirely, the "unset" convention used by the other optional integrations. */
   baseUrl: string;
@@ -110,22 +100,27 @@ export interface AlertmanagerConfig {
   reconcileIntervalMs: number;
 }
 
+/** OIDC as set by its variables. */
+export interface OidcFromEnv extends Omit<OidcConfig, "redirectUrl"> {
+  /** null when it is to be derived from the public URL, which may be set on the Settings page. */
+  redirectUrl: string | null;
+}
+
 /**
- * Which settings-page fields are locked to their env var value. A field is
- * locked purely based on whether its own env var is *present*, independent
- * of the app's current effective config — this is what the Settings page
- * uses to grey a field out, and what the settings PATCH route uses to
- * reject edits to it. OIDC is a single flag (not per-field) because
- * loadConfig already requires its three env vars all-or-nothing.
+ * What the environment variables say about the settings that the Settings page
+ * or the database can provide as well; undefined where a variable is unset.
+ * Only for settings/effective.ts, which works out what applies: everything
+ * else asks settingsInForce(), or loginSettings() at startup.
  */
-export interface EnvLocks {
-  dispatchTimeoutMs: boolean;
-  awaitingInputTimeoutMs: boolean;
-  oidc: boolean;
-  pushoverApiToken: boolean;
-  pushoverUserKey: boolean;
-  pushoverNotifyOnCompleted: boolean;
-  publicUrl: boolean;
+export interface SettingsFromEnv {
+  publicUrl: string | undefined;
+  dispatchTimeoutMs: number | undefined;
+  awaitingInputTimeoutMs: number | undefined;
+  pushoverApiToken: string | undefined;
+  pushoverUserKey: string | undefined;
+  pushoverNotifyOnCompleted: boolean | undefined;
+  oidc: OidcFromEnv | undefined;
+  sessionSecret: string | undefined;
 }
 
 export type Config = {
@@ -134,23 +129,17 @@ export type Config = {
   webhookSharedSecret: string | null;
   /** The parsed HERMANO_CONFIG_FILE; null when unset. */
   profiles: ProfilesConfig | null;
-  dispatch: DispatchConfig;
   /** The default limits; a rule can override them. */
   limits: RunLimits;
   parallelRuns: ParallelRunLimits;
-  pushover: PushoverConfig;
   alertmanager: AlertmanagerConfig;
   logLevel: "fatal" | "error" | "warn" | "info" | "debug" | "trace";
+  /** http://127.0.0.1:<port>, the default of the public URL. For links, take the public URL from settingsInForce(). */
   webBaseUrl: string;
-  /** The externally-reachable origin used to build dashboard links (see HERMANO_PUBLIC_URL). Falls back to webBaseUrl when unset. */
-  publicUrl: string;
   staticWebDir: string | null;
   /** Origins of other pages that may show Hermano in a frame. */
   frameAncestors: string[];
-  /** null means single-user mode: no auth middleware is mounted at all. */
-  oidc: OidcConfig | null;
-  sessionSecret: string | null;
-  envLocks: EnvLocks;
+  settingsFromEnv: SettingsFromEnv;
 };
 
 /** Variables of Hermes, A2A agents and the public MCP endpoint, which are gone. A name ending in "_" stands for all that start with it. */
@@ -185,7 +174,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
 
   const parsed = result.data;
   const webBaseUrl = `http://127.0.0.1:${parsed.HERMANO_PORT}`;
-  const publicUrl = parsed.HERMANO_PUBLIC_URL ?? webBaseUrl;
 
   const oidcFieldsSet = [parsed.OIDC_ISSUER_URL, parsed.OIDC_CLIENT_ID, parsed.OIDC_CLIENT_SECRET];
   const anyOidcFieldSet = oidcFieldsSet.some((v) => v != null);
@@ -204,26 +192,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     );
   }
 
-  const oidc: OidcConfig | null = allOidcFieldsSet
+  const oidc: OidcFromEnv | undefined = allOidcFieldsSet
     ? {
         issuerUrl: parsed.OIDC_ISSUER_URL!,
         clientId: parsed.OIDC_CLIENT_ID!,
         clientSecret: parsed.OIDC_CLIENT_SECRET!,
-        redirectUrl: parsed.OIDC_REDIRECT_URL ?? `${publicUrl}/auth/callback`,
+        redirectUrl: parsed.OIDC_REDIRECT_URL ?? null,
         requiredGroup: parsed.OIDC_REQUIRED_GROUP ?? null,
         groupsClaim: parsed.OIDC_GROUPS_CLAIM,
       }
-    : null;
+    : undefined;
+  const notifyOnCompleted = parsed.HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED;
 
   return {
     databasePath: parsed.HERMANO_DATABASE_PATH,
     port: parsed.HERMANO_PORT,
     webhookSharedSecret: parsed.HERMANO_WEBHOOK_SHARED_SECRET ?? null,
     profiles: parsed.HERMANO_CONFIG_FILE ? loadProfilesConfig(parsed.HERMANO_CONFIG_FILE, env) : null,
-    dispatch: {
-      dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,
-      awaitingInputTimeoutMs: parsed.HERMANO_AWAITING_INPUT_TIMEOUT_MS,
-    },
     limits: {
       maxTurns: parsed.HERMANO_MAX_TURNS,
       maxTokens: parsed.HERMANO_MAX_TOKENS,
@@ -232,30 +217,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       global: parsed.HERMANO_GLOBAL_MAX_PARALLEL_RUNS,
       perRule: parsed.HERMANO_PER_RULE_MAX_PARALLEL_RUNS,
     },
-    pushover: {
-      apiToken: parsed.HERMANO_PUSHOVER_API_TOKEN,
-      userKey: parsed.HERMANO_PUSHOVER_USER_KEY,
-      notifyOnCompleted: parsed.HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED === "true",
-    },
     alertmanager: {
       baseUrl: parsed.HERMANO_ALERTMANAGER_URL ?? "",
       reconcileIntervalMs: parsed.HERMANO_ALERTMANAGER_RECONCILE_INTERVAL_MS,
     },
     logLevel: parsed.LOG_LEVEL,
     webBaseUrl,
-    publicUrl,
     staticWebDir: parsed.STATIC_WEB_DIR ?? null,
     frameAncestors: parsed.HERMANO_FRAME_ANCESTORS,
-    oidc,
-    sessionSecret: parsed.SESSION_SECRET ?? null,
-    envLocks: {
-      dispatchTimeoutMs: env.HERMANO_DISPATCH_TIMEOUT_MS != null,
-      awaitingInputTimeoutMs: env.HERMANO_AWAITING_INPUT_TIMEOUT_MS != null,
-      oidc: allOidcFieldsSet,
-      pushoverApiToken: env.HERMANO_PUSHOVER_API_TOKEN != null,
-      pushoverUserKey: env.HERMANO_PUSHOVER_USER_KEY != null,
-      pushoverNotifyOnCompleted: env.HERMANO_PUSHOVER_NOTIFY_ON_COMPLETED != null,
-      publicUrl: env.HERMANO_PUBLIC_URL != null,
+    settingsFromEnv: {
+      publicUrl: parsed.HERMANO_PUBLIC_URL,
+      dispatchTimeoutMs: parsed.HERMANO_DISPATCH_TIMEOUT_MS,
+      awaitingInputTimeoutMs: parsed.HERMANO_AWAITING_INPUT_TIMEOUT_MS,
+      pushoverApiToken: parsed.HERMANO_PUSHOVER_API_TOKEN,
+      pushoverUserKey: parsed.HERMANO_PUSHOVER_USER_KEY,
+      pushoverNotifyOnCompleted: notifyOnCompleted === undefined ? undefined : notifyOnCompleted === "true",
+      oidc,
+      sessionSecret: parsed.SESSION_SECRET,
     },
   };
 }

@@ -2,7 +2,7 @@ import type { ParallelRunLimit } from "@hermano/shared";
 import type { ParallelRunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { DelegationRow } from "../db/schema.js";
-import { markQueued, markSlotAcquired } from "./queries.js";
+import { recordQueued, recordSlotAcquired } from "./lifecycle.js";
 
 /**
  * Limits how many runs of the agent are active at once: in total, and of the same rule.
@@ -85,11 +85,11 @@ export async function acquireSlot(db: DbClient, delegation: DelegationRow, limit
   const ruleId = ruleIdOf(delegation);
 
   if (!slots.shortage(ruleId)) {
-    markSlotAcquired(db, delegation.id);
+    recordSlotAcquired(db, delegation.id);
     return slots.activate({ ruleId });
   }
 
-  markQueued(db, delegation.id);
+  recordQueued(db, delegation.id);
   console.info(`delegate: delegation ${delegation.id} waits for a slot`);
   return new Promise((resolve, reject) => {
     const onAbort = () => {
@@ -103,7 +103,7 @@ export async function acquireSlot(db: DbClient, delegation: DelegationRow, limit
         signal.removeEventListener("abort", onAbort);
         const release = slots.activate(run);
         try {
-          markSlotAcquired(db, delegation.id);
+          recordSlotAcquired(db, delegation.id);
           resolve(release);
         } catch (err) {
           reject(err);
@@ -118,6 +118,6 @@ export async function acquireSlot(db: DbClient, delegation: DelegationRow, limit
 
 /** Which limit keeps a delegation waiting for a slot; null if it isn't waiting, or only for as long as it takes to get a free one. */
 export function slotShortage(db: DbClient, delegation: DelegationRow): ParallelRunLimit | null {
-  if (!delegation.queuedSince || (delegation.state !== "pending" && delegation.state !== "running")) return null;
+  if (!delegation.queuedSince || delegation.state === "finished") return null;
   return slotsByDatabase.get(db)?.shortage(ruleIdOf(delegation)) ?? null;
 }

@@ -2,27 +2,24 @@ import type { RunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AgentRunToolCallRow } from "../db/schema.js";
 import { getDelegation, yoloAuthor, type OutcomeReport } from "../delegate/queries.js";
-import { sleep } from "../lib/backoff.js";
 import { McpServerError } from "../mcp/client.js";
 import { inputQuestion } from "./approval.js";
-import { ASK_TOOL, parseQuestions } from "./ask.js";
+import { accessTo, findBuiltin, offeredTools } from "./builtins.js";
 import { toMessages, underestimate } from "./context.js";
-import { LlmError, parseArguments, type LlmClient, type LlmTurn } from "./llm.js";
+import { LlmError, type LlmClient, type LlmTurn } from "./llm.js";
 import { reachedLimits } from "./limits.js";
-import { INTERRUPTED_WAIT_RESULT, LIMIT_RESULT, REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
-import { parseReport, REPORT_TOOL, REPORT_TOOL_NAME } from "./report.js";
-import { isQuestion, isValidQuestion } from "./requests.js";
+import { LIMIT_RESULT, REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
+import { isValidQuestion } from "./requests.js";
 import { loadRun, markCallStarted, requestInput, saveCallResult, saveDecisions, saveReport, saveServerStatus, saveTurn, saveUserMessage, type RunState } from "./store.js";
 import { requestTurn } from "./retry.js";
 import type { RunTools } from "./tools.js";
-import { parseWait, WAIT_TOOL, WAIT_TOOL_NAME, waitResult } from "./wait.js";
 
 /**
  * Why the loop stopped by itself. A reported outcome has already been stored
  * with the delegation. A run awaiting input continues, by running the loop
  * again, once a person has answered: `question` is what they were asked.
  */
-export type RunEnd = { type: "reported"; report: OutcomeReport } | { type: "unreported" | "limit_exceeded" | "failed"; summary: string } | { type: "awaiting_input"; question: string };
+export type RunEnd = { type: "reported" } | { type: "unreported" | "limit_exceeded" | "failed"; summary: string } | { type: "awaiting_input"; question: string };
 
 /** Another process, which should have been stopped first, is running the same delegation. It is that one's to finish. */
 export class RunTakenOverError extends Error {}
@@ -60,11 +57,11 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
     // Any call started below gets a result before the next round, so this one was in progress when Hermano stopped. It may have taken effect: it must never be made again.
     const interrupted = calls.find((call) => call.state === "started");
     if (interrupted) {
-      saveCallResult(db, delegationId, interrupted, interrupted.name === WAIT_TOOL_NAME ? INTERRUPTED_WAIT_RESULT : UNKNOWN_RESULT);
+      saveCallResult(db, delegationId, interrupted, findBuiltin(interrupted.name)?.interruptedResult ?? UNKNOWN_RESULT);
       continue;
     }
 
-    if (limit && !willReport(calls)) {
+    if (limit && !willReport(ctx, calls)) {
       // The model won't see any result, so nothing is run and nobody is asked.
       const call = calls.find((candidate) => candidate.state !== "done");
       if (!call) {
@@ -72,7 +69,7 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
         return { type: "limit_exceeded", summary: `the run was stopped because it reached the limit of ${limit}${words ? `\n\nThe agent's last message: ${words}` : ""}` };
       }
       // Of a report, the result says why it isn't accepted.
-      if (call.name === REPORT_TOOL_NAME) await executeCall(ctx, call, calls);
+      if (findBuiltin(call.name)?.endsRun) await executeCall(ctx, call, calls);
       else saveCallResult(db, delegationId, call, LIMIT_RESULT);
       continue;
     }
@@ -81,12 +78,11 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
       const open = callsToFinish(last.calls);
       // Comes first, as it decides what is done with them. Nobody should be asked about a call that can't be made either.
       await tools.reach(open.map((candidate) => candidate.name));
-      const toAsk = open.filter((candidate) => mustAsk(ctx, candidate));
-      // A wait is usually for what the calls before it set off, so it doesn't overtake those that a person has to decide on.
-      const call = open.find((candidate) => !toAsk.includes(candidate) && !(candidate.name === WAIT_TOOL_NAME && toAsk.some(({ id }) => id < candidate.id)));
+      const toAsk = open.filter((candidate) => mustAsk(ctx, candidate, last.calls));
+      const call = open.find((candidate) => !toAsk.includes(candidate) && !(findBuiltin(candidate.name)?.passesTime && toAsk.some(({ id }) => id < candidate.id)));
       if (call) {
         const report = await executeCall(ctx, call, last.calls);
-        if (report) return { type: "reported", report };
+        if (report) return { type: "reported" };
         continue;
       }
       if (toAsk.length > 0) {
@@ -103,7 +99,7 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
     await tools.refresh();
     if (saveServerStatus(db, delegationId, tools.status())) continue;
 
-    const offered = [REPORT_TOOL, ASK_TOOL, WAIT_TOOL, ...tools.definitions()];
+    const offered = offeredTools(tools);
     let request = toMessages(run, offered);
     let turn: LlmTurn | undefined;
     let underestimatedTokens: number | null = null;
@@ -127,31 +123,25 @@ export async function runLoop(ctx: RunContext): Promise<RunEnd> {
   }
 }
 
-/** The calls of a turn to finish next. Those from a report on have to wait for the ones before it, since a report ends the run, unless it will be refused (see executeCall). */
+/** The calls of a turn to finish next. Those from a report on have to wait for the ones before it, since a report ends the run, unless it will be refused because of a question. */
 function callsToFinish(calls: AgentRunToolCallRow[]): AgentRunToolCallRow[] {
   const open = calls.filter((call) => call.state !== "done");
   if (calls.some(isValidQuestion)) return open;
-  const reportIndex = open.findIndex((call) => call.name === REPORT_TOOL_NAME);
+  const reportIndex = open.findIndex((call) => findBuiltin(call.name)?.endsRun);
   return reportIndex === -1 ? open : open.slice(0, Math.max(reportIndex, 1));
 }
 
-/** Whether finishing a turn's calls ends the run with a report: one that is still to be made and will be accepted (see executeCall). */
-function willReport(calls: AgentRunToolCallRow[]): boolean {
-  if (calls.some(isValidQuestion)) return false;
-  return calls.some((call) => {
-    const args = call.name === REPORT_TOOL_NAME && call.state !== "done" && parseArguments(call.arguments);
-    return !!args && "report" in parseReport(args);
-  });
+/** Whether finishing a turn's calls ends the run with a report: one that is still to be made and will be accepted. */
+function willReport({ tools }: RunContext, calls: AgentRunToolCallRow[]): boolean {
+  return calls.some((call) => call.state !== "done" && "report" in accessTo(tools, call, calls));
 }
 
 /** Whether a person has to approve a call first or, if it is a question, answer it. Not one that would fail anyway: nobody should be asked about it. */
-function mustAsk({ db, delegationId, tools }: RunContext, call: AgentRunToolCallRow): boolean {
-  const args = parseArguments(call.arguments);
+function mustAsk({ db, delegationId, tools }: RunContext, call: AgentRunToolCallRow, turn: AgentRunToolCallRow[]): boolean {
+  const access = accessTo(tools, call, turn);
   // Yolo mode has no say in this: it only approves.
-  if (isQuestion(call)) return isValidQuestion(call);
-  if (call.name === REPORT_TOOL_NAME || call.name === WAIT_TOOL_NAME || call.decision || call.argumentsRedacted || !args) return false;
-  const access = tools.access(call.name, args);
-  return "needsApproval" in access && access.needsApproval && !yoloAuthor(getDelegation(db, delegationId));
+  if ("questions" in access) return true;
+  return "needsApproval" in access && access.needsApproval && !call.decision && !yoloAuthor(getDelegation(db, delegationId));
 }
 
 /** Executes a tool call of a turn and stores its result; an error is a result too, for the model to react to. Returns the report if the call ended the run. */
@@ -162,38 +152,13 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
   };
 
   if (call.decision === "rejected") return fail(`a person rejected this call; it was not made.${call.decisionReason ? ` Reason: ${call.decisionReason}` : ""}`);
-  if (isQuestion(call)) {
-    // A valid question gets its result from a person instead (see saveAnswers).
-    const args = parseArguments(call.arguments);
-    const parsed = args ? parseQuestions(args) : { error: "the arguments are not a valid JSON object" };
-    if ("error" in parsed) return fail(parsed.error);
-    throw new Error("a question can only be answered by a person");
-  }
-  if (call.name === WAIT_TOOL_NAME) {
-    const args = parseArguments(call.arguments);
-    const parsed = args ? parseWait(args) : { error: "the arguments are not a valid JSON object" };
-    if ("error" in parsed) return fail(parsed.error);
-    if (turn.some((other) => other.name === WAIT_TOOL_NAME && other.startedAt)) return fail("you already waited in this turn, so this wait was skipped; check the current state, then wait again if you need to");
-    if (!markCallStarted(db, call.id)) throw new RunTakenOverError("another process is already waiting");
-    await sleep(parsed.seconds * 1000, signal);
-    saveCallResult(db, delegationId, call, waitResult(parsed.seconds));
-    return null;
-  }
   // The current policy applies, even to a call approved earlier.
-  const args = parseArguments(call.arguments);
-  const access = call.name === REPORT_TOOL_NAME ? null : tools.access(call.name, args);
-  if (access && "refused" in access) return fail(access.refused);
-  // Only a report may go ahead without the secret it contained: nothing acts on it.
-  if (access && call.argumentsRedacted) return fail("the arguments contained one of Hermano's own credentials, which must not be passed to tools; the tool was not called");
-
-  if (!access) {
-    if (!args) return fail("the arguments are not a valid JSON object");
-    // The report was written without knowing the answer, which the model would never get to see.
-    if (turn.some(isValidQuestion)) return fail("the outcome was not recorded: you asked a question in the same turn; read the answer first, then report");
-    const parsed = parseReport(args);
-    if ("error" in parsed) return fail(parsed.error);
-    if (!saveReport(db, delegationId, call, parsed.report)) throw new Error("the delegation ended before its report was recorded");
-    return parsed.report;
+  const access = accessTo(tools, call, turn);
+  if ("refused" in access) return fail(access.refused);
+  if ("questions" in access) throw new Error("a question can only be answered by a person");
+  if ("report" in access) {
+    if (!saveReport(db, delegationId, call, access.report)) throw new Error("the delegation ended before its report was recorded");
+    return access.report;
   }
 
   if (access.needsApproval && call.decision !== "approved") {

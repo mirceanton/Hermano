@@ -1,12 +1,113 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { describe, expect, it } from "vitest";
-import type { ConversationPart, DelegationConversation } from "@hermano/shared";
+import type { ConversationPart, DelegationConversation, DelegationLogEntry, DelegationOutcome, DelegationState, Paginated } from "@hermano/shared";
 import { ensureLocalOwner } from "../../auth/session.js";
 import { alerts, delegations } from "../../db/schema.js";
 import { createTestDb } from "../../db/test-helpers.js";
 import { report, setup, startLlm, startMcp, text, tool } from "../../delegate/builtin.test-helpers.js";
 import { appendConversationEntries } from "../../delegate/conversation.js";
 import { registerDelegationRoutes } from "./delegations.js";
+
+describe("GET /api/delegations", () => {
+  /** The routes over a log that `add` puts one more delegation into, each newer than those before it. */
+  function setupLog() {
+    const db = createTestDb();
+    const app = Fastify();
+    registerDelegationRoutes(app, db);
+    let minute = 0;
+    const add = (alertName: string, ruleName: string, state: DelegationState, outcome: DelegationOutcome | null = null) => {
+      const now = new Date(Date.UTC(2026, 0, 1, 0, minute++));
+      const alert = db
+        .insert(alerts)
+        .values({ fingerprint: `fp${minute}`, alertName, labels: { hidden: "label" }, startsAt: now, createdAt: now, updatedAt: now })
+        .returning()
+        .get();
+      return db
+        .insert(delegations)
+        .values({ alertId: alert.id, ruleSnapshot: { name: ruleName, profile: "sre" }, state, outcome, delegatedAt: now, createdAt: now })
+        .returning()
+        .get().id;
+    };
+    const list = async (query: Record<string, string> = {}) => {
+      const response = await app.inject({ url: "/api/delegations", query });
+      expect(response.statusCode).toBe(200);
+      const body = response.json<Paginated<DelegationLogEntry>>();
+      return { ...body, ids: body.data.map((entry) => entry.id) };
+    };
+    return { add, list };
+  }
+
+  it("lists everything, newest first, 25 to a page, without a filter", async () => {
+    const { add, list } = setupLog();
+    const ids = Array.from({ length: 27 }, (_, i) => add("Disk", "disks", i % 2 ? "running" : "finished", i % 2 ? null : "resolved")).reverse();
+
+    expect(await list()).toMatchObject({ ids: ids.slice(0, 25), total: 27, page: 1, pageSize: 25 });
+    expect(await list({ page: "2" })).toMatchObject({ ids: ids.slice(25), total: 27, page: 2 });
+  });
+
+  it("finds a delegation awaiting input that is older than a page of others", async () => {
+    const { add, list } = setupLog();
+    const waiting = add("Disk", "disks", "awaiting_input");
+    for (let i = 0; i < 25; i++) add("Disk", "disks", "finished", "resolved");
+
+    expect(await list({ status: "awaiting_input" })).toMatchObject({ ids: [waiting], total: 1, page: 1 });
+  });
+
+  it("filters by an outcome, and pages through the matches only", async () => {
+    const { add, list } = setupLog();
+    const failed: number[] = [];
+    for (let i = 0; i < 30; i++) {
+      failed.unshift(add("Disk", "disks", "finished", "failed"));
+      add("Disk", "disks", "finished", "resolved");
+    }
+
+    expect(await list({ status: "failed" })).toMatchObject({ ids: failed.slice(0, 25), total: 30 });
+    expect(await list({ status: "failed", page: "2" })).toMatchObject({ ids: failed.slice(25), total: 30, page: 2 });
+  });
+
+  it("ignores a status that doesn't exist and a blank search, like a page that isn't a number", async () => {
+    const { add, list } = setupLog();
+    const id = add("Disk", "disks", "running");
+    expect(await list({ status: "nope", search: "  ", page: "x" })).toMatchObject({ ids: [id], total: 1, page: 1 });
+  });
+
+  it("searches the alert's name and the name of the rule, whatever the case, and nothing else", async () => {
+    const { add, list } = setupLog();
+    const byAlert = add("DiskFull", "storage", "running");
+    const byRule = add("HighLoad", "Überlast on disks", "running");
+    for (let i = 0; i < 25; i++) add("Other", "manual", "running");
+
+    expect(await list({ search: " DISK " })).toMatchObject({ ids: [byRule, byAlert], total: 2 });
+    expect((await list({ search: "überLAST" })).ids).toEqual([byRule]);
+    expect((await list({ search: "ÜBERLAST" })).ids).toEqual([byRule]);
+    expect((await list({ search: "full storage" })).ids).toEqual([byAlert]);
+    expect((await list({ search: "manual" })).total).toBe(25);
+    for (const search of ["sre", "hidden", "fp1"]) expect(await list({ search })).toMatchObject({ ids: [], total: 0 });
+  });
+
+  it("takes wildcards and quotes in the search literally", async () => {
+    const { add, list } = setupLog();
+    const percent = add("Disk 90% full", "a", "running");
+    const underscore = add("disk_full", "b", "running");
+    const quoted = add("Disk", 'the "big" one\\two', "running");
+    add("DiskFull", "c", "running");
+
+    expect((await list({ search: "%" })).ids).toEqual([percent]);
+    expect((await list({ search: "k_f" })).ids).toEqual([underscore]);
+    expect((await list({ search: '"big"' })).ids).toEqual([quoted]);
+    expect((await list({ search: "\\" })).ids).toEqual([quoted]);
+    expect((await list({ search: "'" })).ids).toEqual([]);
+  });
+
+  it("combines the status with the search", async () => {
+    const { add, list } = setupLog();
+    const match = add("Disk", "a", "awaiting_input");
+    add("Load", "a", "awaiting_input");
+    for (let i = 0; i < 25; i++) add("Disk", "a", "running");
+
+    expect(await list({ status: "awaiting_input", search: "disk" })).toMatchObject({ ids: [match], total: 1 });
+  });
+});
 
 describe("GET /api/delegations/:id/conversation", () => {
   it("returns the delegation with its stored conversation, or 404", async () => {

@@ -1,8 +1,7 @@
 import type { ChatCompletionFunctionTool } from "openai/resources/chat/completions";
 import { z } from "zod";
-import type { OutcomeReport } from "../delegate/queries.js";
-
-export const REPORT_TOOL_NAME = "report_outcome";
+import type { BuiltinTool } from "./builtins.js";
+import { isValidQuestion } from "./requests.js";
 
 const reportSchema = z.object({
   outcome: z
@@ -16,20 +15,25 @@ const reportSchema = z.object({
   follow_up: z.string().optional().describe("Anything a human should still follow up on."),
 });
 
-/** The built-in tool a model ends its run with. */
 export const REPORT_TOOL: ChatCompletionFunctionTool = {
   type: "function",
   function: {
-    name: REPORT_TOOL_NAME,
+    name: "report_outcome",
     description: "Report the outcome of the alert and end the run. Call it once, when you are done or have decided you cannot finish.",
     parameters: z.toJSONSchema(reportSchema, { target: "draft-7" }),
   },
 };
 
-/** Checks the arguments of a report_outcome call; an error is worded for the model to correct. */
-export function parseReport(args: Record<string, unknown>): { report: OutcomeReport } | { error: string } {
-  const parsed = reportSchema.safeParse(args);
-  if (!parsed.success) return { error: `the report was not accepted:\n${z.prettifyError(parsed.error)}` };
-  const { outcome, summary, root_cause, actions_taken, follow_up } = parsed.data;
-  return { report: { outcome, summary, rootCause: root_cause, actionsTaken: actions_taken, followUp: follow_up } };
-}
+/** The built-in tool a model ends its run with. A report that isn't accepted is returned to the model, and the run goes on. */
+export const reportOutcome: BuiltinTool = {
+  definition: REPORT_TOOL,
+  endsRun: true,
+  access(args, turn) {
+    // The report was written without knowing the answer, which the model would never get to see.
+    if (turn.some(isValidQuestion)) return { refused: "the outcome was not recorded: you asked a question in the same turn; read the answer first, then report" };
+    const parsed = reportSchema.safeParse(args);
+    if (!parsed.success) return { refused: `the report was not accepted:\n${z.prettifyError(parsed.error)}` };
+    const { outcome, summary, root_cause, actions_taken, follow_up } = parsed.data;
+    return { report: { outcome, summary, rootCause: root_cause, actionsTaken: actions_taken, followUp: follow_up } };
+  },
+};

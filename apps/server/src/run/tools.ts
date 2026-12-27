@@ -79,7 +79,7 @@ interface Editor {
 const hasEditTools = ({ server, tools }: Editor) => [tools.read, tools.write].every((name) => server.tools.some((tool) => tool.name === name));
 
 const NOT_ALLOWED = "this tool is not allowed by policy; it was not called";
-const INVALID_ARGUMENTS = "the arguments are not a valid JSON object";
+export const INVALID_ARGUMENTS = "the arguments are not a valid JSON object";
 
 export function describeUnreachable(servers: ServerStatus[]): string {
   return servers.flatMap(({ name, error }) => (error === null ? [] : [`MCP server "${name}" is unreachable: ${error}`])).join("; ");

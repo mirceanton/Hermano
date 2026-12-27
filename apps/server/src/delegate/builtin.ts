@@ -1,10 +1,9 @@
 import { EventEmitter, once } from "node:events";
-import type { DelegationOutcome, HitlDecision } from "@hermano/shared";
+import type { HitlDecision } from "@hermano/shared";
 import type { ParallelRunLimits, RunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import type { AlertRow, DelegationRow } from "../db/schema.js";
 import type { ProfileConfig, ProfilesConfig } from "../profiles/config.js";
-import type { OutcomeDetails } from "../pushover/notify.js";
 import { MAX_TIMER_MS } from "../lib/backoff.js";
 import { LlmClient } from "../run/llm.js";
 import { runLoop, RunTakenOverError, type RunEnd } from "../run/loop.js";
@@ -13,44 +12,15 @@ import { callsAwaitingInput, isQuestion } from "../run/requests.js";
 import { OUTAGE_NOTE_AFTER_MS } from "../run/retry.js";
 import { getUnreachableServers, saveAnswers, saveDecisions, saveServerStatus, startRun } from "../run/store.js";
 import { describeUnreachable, RunTools } from "../run/tools.js";
-import {
-  delegationDeadline,
-  DelegationNotFoundError,
-  DelegationNotRunningError,
-  delegationLimits,
-  delegationTimeouts,
-  enableYolo,
-  getDelegation,
-  markDispatchFailed,
-  NoPendingRequestError,
-  NotAwaitingInputError,
-  recordDelegationOutcome,
-  type DelegationTimeouts,
-} from "./queries.js";
+import { activeRuns, type ActiveRun } from "./active-runs.js";
+import { delegationDeadline, recordYoloEnabled, runEnded, type DelegationTimeouts, type OnOutcome, type RunEnding } from "./lifecycle.js";
+import { DelegationNotFoundError, DelegationNotRunningError, delegationLimits, getDelegation, NoPendingRequestError, NotAwaitingInputError } from "./queries.js";
 import { acquireSlot } from "./slots.js";
 
 class RunTimeoutError extends Error {}
 
 /** Why runs stop when Hermano does. They have not ended: the next start resumes them. */
 class ShutdownError extends Error {}
-
-interface ActiveRun {
-  /** Stops the run. */
-  controller: AbortController;
-  /**
-   * Emits "answered" when a person has answered something the run is waiting for (the answer itself
-   * is in the database), and "stopped" once the run does nothing anymore.
-   */
-  events: EventEmitter;
-}
-
-/** The runs in progress, including those waiting for a person or a slot, by delegation ID. */
-const activeRuns = new Map<number, ActiveRun>();
-
-/** Stops the run of a delegation that has been finished by something else (cancelled, swept). Does nothing if there is none. */
-export function stopRun(delegationId: number): void {
-  activeRuns.get(delegationId)?.controller.abort(new Error("the delegation has ended"));
-}
 
 /** The databases of apps that are shutting down, on which no run may start anymore. */
 const suspended = new WeakSet<DbClient>();
@@ -102,7 +72,7 @@ export function submitRunDecision(db: DbClient, delegationId: number, decision: 
 export function approveAllRemainingCalls(db: DbClient, delegationId: number, author: string): void {
   if (!getDelegation(db, delegationId)) throw new DelegationNotFoundError();
   db.transaction(() => {
-    if (!enableYolo(db, delegationId, author)) throw new DelegationNotRunningError();
+    if (!recordYoloEnabled(db, delegationId, author)) throw new DelegationNotRunningError();
     const calls = callsAwaitingInput(db, delegationId).filter((call) => !isQuestion(call));
     if (calls.length > 0) {
       saveDecisions(db, delegationId, calls, calls.map((call) => ({ id: String(call.id), approved: true })), author);
@@ -121,7 +91,7 @@ export interface BuiltinRunOptions {
   /** The default limits, which the delegation's own win over. */
   limits: RunLimits;
   parallelRuns: ParallelRunLimits;
-  onOutcome?: ((alert: AlertRow, outcome: DelegationOutcome, summary: string, details?: OutcomeDetails) => void) | undefined;
+  onOutcome: OnOutcome;
   /** Called when the run starts waiting for a person, with what it asks them. */
   onAwaitingInput?: ((alert: AlertRow, delegationId: number, question: string) => void) | undefined;
 }
@@ -143,25 +113,16 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
   if (suspended.has(db)) return;
   const profileName = delegation.ruleSnapshot.profile ?? null;
   const profile = config?.profiles.get(profileName ?? "");
-  const dispatchFailed = (reason: string) => {
-    if (markDispatchFailed(db, delegation.id, reason)) opts.onOutcome?.(alert, "dispatch_failed", reason);
-  };
-  if (!config || !profile) {
-    const reason = missingProfileReason(profileName);
-    return delegation.state === "pending" ? dispatchFailed(reason) : record(db, alert, delegation.id, "failed", reason, opts);
-  }
+  const ended = (ending: RunEnding) => runEnded(db, delegation.id, ending, opts.onOutcome);
+  if (!config || !profile) return ended({ type: "failed", summary: missingProfileReason(profileName) });
 
   const controller = new AbortController();
   const { signal } = controller;
   const active: ActiveRun = { controller, events: new EventEmitter() };
   activeRuns.set(delegation.id, active);
-  // While connecting, the dispatch timeout counts from here; once the run has started, from then (see delegationDeadline).
+  // While connecting, the dispatch timeout counts from here (see delegationDeadline).
   let connectingSince: number | null = null;
-  const deadline = abortAtDeadline(controller, () => {
-    const current = getDelegation(db, delegation.id) ?? delegation;
-    if (current.dispatchedAt) return delegationDeadline(current, opts.timeouts());
-    return connectingSince === null ? Infinity : connectingSince + delegationTimeouts(current, opts.timeouts()).dispatchTimeoutMs;
-  });
+  const deadline = abortAtDeadline(controller, () => delegationDeadline(getDelegation(db, delegation.id) ?? delegation, opts.timeouts(), connectingSince));
   // What is holding the run up, which explains why it ran out of time.
   let problem: string | null = null;
   const onProblem = (current: string | null) => void (problem = current);
@@ -179,22 +140,16 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
         releaseSlot();
       }
       if (end?.type !== "awaiting_input") {
-        if (end) finish(db, alert, delegation.id, end, opts);
+        if (end) ended(end);
         return;
       }
       opts.onAwaitingInput?.(alert, delegation.id, end.question);
       deadline.recheck();
     }
   } catch (err) {
-    const current = getDelegation(db, delegation.id);
-    const started = current?.dispatchedAt != null;
     if (signal.aborted) {
       // Anything but the deadline means that the delegation has already been finished, or is to be resumed by the next start.
-      if (!(signal.reason instanceof RunTimeoutError)) return;
-      const lastProblem = problem ? `. Last problem: ${problem}` : "";
-      if (!started) dispatchFailed(`gave up connecting to the MCP servers: the dispatch timeout passed${lastProblem}`);
-      else if (current.state === "awaiting_input") record(db, alert, delegation.id, "timed_out", "gave up waiting for input: no reply was given in time", opts);
-      else record(db, alert, delegation.id, "timed_out", `gave up waiting for the agent to finish${lastProblem}`, opts);
+      if (signal.reason instanceof RunTimeoutError) ended({ type: "timed_out", problem });
       return;
     }
     const reason = describe(err, config);
@@ -203,8 +158,7 @@ export async function runDelegation(db: DbClient, config: ProfilesConfig | null,
       return;
     }
     console.error(`delegate: running alert ${alert.fingerprint} with profile ${profileName} failed: ${reason}`);
-    if (started) record(db, alert, delegation.id, "failed", reason, opts);
-    else dispatchFailed(reason);
+    ended({ type: "failed", summary: reason });
   } finally {
     deadline.stop();
     if (activeRuns.get(delegation.id) === active) activeRuns.delete(delegation.id);
@@ -257,23 +211,6 @@ async function runUntilItStops(
 /** Resolves once the delegation isn't waiting for a person anymore, or rejects when its run is stopped. */
 async function untilAnswered(db: DbClient, delegationId: number, { controller: { signal }, events }: ActiveRun): Promise<void> {
   while (getDelegation(db, delegationId)?.state === "awaiting_input") await once(events, "answered", { signal });
-}
-
-function finish(db: DbClient, alert: AlertRow, delegationId: number, end: Exclude<RunEnd, { type: "awaiting_input" }>, opts: BuiltinRunOptions): void {
-  if (end.type !== "reported") {
-    record(db, alert, delegationId, end.type, end.summary, opts);
-    return;
-  }
-  const { outcome, summary, ...details } = end.report;
-  console.info(`delegate: the run for ${alert.fingerprint} ended (outcome=${outcome})`);
-  opts.onOutcome?.(alert, outcome, summary, details);
-}
-
-/** Records Hermano's own outcome for a run, unless the delegation has ended already. */
-function record(db: DbClient, alert: AlertRow, delegationId: number, outcome: DelegationOutcome, summary: string, opts: BuiltinRunOptions): void {
-  if (!recordDelegationOutcome(db, delegationId, outcome, summary)) return;
-  console.info(`delegate: the run for ${alert.fingerprint} ended (outcome=${outcome})`);
-  opts.onOutcome?.(alert, outcome, summary);
 }
 
 /** Aborts a run once its deadline has passed. The deadline is asked for again whenever the timer fires, since it can move; `recheck` must be called when it may have become earlier. */

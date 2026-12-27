@@ -4,6 +4,7 @@ import { registerCrossSiteGuard } from "../auth/cross-site.js";
 import { registerAuthGuard } from "../auth/guard.js";
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
+import { loginSettings } from "../settings/effective.js";
 import { registerAuthRoutes } from "./routes/auth.js";
 import { registerHealthRoute } from "./routes/health.js";
 import { registerAlertRoutes } from "./routes/alerts.js";
@@ -16,7 +17,7 @@ import { registerSettingsRoutes } from "./routes/settings.js";
 import { registerWebhookRoute } from "./routes/webhook.js";
 import { registerStaticSpa } from "./static.js";
 
-export function buildApp(db: DbClient, config: Config): FastifyInstance {
+export function buildApp(db: DbClient, config: Config, login = loginSettings(db, config)): FastifyInstance {
   const app = Fastify({
     logger: {
       level: config.logLevel,
@@ -24,12 +25,12 @@ export function buildApp(db: DbClient, config: Config): FastifyInstance {
     },
   });
 
-  app.register(cookie, { secret: config.sessionSecret ?? undefined });
+  app.register(cookie, { secret: login.sessionSecret });
 
   registerHealthRoute(app);
   registerCrossSiteGuard(app, db, config);
-  registerAuthGuard(app, db, config);
-  registerAuthRoutes(app, db, config);
+  registerAuthGuard(app, db, login.oidc);
+  registerAuthRoutes(app, db, login.oidc);
   registerWebhookRoute(app, db, config);
   registerOverviewRoute(app, db);
   registerAlertRoutes(app, db, config);

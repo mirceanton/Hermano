@@ -1,8 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 import type { DelegationConversation, DelegationStreamUpdate } from "@hermano/shared";
 import { report, running, setup, startLlm, startMcp, text, tool, type SetupOptions } from "./builtin.test-helpers.js";
+import { delegations } from "../db/schema.js";
 import type { FakeLlm } from "../run/fake-llm.js";
 import { shutDown } from "../shutdown.js";
+import { startSweeper } from "./delegate.js";
 
 const delta = (fields: object, finish_reason: string | null = null) => ({ choices: [{ index: 0, delta: fields, finish_reason }] });
 
@@ -83,6 +85,17 @@ describe("a delegation's event stream", () => {
     await s.decide(alertId, [{ id: request.tools[0]!.id, approved: true }]);
     await eventually(() => expect(view.conversation!.delegation.outcome).toBe("resolved"));
     expect(view.conversation!.pendingRequests).toEqual([]);
+  });
+
+  it("shows at once that the sweeper has ended the delegation", async () => {
+    const s = await listening(await startLlm({ hang: true }));
+    const view = await s.watch(await s.fire());
+    await eventually(() => expect(view.conversation?.delegation.state).toBe("running"));
+    s.db.update(delegations).set({ dispatchedAt: new Date(0) }).run();
+    running.push({ stop: startSweeper(s.db, s.config, { intervalMs: 5 }) });
+    // The regular check for changes nobody announced would only come after 5 seconds.
+    await vi.waitFor(() => expect(view.ended).toBe(true), { timeout: 2000, interval: 5 });
+    expect(view.conversation!.delegation).toMatchObject({ state: "finished", outcome: "timed_out" });
   });
 
   it("never shows a part of a secret", async () => {

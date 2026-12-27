@@ -1,14 +1,14 @@
 import { sql } from "drizzle-orm";
 import { sqliteTable, integer, text, uniqueIndex, index } from "drizzle-orm/sqlite-core";
 import type { ChatCompletionAssistantMessageParam, ChatCompletionUserMessageParam } from "openai/resources/chat/completions";
-import type {
-  ConversationEntryKind,
-  ConversationPart,
-  ConversationRole,
-  DelegationOutcome,
-  DelegationState,
-  LabelMap,
-  RuleSnapshot,
+import {
+  DELEGATION_OUTCOMES,
+  type ConversationEntryKind,
+  type ConversationPart,
+  type ConversationRole,
+  type DelegationState,
+  type LabelMap,
+  type RuleSnapshot,
 } from "@hermano/shared";
 
 /**
@@ -63,10 +63,10 @@ export const alertTriggers = sqliteTable(
 
 /**
  * A label-matcher-based auto-delegation rule. Duplicate matcher sets are
- * rejected at the application layer (see rules/queries.ts), not via a DB
+ * rejected at the application layer (see rules/save.ts), not via a DB
  * constraint — matchers is a JSON blob, so there's no natural column-level
  * uniqueness to express. `enabled` has no `.default()`: always pass it
- * explicitly from the route handler.
+ * explicitly when inserting.
  */
 export const delegationRules = sqliteTable("delegation_rules", {
   id: integer("id").primaryKey({ autoIncrement: true }),
@@ -115,20 +115,7 @@ export const delegations = sqliteTable(
       .notNull()
       .default("pending"),
     // Null until state becomes "finished".
-    outcome: text("outcome", {
-      enum: [
-        "resolved",
-        "mitigated",
-        "no_action_needed",
-        "needs_human",
-        "failed",
-        "timed_out",
-        "limit_exceeded",
-        "cancelled",
-        "dispatch_failed",
-        "unreported",
-      ],
-    }).$type<DelegationOutcome>(),
+    outcome: text("outcome", { enum: DELEGATION_OUTCOMES }),
     // The ID of the task on the remote agent that handled an old delegation. Runs of today don't have one.
     runId: text("run_id"),
     delegatedAt: integer("delegated_at", { mode: "timestamp_ms" }).notNull(),

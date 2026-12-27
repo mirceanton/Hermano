@@ -131,8 +131,8 @@ export interface AlertTrigger {
   createdAt: number;
 }
 
-export interface DelegationRule {
-  id: number;
+/** What a user decides about a delegation rule. */
+export interface RuleInput {
   name: string;
   matchers: LabelMap;
   enabled: boolean;
@@ -150,6 +150,16 @@ export interface DelegationRule {
   maxTurns: number | null;
   /** Overrides the default token limit for runs from this rule; null = use the default. */
   maxTokens: number | null;
+}
+
+/** A new rule. What is left out gets its default. */
+export type RuleCreateInput = Pick<RuleInput, "name" | "matchers"> & Partial<RuleInput>;
+
+/** A change to a rule. What is left out stays as it is. */
+export type RuleUpdateInput = Partial<RuleInput>;
+
+export interface DelegationRule extends RuleInput {
+  id: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -364,7 +374,7 @@ export interface AlertDetail extends AlertListItem {
 /** Aggregates over delegations. Outcomes are counted for finished delegations only. */
 export interface DelegationOutcomeStats {
   outcomeCounts: Record<DelegationOutcome, number>;
-  /** `resolved` + `mitigated` + `no_action_needed` as a share (0..1) of all finished delegations; null while none has finished. */
+  /** The successful ones (see OUTCOME_FACTS) as a share (0..1) of all finished delegations; null while none has finished. */
   successRate: number | null;
   /** Delegations whose agent is waiting on a human. */
   awaitingInput: number;
@@ -409,6 +419,7 @@ export interface OverviewStats extends DelegationOutcomeStats {
   activeRules: number;
   totalRules: number;
   undelegatedActive: number;
+  /** Active alerts whose latest delegation ended with an outcome that needs attention (see OUTCOME_FACTS), which is more than `failed`. */
   failedActive: number;
 }
 

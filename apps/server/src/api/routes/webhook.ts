@@ -1,26 +1,9 @@
 import type { FastifyInstance } from "fastify";
 import type { WebhookIngestResult } from "@hermano/shared";
 import type { Config } from "../../config.js";
-import type { AlertRow } from "../../db/schema.js";
 import type { DbClient } from "../../db/client.js";
-import { cancelWaitingForResolvedAlerts, dispatch } from "../../delegate/delegate.js";
 import { processWebhook } from "../../ingest/ingest.js";
 import { webhookPayloadSchema } from "../../ingest/payload.js";
-import { defaultProfileName } from "../../profiles/config.js";
-import { notifyRecurrence, notifyUnmanagedFiring, notifyUnmanagedResolved } from "../../pushover/notify.js";
-
-function notifyAll(
-  db: DbClient,
-  config: Config,
-  alertsToNotify: AlertRow[],
-  notify: (db: DbClient, config: Config, alert: AlertRow) => Promise<void>,
-): void {
-  for (const alert of alertsToNotify) {
-    void notify(db, config, alert).catch((err) => {
-      console.error(`pushover: notifying for alert ${alert.fingerprint} failed`, err);
-    });
-  }
-}
 
 export function registerWebhookRoute(app: FastifyInstance, db: DbClient, config: Config): void {
   app.post("/api/webhook", async (request, reply): Promise<WebhookIngestResult | undefined> => {
@@ -38,21 +21,12 @@ export function registerWebhookRoute(app: FastifyInstance, db: DbClient, config:
       return;
     }
 
-    const result = processWebhook(db, parsed.data, defaultProfileName(config.profiles));
-
-    // Fire-and-forget: the runs go on by themselves, outside the
-    // request/response cycle — Alertmanager just needs a prompt 200 for
-    // its own delivery bookkeeping.
-    dispatch(db, config, result.newlyPending);
-
-    // A resolved alert leaves nothing to answer: cancel the delegations waiting for a human or for their turn.
-    cancelWaitingForResolvedAlerts(db, config, result.resolvedAlerts);
-
-    // Same fire-and-forget rationale applies to Pushover notifications.
-    notifyAll(db, config, result.newlyUnmanaged, notifyUnmanagedFiring);
-    notifyAll(db, config, result.resolvedUnmanaged, notifyUnmanagedResolved);
-    notifyAll(db, config, result.recurrences, notifyRecurrence);
-
-    return { created: result.created, updated: result.updated, resolved: result.resolved };
+    const { failed, ...counts } = processWebhook(db, config, parsed.data);
+    if (failed > 0) {
+      // Makes Alertmanager send the notification again.
+      reply.code(500).send({ error: `${failed} of ${parsed.data.alerts.length} alerts could not be handled, see Hermano's log` });
+      return;
+    }
+    return counts;
   });
 }

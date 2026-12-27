@@ -1,8 +1,8 @@
-import type { AlertListItem, DelegationOutcome, RunUsage } from "@hermano/shared"
+import { DELEGATION_OUTCOMES, outcomeIs, type AlertListItem, type RunUsage } from "@hermano/shared"
 import { useState } from "react"
 import { Link, useNavigate } from "react-router"
 import { RuleDialog } from "@/components/rule-dialog"
-import { isRetryableOutcome, StatusBadge } from "@/components/status-badge"
+import { outcomeLabel, StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { UsageByRule } from "@/components/usage-by-rule"
@@ -18,19 +18,6 @@ function StatTile({ label, value }: { label: string; value: React.ReactNode }) {
     </div>
   )
 }
-
-const OUTCOME_TILES: Array<{ outcome: DelegationOutcome; label: string }> = [
-  { outcome: "resolved", label: "Resolved" },
-  { outcome: "mitigated", label: "Mitigated" },
-  { outcome: "no_action_needed", label: "No Action Needed" },
-  { outcome: "needs_human", label: "Needs Human" },
-  { outcome: "failed", label: "Failed" },
-  { outcome: "timed_out", label: "Timed Out" },
-  { outcome: "limit_exceeded", label: "Limit Exceeded" },
-  { outcome: "cancelled", label: "Cancelled" },
-  { outcome: "dispatch_failed", label: "Dispatch Failed" },
-  { outcome: "unreported", label: "Unreported" },
-]
 
 function UsageTiles({ usage }: { usage: RunUsage }) {
   const { totalTokens, avgTokensPerRun, tokensIncomplete, avgTokensIncomplete, avgRunTimeMs } = usage
@@ -94,7 +81,7 @@ function NeedsAttentionPanel({ undelegated, failed }: { undelegated: number; fai
             ▲ Needs attention
           </div>
           <div className="font-heading text-3xl font-extrabold">{failed}</div>
-          <div className="text-sm text-muted-foreground">failed or timed-out delegation(s)</div>
+          <div className="text-sm text-muted-foreground">active alert(s) whose delegation ended without dealing with them</div>
         </div>
       )}
     </div>
@@ -138,7 +125,7 @@ function AlertCard({ alert, onForwardKind }: { alert: AlertListItem; onForwardKi
             Delegate now
           </Button>
         )}
-        {isRetryableOutcome(latest?.outcome) && (
+        {outcomeIs("retryable", latest?.outcome) && (
           <Button type="button" size="sm" disabled={delegateNow.isPending} onClick={() => delegateNow.mutate()}>
             Retry
           </Button>
@@ -187,8 +174,8 @@ export function OverviewPage() {
             label="Success Rate"
             value={stats.successRate === null ? "—" : `${Math.round(stats.successRate * 100)}%`}
           />
-          {OUTCOME_TILES.map(({ outcome, label }) => (
-            <StatTile key={outcome} label={label} value={stats.outcomeCounts[outcome]} />
+          {DELEGATION_OUTCOMES.map((outcome) => (
+            <StatTile key={outcome} label={outcomeLabel(outcome)} value={stats.outcomeCounts[outcome]} />
           ))}
         </div>
       )}

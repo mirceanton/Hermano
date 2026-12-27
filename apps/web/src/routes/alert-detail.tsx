@@ -1,8 +1,8 @@
-import type { ManualRoute } from "@hermano/shared"
+import { outcomeIs, type ManualRoute } from "@hermano/shared"
 import { ArrowLeft } from "lucide-react"
 import { useState } from "react"
 import { Link, useParams } from "react-router"
-import { isRetryableOutcome, StatusBadge } from "@/components/status-badge"
+import { StatusBadge } from "@/components/status-badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
 import { agentNameOf, formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
@@ -153,7 +153,7 @@ function AlertDetail({ alertId }: { alertId: number }) {
                 delegateNow.mutate({ yolo, ...(chosenProfile != null && { profile: chosenProfile }) })
               }}
             >
-              {isRetryableOutcome(latest?.outcome) ? "Retry" : latest ? "Delegate again" : "Delegate now"}
+              {outcomeIs("retryable", latest?.outcome) ? "Retry" : latest ? "Delegate again" : "Delegate now"}
             </Button>
           </div>
         )}

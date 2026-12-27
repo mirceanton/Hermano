@@ -5,30 +5,31 @@ import { alerts, delegations, type AlertRow, type DelegationRow } from "../db/sc
 import { getAlertById } from "../alerts/queries.js";
 import { getRule } from "../rules/queries.js";
 import { notifyAwaitingInput, notifyDelegationOutcome } from "../pushover/notify.js";
-import { effectiveDispatchConfig, effectivePublicUrl } from "../settings/effective.js";
-import { getSettingsRow } from "../settings/queries.js";
-import { runDelegation, stopRun, type BuiltinRunOptions } from "./builtin.js";
-import { countAlertTriggers, markCancelled, getLatestDelegation, NoCancellableDelegationError, sweepStaleDelegations } from "./queries.js";
-import { effectiveMessageTemplate, renderMessageTemplate, templateVariables } from "./template.js";
+import { settingsInForce } from "../settings/effective.js";
+import { runDelegation, type BuiltinRunOptions } from "./builtin.js";
+import { alertResolved, cancelByUser, cancelIfResolvedMeanwhile, endOverdue, UNFINISHED_STATES, type OnOutcome } from "./lifecycle.js";
+import { countAlertTriggers, getLatestDelegation } from "./queries.js";
+import { renderMessageTemplate, templateVariables } from "./template.js";
 
-/** The summary of a delegation cancelled because its alert resolved before the run started. */
-const UNSTARTED_SUMMARY = "alert resolved before the run started";
-/** The summary of one cancelled because its alert resolved while it waited for a person. */
-const UNANSWERED_SUMMARY = "alert resolved before input was given";
 /** How often the stale-delegation sweeper runs. */
 const SWEEP_INTERVAL_MS = 60_000;
 
+/** Notifies about outcomes through Pushover, whatever ended the delegation. */
+function outcomeNotifier(db: DbClient, config: Config): OnOutcome {
+  return (alert, ended) => {
+    void notifyDelegationOutcome(db, config, alert, ended.outcome!, ended.summary ?? "", ended).catch((err) => {
+      console.error(`pushover: notifying delegation outcome failed for ${alert.fingerprint}`, err);
+    });
+  };
+}
+
 /** What runs are started with. The timeouts come from the env override, else the Settings page, with a Pushover notification on every outcome and every question. */
-function runOptions(db: DbClient, config: Config): Omit<BuiltinRunOptions, "renderPrompt" | "resumed"> & Required<Pick<BuiltinRunOptions, "onOutcome">> {
+function runOptions(db: DbClient, config: Config): Omit<BuiltinRunOptions, "renderPrompt" | "resumed"> {
   return {
-    timeouts: () => effectiveDispatchConfig(config, getSettingsRow(db)),
+    timeouts: () => settingsInForce(db, config).timeouts,
     limits: config.limits,
     parallelRuns: config.parallelRuns,
-    onOutcome: (alert, outcome, summary, details) => {
-      void notifyDelegationOutcome(db, config, alert, outcome, summary, details).catch((err) => {
-        console.error(`pushover: notifying delegation outcome failed for ${alert.fingerprint}`, err);
-      });
-    },
+    onOutcome: outcomeNotifier(db, config),
     onAwaitingInput: (alert, delegationId, question) => {
       void notifyAwaitingInput(db, config, alert, delegationId, question).catch((err) => {
         console.error(`pushover: notifying awaiting input failed for ${alert.fingerprint}`, err);
@@ -56,15 +57,15 @@ function startDelegation(db: DbClient, config: Config, alert: AlertRow, delegati
 
 /** Renders the message body from the effective template: the matching rule's override (as it was at match time if the rule is gone), else the Settings-page default, else the built-in. */
 function renderDelegationBody(db: DbClient, config: Config, alert: AlertRow, delegation: DelegationRow): string {
-  const settings = getSettingsRow(db);
+  const { messageTemplate, publicUrl } = settingsInForce(db, config);
   const rule = delegation.ruleId != null ? getRule(db, delegation.ruleId) : null;
-  const template = effectiveMessageTemplate(rule ? rule.messageTemplate : delegation.ruleSnapshot.messageTemplate, settings.messageTemplate);
+  const ruleTemplate = rule ? rule.messageTemplate : delegation.ruleSnapshot.messageTemplate;
   const vars = templateVariables(alert, {
     timesFired: countAlertTriggers(db, alert.id),
     ruleName: delegation.ruleSnapshot.name,
-    publicUrl: effectivePublicUrl(config, settings),
+    publicUrl,
   });
-  return renderMessageTemplate(template, vars);
+  return renderMessageTemplate(ruleTemplate?.trim() ? ruleTemplate : messageTemplate, vars);
 }
 
 /**
@@ -73,10 +74,8 @@ function renderDelegationBody(db: DbClient, config: Config, alert: AlertRow, del
  * servers. Throws NoCancellableDelegationError if the alert's latest delegation
  * has finished or there is none (nothing to cancel): callers map that to a 409.
  */
-export function cancelDelegation(db: DbClient, alertId: number): void {
-  const delegation = getLatestDelegation(db, alertId);
-  if (!delegation || !markCancelled(db, delegation.id, "cancelled by user")) throw new NoCancellableDelegationError();
-  stopRun(delegation.id);
+export function cancelDelegation(db: DbClient, config: Config, alertId: number): void {
+  cancelByUser(db, alertId, outcomeNotifier(db, config));
 }
 
 /**
@@ -92,51 +91,21 @@ export function resumeRunningDelegations(db: DbClient, config: Config): void {
     .select({ delegation: delegations, alert: alerts })
     .from(delegations)
     .innerJoin(alerts, eq(delegations.alertId, alerts.id))
-    .where(inArray(delegations.state, ["pending", "running", "awaiting_input"]))
+    .where(inArray(delegations.state, UNFINISHED_STATES))
     .orderBy(asc(delegations.delegatedAt), asc(delegations.id))
     .all();
   const hadSlot = ({ delegation }: (typeof rows)[number]) => delegation.state === "running" && !delegation.queuedSince;
 
   for (const { delegation, alert } of [...rows.filter(hadSlot), ...rows.filter((row) => !hadSlot(row))]) {
-    if (cancelIfResolvedMeanwhile(db, alert, delegation)) continue;
+    if (cancelIfResolvedMeanwhile(db, alert, delegation, outcomeNotifier(db, config))) continue;
     console.info(`delegate: resuming the ${delegation.state} run for ${alert.fingerprint}`);
     startDelegation(db, config, alert, delegation, true);
   }
 }
 
-/**
- * Cancels a delegation if its alert resolved before the run started, or
- * while it waited for input but Hermano stopped before cancelling it (see
- * cancelWaitingForResolvedAlerts). A run that only asked after its alert resolved keeps waiting.
- */
-function cancelIfResolvedMeanwhile(db: DbClient, alert: AlertRow, { id, state, awaitingSince }: DelegationRow): boolean {
-  if (!alert.resolvedAt) return false;
-  if (state === "pending") markCancelled(db, id, UNSTARTED_SUMMARY);
-  else if (state === "awaiting_input" && awaitingSince && alert.resolvedAt >= awaitingSince) markCancelled(db, id, UNANSWERED_SUMMARY);
-  else return false;
-  console.info(`delegate: cancelled delegation ${id}, its alert ${alert.fingerprint} resolved`);
-  return true;
-}
-
-/**
- * Cancels the delegations of resolved alerts that were waiting for input: with
- * the alert gone there's nothing left to act on, so the answer is moot. Each
- * becomes `cancelled` ("alert resolved before input was given") and its run is
- * stopped. So do those whose run hasn't started, most likely because it is queued. Delegations that are still running
- * are left alone — the agent keeps working on a resolved alert. That includes a run
- * that waits for a slot after an answer: a person has just told it to go on.
- */
-export function cancelWaitingForResolvedAlerts(db: DbClient, config: Config, resolvedAlerts: AlertRow[]): void {
-  const { onOutcome } = runOptions(db, config);
-  for (const alert of resolvedAlerts) {
-    const delegation = getLatestDelegation(db, alert.id);
-    if (delegation?.state !== "pending" && delegation?.state !== "awaiting_input") continue;
-    const summary = delegation.state === "pending" ? UNSTARTED_SUMMARY : UNANSWERED_SUMMARY;
-    markCancelled(db, delegation.id, summary);
-    stopRun(delegation.id);
-    console.info(`delegate: cancelled ${delegation.state} delegation ${delegation.id}, its alert ${alert.fingerprint} resolved`);
-    onOutcome(alert, "cancelled", summary);
-  }
+/** Cancels the delegation of an alert that has just resolved, unless its run is at work (see alertResolved). */
+export function cancelWaitingForResolvedAlert(db: DbClient, config: Config, alert: AlertRow): void {
+  alertResolved(db, alert.id, outcomeNotifier(db, config));
 }
 
 /**
@@ -151,13 +120,7 @@ export function cancelWaitingForResolvedAlerts(db: DbClient, config: Config, res
 export function startSweeper(db: DbClient, config: Config, { intervalMs = SWEEP_INTERVAL_MS }: { intervalMs?: number } = {}): () => void {
   const timer = setInterval(() => {
     const { timeouts, onOutcome } = runOptions(db, config);
-    const swept = sweepStaleDelegations(db, timeouts());
-    for (const row of swept) {
-      stopRun(row.id);
-      const alert = getAlertById(db, row.alertId);
-      if (alert) onOutcome(alert, "timed_out", row.summary ?? "");
-    }
-    if (swept.length > 0) console.info(`delegate: swept stale delegations (timed_out=${swept.length})`);
+    endOverdue(db, timeouts(), onOutcome);
   }, intervalMs);
   timer.unref();
 
