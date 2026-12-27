@@ -41,6 +41,16 @@ export interface RuleSnapshot {
 /** Whether the agent may call a tool on its own, only after a human approves, or not at all. */
 export type ToolPolicy = "allow" | "ask" | "deny";
 
+/** A policy for calls whose arguments match. */
+export interface ToolRule {
+  /** Patterns by argument name, as written in the config file: variable references aren't resolved. */
+  when: Record<string, string>;
+  policy: ToolPolicy;
+}
+
+/** What is configured for a tool: one policy for every call, or rules of which the first that matches a call applies. A call that none matches is denied. */
+export type ToolPolicySetting = ToolPolicy | ToolRule[];
+
 /** How Hermano authenticates against an MCP server. The credentials themselves are never returned. */
 export type McpAuthType = "none" | "bearer" | "headers" | "oauth";
 
@@ -48,7 +58,7 @@ export type McpAuthType = "none" | "bearer" | "headers" | "oauth";
 export interface ProfileMcpServer {
   name: string;
   /** Per-tool exceptions exactly as configured, so one naming a tool the server doesn't have can be spotted. */
-  toolPolicies: Record<string, ToolPolicy>;
+  toolPolicies: Record<string, ToolPolicySetting>;
 }
 
 /** A profile from the config file: read-only, and fixed until the next restart. */
@@ -87,7 +97,7 @@ export interface McpToolSummary {
   /** The server's own read-only hint: informational, it never affects the policy. */
   readOnly: boolean;
   /** The policy that applies to the tool in each profile using the server, by profile name. */
-  policies: Record<string, ToolPolicy>;
+  policies: Record<string, ToolPolicySetting>;
 }
 
 /** A tool that isn't used because its name, or that of one of its parameters, contains a configured credential. The credential is blanked out in `name`. */

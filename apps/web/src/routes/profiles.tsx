@@ -1,4 +1,4 @@
-import type { McpServerSummary, McpToolSummary, Profile, ToolPolicy } from "@hermano/shared"
+import type { McpServerSummary, McpToolSummary, Profile, ToolPolicy, ToolPolicySetting } from "@hermano/shared"
 import { RefreshCw, TriangleAlert } from "lucide-react"
 import type { ReactNode } from "react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -14,6 +14,31 @@ const AUTH_LABEL = { none: "no auth", bearer: "bearer token", headers: "custom h
 
 function PolicyBadge({ policy }: { policy: ToolPolicy }) {
   return <Badge variant={POLICY_VARIANT[policy]}>{policy}</Badge>
+}
+
+/** A tool's policy or, if it depends on the arguments, its rules in the order they are tried. */
+function PolicySetting({ setting }: { setting: ToolPolicySetting }) {
+  if (typeof setting === "string") return <PolicyBadge policy={setting} />
+  return (
+    <ol className="flex min-w-48 flex-col gap-1.5">
+      {setting.map(({ when, policy }, i) => (
+        <li key={i} className="flex items-start gap-2">
+          <PolicyBadge policy={policy} />
+          <span className="flex flex-col">
+            {Object.entries(when).map(([argument, pattern]) => (
+              <code key={argument} className="text-xs break-all whitespace-pre-wrap">
+                {argument}: {pattern || '""'}
+              </code>
+            ))}
+          </span>
+        </li>
+      ))}
+      <li className="flex items-start gap-2 text-xs text-muted-foreground">
+        <PolicyBadge policy="deny" />
+        any other arguments
+      </li>
+    </ol>
+  )
 }
 
 /** A server's tools; the policy column is only shown for a server used by a profile. */
@@ -49,7 +74,7 @@ function ToolTable({ tools, profile }: { tools: McpToolSummary[]; profile?: Prof
               </td>
               {profile && (
                 <td className="px-3 py-2">
-                  <PolicyBadge policy={tool.policies[profile.name] ?? profile.defaultPolicy} />
+                  <PolicySetting setting={tool.policies[profile.name] ?? profile.defaultPolicy} />
                 </td>
               )}
             </tr>

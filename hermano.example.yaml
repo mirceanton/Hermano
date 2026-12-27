@@ -55,6 +55,14 @@ profiles:
           pods_log: allow
           events_list: allow
           pods_exec: deny
+          # Rules by argument: the first that matches applies, and a call that
+          # none matches is denied. "*" stands for any characters. Only
+          # top-level arguments can be checked.
+          resources_delete:
+            - when: { apiVersion: batch/v1, kind: Job }
+              policy: allow
+            - when: { kind: Pod, namespace: "dev-*" }
+              policy: ask
       grafana: # no exceptions
       docs:
         tools:
