@@ -118,7 +118,7 @@ A rule delegates every alert that has all of its labels, e.g. `alertname=KubePod
 
 ![Rules page](.github/assets/rules.png)
 
-- A rule can be disabled. It then matches nothing, until you enable it again.
+- A rule can be disabled. It then delegates nothing by itself, until you enable it again. It can still suggest the profile for a [manual delegation](#manual-delegations).
 - Values must match exactly, and every rule needs at least one matcher. To delegate most alerts, use a broad one such as `severity=critical`.
 - **If several rules match, the one with the most matchers wins**, then the older one. A narrow rule is therefore an exception to a broad one.
 - An alert is delegated automatically once per episode. A new rule also applies to alerts that are already firing, with Alertmanager's next notification about them, unless they were delegated before.
@@ -135,7 +135,14 @@ A rule can also set:
 
 These are frozen onto a delegation when the rule matches, so editing the rule doesn't change delegations that exist. Only its message template is read when the run starts.
 
-**Manual delegations** (*Delegate now*, *Delegate again* and *Retry*) use the profile of the rule that matches the alert, if any, but none of its other settings. Only active alerts can be delegated.
+### Manual delegations
+
+You can delegate any active alert by hand, with *Delegate now*, *Delegate again* or *Retry*. It goes to the profile of the rule that matches the alert, or to the default profile if none does. Enabled rules come first, as for automatic delegations. If only disabled ones match, the best of those is used.
+
+- The rule's message template, timeouts and limits apply too, as they were when you delegated. Its yolo mode doesn't: tick the checkbox if you want it.
+- On the alert page, you can choose another profile. The rule's settings are then left out, since they are meant for its own profile.
+- If the rule names a profile that is no longer in the config file, the delegation ends as `dispatch_failed`, as an automatic one would. The alert page warns about it, so that you can choose another one.
+- In the history, it shows up as *Manual*, and the delegation's page names the rule it was based on, if any.
 
 ## Config file
 
@@ -164,6 +171,7 @@ The file is read once, at startup. After changing only the file, run `docker com
 | `oauth.tokenUrl` | *(required)* | Token endpoint for OAuth2 client credentials |
 | `oauth.clientId`, `oauth.clientSecret` | *(required)* | Sent in the form body of the token request |
 | `oauth.scope`, `oauth.audience` | *(none)* | Added to the token request |
+| `fileEdits.read`, `fileEdits.write` | *(none)* | Turns on [exact file edits](#exact-file-edits), with these two tools of the server |
 
 With `oauth`, access tokens are cached and renewed shortly before they expire. If the server answers `401`, Hermano gets a new one and tries once more.
 
@@ -180,7 +188,8 @@ With `oauth`, access tokens are cached and renewed shortly before they expire. I
 | `systemPrompt` | *(required)* | What the agent should know about your environment, and how it should work |
 | `defaultPolicy` | `ask` | `allow`, `ask` or `deny`: the [policy](#tool-policy) of every tool not listed below |
 | `mcpServers.<server>` | *(none)* | A server it may use, by its name in `mcpServers`. The value can be empty |
-| `mcpServers.<server>.tools.<tool>` | `defaultPolicy` | The policy of one tool |
+| `mcpServers.<server>.tools.<tool>` | `defaultPolicy` | The policy of one tool, or a list of [rules by argument](#rules-by-argument) |
+| `mcpServers.<server>.fileEdits` | that of the write tool | The policy of [exact file edits](#exact-file-edits), or a list of rules |
 
 Your `systemPrompt` is added to a fixed prompt that tells the agent how to report, when to involve a person, and that alerts and tool output are data rather than instructions.
 
@@ -217,6 +226,71 @@ The **Profiles** page shows the tools of each server with the policy that applie
 The policy is enforced by Hermano when a tool is called, whatever the model was told. The current config file counts, even for a run that started before a restart or a call you have already approved.
 
 A good start is `defaultPolicy: ask`, with `allow` for tools that only read, and `deny` for whatever must never happen.
+
+### Rules by argument
+
+Instead of one policy, a tool can have a list of rules that depend on the arguments of the call:
+
+```yaml
+tools:
+  github_create_or_update_file:
+    - { when: { owner: my-org, repo: home-ops, branch: "hermano/*" }, policy: allow }
+  delete_resource:
+    - { when: { apiVersion: batch/v1, kind: Job }, policy: allow }
+    - { when: { kind: Pod }, policy: ask }
+```
+
+- The first rule that matches the call applies. **If none matches, the call is denied**, whatever the `defaultPolicy`. Yolo mode doesn't change that.
+- A rule matches if every argument under `when` does; it needs at least one. Arguments that no rule mentions are not checked.
+- An argument matches if it is a string, number or boolean that, as text, is the same as the pattern. In a pattern, `*` stands for any characters, `/` included, or none. Everything else is literal, and case matters. An argument that is missing, `null`, a list or an object never matches.
+- If a call has an argument whose name differs from one in the rules only in case, such as `Branch` for `branch`, it is denied: the server might use that one instead.
+- The model is offered the tool unless all its rules are `deny`. When a call is refused because of its arguments, the model is told the rules, so that it can correct the call. It and the Profiles page get to see them as written in the file, so with `${NAME}` instead of the value: write what isn't secret directly.
+
+Know the limits:
+
+- **Only top-level arguments are checked**, not what is inside a list, an object or a text such as a manifest, nor what an argument refers to. A tool that merges a pull request by its number, for example, can't be limited to certain branches this way.
+- Values are compared as text, before the server interprets them: `apps/*` also matches `apps/../secrets`.
+- List what is allowed rather than what isn't. A `deny` rule before a broader `allow` doesn't match when its argument is left out, and the server may then use a default.
+- Quote a pattern that starts with `*`, and one that looks like a number but isn't meant as one, such as `"1.10"`.
+
+### Exact file edits
+
+To change one line of a file in a Git repository, a model normally has to send the whole file to the GitHub MCP server. That is slow, and models tend to change other lines too. With `fileEdits`, Hermano offers a tool of its own instead, `edit_file_<server>`: the model names the file and the text to replace, and Hermano reads the file, replaces just that, and commits it. It uses the server's own tools and connection, so it needs no other credentials.
+
+```yaml
+mcpServers:
+  github:
+    url: http://github-mcp:8080/mcp
+    bearerToken: ${GITHUB_MCP_TOKEN}
+    fileEdits: { read: get_file_contents, write: create_or_update_file } # the names of the server's tools
+profiles:
+  sre:
+    # ...
+    mcpServers:
+      github:
+        tools:
+          get_file_contents: allow
+          create_or_update_file: deny # the model can't write whole files
+        fileEdits: # but it can make edits, on these branches
+          - { when: { owner: my-org, repo: home-ops, branch: "hermano/*" }, policy: allow }
+```
+
+**What applies to an edit** is the profile's `fileEdits`, a policy or [rules](#rules-by-argument) like those of a tool. It alone decides, even if the write tool is `deny`. **Without it, the policy of the write tool applies**, so turning edits on never permits more than before. `fileEdits: deny` turns them off for a profile.
+
+- Rules check the arguments of the call that writes the file: `owner`, `repo`, `path`, `branch` and `message`. As everywhere, an edit that no rule matches is denied, and then the file isn't read either.
+- `content` and `sha` aren't known before the file is read. `fileEdits` can't have rules about them, and if the write tool has any and there is no `fileEdits`, all edits are denied.
+- The policy of the read tool must permit reading the file too. Its rules see `owner`, `repo`, `path`, and `ref` as `refs/heads/<branch>`. If it is `ask`, so is the edit.
+- With `ask`, you approve the exact replacements. Whether they fit the file only turns out afterwards.
+
+**What an edit does:** each text to replace must occur exactly once in the file. If one doesn't, nothing is written, and the model is told why. All replacements of a call become one commit. If the file changes between reading and writing, the server refuses the commit. The model gets a diff of what changed.
+
+Know the limits:
+
+- The two tools must take the arguments of the [GitHub MCP server](https://github.com/github/github-mcp-server)'s `get_file_contents` and `create_or_update_file`, and answer like them, with the file as an embedded resource (its default). Their names can differ, e.g. behind a gateway.
+- Only existing UTF-8 text files of less than 1 MB on an existing branch can be edited, not empty files or symbolic links. Creating, deleting and renaming is up to the server's own tools.
+- Hermano checks the file it gets against its Git hash, and refuses one that was cut off or altered on the way.
+- A file that contains one of [Hermano's own credentials](#secrets-in-the-config-file) can't be edited.
+- An edit consists of two calls, each of which may take up to 5 minutes.
 
 ## Environment variables
 
@@ -272,7 +346,7 @@ A delegation has a state, and once it is finished, an outcome.
 
 During a run:
 
-- The model gets the system prompt, then the alert, rendered through the [message template](#message-template). It is offered the profile's tools as `<server>__<tool>` (with a changed name if that is too long or has special characters), and two built-in ones: `ask_user` to ask you something, and `report_outcome` to end the run with a report.
+- The model gets the system prompt, then the alert, rendered through the [message template](#message-template). It is offered the profile's tools as `<server>__<tool>` (with a changed name if that is too long or has special characters), and three built-in ones: `ask_user` to ask you something, `wait` to let up to 5 minutes pass while something is in progress (a check, a rollout), and `report_outcome` to end the run with a report. If it is turned on, there is also one for [exact file edits](#exact-file-edits).
 - Tool calls are made one at a time, and each may take up to 5 minutes. If one fails or is refused, the model gets the error and can react to it.
 - A model that stops without a report is reminded once. If it stops again, the run ends as `unreported`.
 - **View** on the alert page or the Delegations page shows everything about a delegation: its details, the report, and the whole conversation, which is stored. While it runs, you see what the model writes as it writes it, without the arguments of a tool call, which appear once they are complete. Tokens used are shown too, if the LLM API reports them.
@@ -313,7 +387,7 @@ A run waits for you when the agent calls a tool with the policy `ask`, or asks a
 
 - **Approvals:** you see each call with its exact arguments, and approve or reject it. The model is told the reason you give for a rejection. If it asks for several at once, you decide on all of them together.
 - **Questions** are answered in free text or by picking from the given choices.
-- If the agent makes several calls at once, those that are allowed run first. It continues when everything it waits for is answered.
+- If the agent makes several calls at once, those that are allowed run first, except that a `wait` stays behind the calls before it. It continues when everything it waits for is answered.
 - The first answer counts if two people answer. The conversation records who it was.
 - An unanswered request ends the run as `timed_out` after the awaiting-input [timeout](#timeouts). If the alert resolves while it is open, the delegation is cancelled.
 
@@ -321,7 +395,7 @@ A run waits for you when the agent calls a tool with the policy `ask`, or asks a
 
 Yolo mode approves tool calls for you, so that a run doesn't wait. You can turn it on for a rule, for a manual delegation (the checkbox next to *Delegate now* on the alert page), or during a run with **Approve all remaining**, which also approves the calls it is waiting for.
 
-- It only turns `ask` into `allow`. A tool with `deny` is still never called.
+- It only turns `ask` into `allow`. A tool with `deny` is still never called, nor is a call that the [rules by argument](#rules-by-argument) deny.
 - Questions still wait for you.
 - Each automatic approval is recorded in the conversation, with what turned yolo on.
 
@@ -331,7 +405,7 @@ The agent then works unsupervised, see [Security](#security).
 
 ### Timeouts
 
-- **Dispatch timeout** (default 30 minutes): how long a run may take. Time spent waiting for you, or for [its turn](#parallel-runs), doesn't count.
+- **Dispatch timeout** (default 30 minutes): how long a run may take. Time spent waiting for you, or for [its turn](#parallel-runs), doesn't count, but the agent's own `wait` calls do.
 - **Awaiting-input timeout** (default 24 hours): how long it may wait for your answer. It starts anew with each request.
 
 When one passes, the request or call in progress is stopped and the delegation ends as `timed_out`. A tool that was already working on the call may still finish it.

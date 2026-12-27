@@ -1,4 +1,4 @@
-import type { McpServerSummary, McpToolSummary, Profile, ToolPolicy } from "@hermano/shared"
+import type { FileEditsSummary, McpServerSummary, McpToolSummary, Profile, ToolPolicy, ToolPolicySetting } from "@hermano/shared"
 import { RefreshCw, TriangleAlert } from "lucide-react"
 import type { ReactNode } from "react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -14,6 +14,31 @@ const AUTH_LABEL = { none: "no auth", bearer: "bearer token", headers: "custom h
 
 function PolicyBadge({ policy }: { policy: ToolPolicy }) {
   return <Badge variant={POLICY_VARIANT[policy]}>{policy}</Badge>
+}
+
+/** A tool's policy or, if it depends on the arguments, its rules in the order they are tried. */
+function PolicySetting({ setting }: { setting: ToolPolicySetting }) {
+  if (typeof setting === "string") return <PolicyBadge policy={setting} />
+  return (
+    <ol className="flex min-w-48 flex-col gap-1.5">
+      {setting.map(({ when, policy }, i) => (
+        <li key={i} className="flex items-start gap-2">
+          <PolicyBadge policy={policy} />
+          <span className="flex flex-col">
+            {Object.entries(when).map(([argument, pattern]) => (
+              <code key={argument} className="text-xs break-all whitespace-pre-wrap">
+                {argument}: {pattern || '""'}
+              </code>
+            ))}
+          </span>
+        </li>
+      ))}
+      <li className="flex items-start gap-2 text-xs text-muted-foreground">
+        <PolicyBadge policy="deny" />
+        any other arguments
+      </li>
+    </ol>
+  )
 }
 
 /** A server's tools; the policy column is only shown for a server used by a profile. */
@@ -49,13 +74,29 @@ function ToolTable({ tools, profile }: { tools: McpToolSummary[]; profile?: Prof
               </td>
               {profile && (
                 <td className="px-3 py-2">
-                  <PolicyBadge policy={tool.policies[profile.name] ?? profile.defaultPolicy} />
+                  <PolicySetting setting={tool.policies[profile.name] ?? profile.defaultPolicy} />
                 </td>
               )}
             </tr>
           ))}
         </tbody>
       </table>
+    </div>
+  )
+}
+
+/** Hermano's own tool for exact edits, which isn't among the server's. */
+function FileEdits({ edits, profile }: { edits: FileEditsSummary; profile?: Profile }) {
+  if (edits.missing.length > 0) {
+    return <p className="text-sm break-words text-destructive">The config file turns on file edits, but this server doesn't have the tools for it, or they can't be used: {edits.missing.join(", ")}</p>
+  }
+  return (
+    <div className="flex flex-wrap items-start gap-x-3 gap-y-1.5 rounded-lg border px-3 py-2 text-sm">
+      <code className="text-xs leading-5">{edits.name}</code>
+      <span className="text-muted-foreground">
+        Hermano's own tool for exact edits of files, using <code className="text-xs">{edits.read}</code>, whose policy applies as well, and <code className="text-xs">{edits.write}</code>
+      </span>
+      {profile && <PolicySetting setting={edits.policies[profile.name] ?? "deny"} />}
     </div>
   )
 }
@@ -97,6 +138,7 @@ function McpServerSection({ server, profile }: { server: McpServerSummary; profi
       {checking && <Skeleton className="h-10" />}
       {problem && <p className="text-sm break-words text-destructive">{problem}</p>}
       {tools && (tools.length > 0 || omitted.length === 0) && <ToolTable tools={tools} profile={profile} />}
+      {data?.status === "reachable" && data.fileEdits && <FileEdits edits={data.fileEdits} profile={profile} />}
       {omitted.length > 0 && (
         <p className="text-sm break-words text-destructive">
           {omitted.length === 1 ? "1 tool can't be used" : `${omitted.length} tools can't be used`}, because a name contains a configured credential:{" "}

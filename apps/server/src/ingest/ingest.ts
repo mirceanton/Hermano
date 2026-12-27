@@ -9,6 +9,7 @@ import {
   type DelegationRow,
 } from "../db/schema.js";
 import { matchRule } from "../rules/matcher.js";
+import { ruleRunSettings } from "../rules/queries.js";
 import { isZeroTimestamp, type WebhookAlert, type WebhookPayload } from "./payload.js";
 
 export interface IngestResult {
@@ -190,11 +191,7 @@ function applyFiring(
             matchers: rule.matchers,
             ...(profile && { profile }),
             ...(rule.yolo && { yolo: true }),
-            ...(rule.dispatchTimeoutMs != null && { dispatchTimeoutMs: rule.dispatchTimeoutMs }),
-            ...(rule.awaitingInputTimeoutMs != null && { awaitingInputTimeoutMs: rule.awaitingInputTimeoutMs }),
-            ...(rule.maxTurns != null && { maxTurns: rule.maxTurns }),
-            ...(rule.maxTokens != null && { maxTokens: rule.maxTokens }),
-            ...(rule.messageTemplate != null && { messageTemplate: rule.messageTemplate }),
+            ...ruleRunSettings(rule),
           },
           state: "pending",
           delegatedAt: now,

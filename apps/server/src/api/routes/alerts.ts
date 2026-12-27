@@ -8,6 +8,8 @@ import { AlertNotFoundError, DelegationInFlightError, markManualDelegation, NoCa
 import { defaultProfileName } from "../../profiles/config.js";
 
 export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: Config): void {
+  const defaultProfile = defaultProfileName(config.profiles);
+
   app.get<{ Querystring: { status?: string; page?: string } }>("/api/alerts", async (request): Promise<Paginated<AlertListItem>> => {
     const status = request.query.status === "resolved" ? "resolved" : "firing";
 
@@ -23,7 +25,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
 
   app.get<{ Params: { id: string } }>("/api/alerts/:id", async (request, reply) => {
     const id = Number.parseInt(request.params.id, 10);
-    const detail = getAlertDetail(db, id);
+    const detail = getAlertDetail(db, id, defaultProfile);
     if (!detail) {
       reply.code(404).send({ error: "alert not found" });
       return;
@@ -31,7 +33,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
     return detail satisfies AlertDetail;
   });
 
-  app.post<{ Params: { id: string }; Body: { yolo?: boolean } | undefined }>("/api/alerts/:id/delegate", async (request, reply) => {
+  app.post<{ Params: { id: string }; Body: { yolo?: boolean; profile?: string | null } | undefined }>("/api/alerts/:id/delegate", async (request, reply) => {
     const id = Number.parseInt(request.params.id, 10);
     const alert = getAlertById(db, id);
     if (!alert) {
@@ -42,9 +44,14 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
       reply.code(400).send({ error: "cannot delegate a resolved alert" });
       return;
     }
+    const profile = request.body?.profile;
+    if (profile != null && !config.profiles?.profiles.has(profile)) {
+      reply.code(400).send({ error: "profile not found" });
+      return;
+    }
 
     try {
-      const delegatedAlert = markManualDelegation(db, id, { yolo: request.body?.yolo === true, defaultProfile: defaultProfileName(config.profiles) });
+      const delegatedAlert = markManualDelegation(db, id, { yolo: request.body?.yolo === true, profile: profile ?? null, defaultProfile });
       dispatch(db, config, [delegatedAlert]);
     } catch (err) {
       if (err instanceof AlertNotFoundError) {
@@ -58,7 +65,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
       throw err;
     }
 
-    return getAlertDetail(db, id)! satisfies AlertDetail;
+    return getAlertDetail(db, id, defaultProfile)! satisfies AlertDetail;
   });
 
   app.post<{ Params: { id: string } }>("/api/alerts/:id/delegation/cancel", async (request, reply) => {
@@ -79,6 +86,6 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
       throw err;
     }
 
-    return getAlertDetail(db, id)! satisfies AlertDetail;
+    return getAlertDetail(db, id, defaultProfile)! satisfies AlertDetail;
   });
 }

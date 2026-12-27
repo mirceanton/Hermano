@@ -8,7 +8,7 @@ import type { DbClient } from "../db/client.js";
 import { alerts, delegations } from "../db/schema.js";
 import { createTestDb } from "../db/test-helpers.js";
 import type { FakeLlm, ScriptedTurn } from "../run/fake-llm.js";
-import { REPORT_REMINDER, UNKNOWN_RESULT } from "../run/prompt.js";
+import { INTERRUPTED_WAIT_RESULT, REPORT_REMINDER, UNKNOWN_RESULT } from "../run/prompt.js";
 import { partsOf, passTime, PUSHOVER_ENV, report, running, setup, startGatedLlm, startLlm, startMcp, stopTime, stubPushover, text, tool, toolResults, type SetupOptions } from "./builtin.test-helpers.js";
 import { suspendRuns } from "./builtin.js";
 import { resumeRunningDelegations, startSweeper } from "./delegate.js";
@@ -258,6 +258,19 @@ describe("a run interrupted by a restart", () => {
     expect((await app.finished(alertId)).outcome).toBe("resolved");
     expect(mcp.calls.map((call) => call.name)).toEqual(["restart", "list"]);
     expect(toolResults(llm.requests[1]!.body.messages)).toEqual([expect.stringMatching(/unknown[^]*may or may not have taken effect[^]*Check the current state/), "ok"]);
+  });
+
+  it.each(["is killed", "shuts down"])("says that a wait was cut short when Hermano %s during it, and doesn't wait again", async (how) => {
+    const llm = await startLlm({ calls: [{ name: "wait", args: { seconds: 300, reason: "the rollout" } }] }, report());
+    const { first, start, kill } = restartable(llm);
+    first.addRule();
+    const alertId = await first.fire();
+    await vi.waitFor(() => expect(first.db.$client.prepare("SELECT state FROM agent_run_tool_calls").pluck().all()).toEqual(["started"]));
+    if (how === "shuts down") await suspendRuns(first.db);
+    kill();
+
+    expect((await start().finished(alertId)).outcome).toBe("resolved");
+    expect(toolResults(llm.requests[1]!.body.messages)).toEqual([INTERRUPTED_WAIT_RESULT]);
   });
 
   it("starts a delegation that was still connecting", async () => {
@@ -607,7 +620,7 @@ describe("a run whose MCP servers are slow to come back after a restart", () => 
     await passTime(() => !!outcome(app));
 
     expect(outcome(app)).toBe("resolved");
-    expect(tools(llm)).toEqual(["report_outcome", "ask_user", "k8s__list", "grafana__get"]);
+    expect(tools(llm)).toEqual(["report_outcome", "ask_user", "wait", "k8s__list", "grafana__get"]);
     expect(k8s.calls).toHaveLength(2);
     expect((await app.conversation(1)).filter((entry) => entry.kind === "note")).toEqual([]);
   });
@@ -628,7 +641,7 @@ describe("a run whose MCP servers are slow to come back after a restart", () => 
     await passTime(() => llm.requests.length >= 3, 50);
     await passTime(() => !!outcome(app));
 
-    expect(tools(llm)).toEqual(["report_outcome", "ask_user", "k8s__list", "grafana__get"]);
+    expect(tools(llm)).toEqual(["report_outcome", "ask_user", "wait", "k8s__list", "grafana__get"]);
   });
 
   it("goes on without the ones that aren't back after a minute, but only then", async () => {
@@ -641,7 +654,7 @@ describe("a run whose MCP servers are slow to come back after a restart", () => 
 
     expect(outcome(app)).toBe("resolved");
     expect(status(app)).toEqual(["grafana"]);
-    expect(tools(llm)).toEqual(["report_outcome", "ask_user", "k8s__list"]);
+    expect(tools(llm)).toEqual(["report_outcome", "ask_user", "wait", "k8s__list"]);
   });
 
   it("isn't held up beyond that minute by one that accepts connections but never answers", async () => {

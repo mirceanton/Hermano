@@ -24,6 +24,7 @@ import {
   updateRule,
   updateSettings,
   type AlertFilters,
+  type DelegateOptions,
   type DelegationFilters,
 } from "./api"
 
@@ -113,7 +114,7 @@ function useInvalidateAlert(id: number) {
 export function useDelegateAlert(id: number) {
   const invalidate = useInvalidateAlert(id)
   return useMutation({
-    mutationFn: (yolo?: boolean) => delegateAlert(id, yolo ?? false),
+    mutationFn: (options?: DelegateOptions) => delegateAlert(id, options),
     onSuccess: invalidate,
   })
 }

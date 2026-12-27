@@ -113,6 +113,34 @@ describe("profile routes", () => {
     });
   });
 
+  it("shows a tool's rules by argument as written, without the values of variables", async () => {
+    const server = await startMcp();
+    const yaml = configFor(server.url).replace("pods_exec: deny", 'pods_exec: [{ when: { ns: "${NS}", cmd: "ls *" }, policy: allow }, { when: { ns: dev }, policy: ask }]');
+    const { app } = buildTestApp(yaml, { ...ENV, NS: "hidden-namespace" });
+    const rules = [
+      { when: { ns: "${NS}", cmd: "ls *" }, policy: "allow" },
+      { when: { ns: "dev" }, policy: "ask" },
+    ];
+
+    const profiles = await app.inject("/api/profiles");
+    const status = await settledStatus(app, "kubernetes");
+
+    expect(profiles.json<ProfilesResponse>().profiles[0]!.mcpServers[0]).toEqual({ name: "kubernetes", toolPolicies: { pods_list: "allow", pods_exec: rules } });
+    expect(status).toMatchObject({ tools: [{}, { name: "pods_exec", policies: { sre: rules, trusting: "allow" } }, {}] });
+    expect(profiles.body + JSON.stringify(status)).not.toContain("hidden-namespace");
+  });
+
+  it("shows the tool for file edits with its policy in each profile, or which tools the server lacks for it", async () => {
+    const server = await startMcp();
+    const yaml = configFor(server.url)
+      .replace("bearerToken: ${MCP_TOKEN}", "bearerToken: ${MCP_TOKEN}, fileEdits: { read: pods_list, write: pods_exec }")
+      .replace("mcpServers: { kubernetes: }", 'mcpServers: { kubernetes: { fileEdits: [{ when: { branch: "bot/*" }, policy: ask }] } }');
+    const edits = { name: "edit_file_kubernetes", read: "pods_list", write: "pods_exec", missing: [], policies: { sre: "deny", trusting: [{ when: { branch: "bot/*" }, policy: "ask" }] } };
+
+    expect(await settledStatus(buildTestApp(yaml, ENV).app, "kubernetes")).toMatchObject({ fileEdits: edits });
+    expect(await settledStatus(buildTestApp(yaml.replace("write: pods_exec", "write: nope"), ENV).app, "kubernetes")).toMatchObject({ fileEdits: { missing: ["nope"] } });
+  });
+
   it("says which tools were left out because of a credential in a name", async () => {
     const server = await startMcp({ tools: [{ name: "exec_mcp-secret-value-1", inputSchema: { type: "object" } }] });
     const { app } = buildTestApp(configFor(server.url), { ...ENV, MCP_TOKEN: "mcp-secret-value-1" });

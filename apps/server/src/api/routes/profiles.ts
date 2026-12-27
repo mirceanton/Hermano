@@ -1,13 +1,17 @@
 import type { FastifyBaseLogger, FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import type { McpServerStatus, ProfilesResponse } from "@hermano/shared";
+import type { McpServerStatus, ProfilesResponse, ToolPolicySetting } from "@hermano/shared";
 import type { Config } from "../../config.js";
 import { listMcpTools } from "../../mcp/client.js";
 import { McpStatusChecker } from "../../mcp/status.js";
-import type { ProfilesConfig } from "../../profiles/config.js";
-import { toolPolicy } from "../../profiles/policy.js";
+import type { ProfilesConfig, ToolSetting } from "../../profiles/config.js";
+import { editSetting, toolSetting } from "../../profiles/policy.js";
+import { editToolName } from "../../run/edit.js";
 
 /** How long the Profiles page waits for one MCP server before showing it as unreachable. */
 const DISCOVERY_TIMEOUT_MS = 10_000;
+
+const toResponseSetting = (setting: ToolSetting): ToolPolicySetting =>
+  typeof setting === "string" ? setting : setting.map(({ shownWhen, policy }) => ({ when: shownWhen, policy }));
 
 // Built field by field: the config itself holds secrets.
 function toProfilesResponse(config: ProfilesConfig | null): ProfilesResponse {
@@ -22,7 +26,7 @@ function toProfilesResponse(config: ProfilesConfig | null): ProfilesResponse {
       contextLimit: profile.contextLimit,
       systemPrompt: profile.systemPrompt,
       defaultPolicy: profile.defaultPolicy,
-      mcpServers: [...profile.mcpServers].map(([name, toolPolicies]) => ({ name, toolPolicies })),
+      mcpServers: [...profile.mcpServers].map(([name, tools]) => ({ name, toolPolicies: Object.fromEntries(Object.entries(tools).map(([tool, setting]) => [tool, toResponseSetting(setting)])) })),
     })),
     mcpServers: [...config.mcpServers.values()].map((server) => ({ name: server.name, url: server.displayUrl, authType: server.auth.type })),
   };
@@ -30,17 +34,27 @@ function toProfilesResponse(config: ProfilesConfig | null): ProfilesResponse {
 
 async function checkServer(config: ProfilesConfig, name: string, timeoutMs: number, log: FastifyBaseLogger): Promise<McpServerStatus> {
   const users = [...config.profiles.values()].filter((profile) => profile.mcpServers.has(name));
+  const server = config.mcpServers.get(name)!;
+  const { fileEdits } = server;
   try {
-    const { tools, omittedTools } = await listMcpTools(config.mcpServers.get(name)!, { timeoutMs, redact: config.redact, redactName: config.redactName });
+    const { tools, omittedTools } = await listMcpTools(server, { timeoutMs, redact: config.redact, redactName: config.redactName });
     return {
       status: "reachable",
       tools: tools.map((tool) => ({
         name: tool.name,
         description: tool.description ?? "",
         readOnly: tool.annotations?.readOnlyHint === true,
-        policies: Object.fromEntries(users.map((profile) => [profile.name, toolPolicy(profile, name, tool.name)])),
+        policies: Object.fromEntries(users.map((profile) => [profile.name, toResponseSetting(toolSetting(profile, name, tool.name))])),
       })),
       omittedTools,
+      ...(fileEdits && {
+        fileEdits: {
+          name: editToolName(name),
+          ...fileEdits,
+          missing: [fileEdits.read, fileEdits.write].filter((needed) => !tools.some((tool) => tool.name === needed)),
+          policies: Object.fromEntries(users.map((profile) => [profile.name, toResponseSetting(editSetting(profile, name, fileEdits))])),
+        },
+      }),
     };
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);

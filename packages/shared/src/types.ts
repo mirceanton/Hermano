@@ -21,6 +21,8 @@ export interface RuleSnapshot {
   name: string;
   /** Absent for "manual" delegations (operator-triggered, not caused by any rule). */
   matchers?: LabelMap;
+  /** Only for "manual" delegations: name of the rule whose profile, message template, timeouts and limits were used. */
+  basedOn?: string;
   /** Name of the remote agent that handled an old delegation. */
   agent?: string;
   /** Name of the profile this delegation was routed to, frozen at match time. Absent when there was none. The oldest history also carries it, for Hermes profiles. */
@@ -41,6 +43,16 @@ export interface RuleSnapshot {
 /** Whether the agent may call a tool on its own, only after a human approves, or not at all. */
 export type ToolPolicy = "allow" | "ask" | "deny";
 
+/** A policy for calls whose arguments match. */
+export interface ToolRule {
+  /** Patterns by argument name, as written in the config file: variable references aren't resolved. */
+  when: Record<string, string>;
+  policy: ToolPolicy;
+}
+
+/** What is configured for a tool: one policy for every call, or rules of which the first that matches a call applies. A call that none matches is denied. */
+export type ToolPolicySetting = ToolPolicy | ToolRule[];
+
 /** How Hermano authenticates against an MCP server. The credentials themselves are never returned. */
 export type McpAuthType = "none" | "bearer" | "headers" | "oauth";
 
@@ -48,7 +60,7 @@ export type McpAuthType = "none" | "bearer" | "headers" | "oauth";
 export interface ProfileMcpServer {
   name: string;
   /** Per-tool exceptions exactly as configured, so one naming a tool the server doesn't have can be spotted. */
-  toolPolicies: Record<string, ToolPolicy>;
+  toolPolicies: Record<string, ToolPolicySetting>;
 }
 
 /** A profile from the config file: read-only, and fixed until the next restart. */
@@ -87,7 +99,7 @@ export interface McpToolSummary {
   /** The server's own read-only hint: informational, it never affects the policy. */
   readOnly: boolean;
   /** The policy that applies to the tool in each profile using the server, by profile name. */
-  policies: Record<string, ToolPolicy>;
+  policies: Record<string, ToolPolicySetting>;
 }
 
 /** A tool that isn't used because its name, or that of one of its parameters, contains a configured credential. The credential is blanked out in `name`. */
@@ -96,8 +108,21 @@ export interface OmittedTool {
   reason: "name" | "parameter";
 }
 
+/** Hermano's own tool for exact edits of files, for a server that the config file sets it up for. */
+export interface FileEditsSummary {
+  /** The name the model is offered it under. */
+  name: string;
+  /** The server's tools it uses. */
+  read: string;
+  write: string;
+  /** Those of the two that the server doesn't offer. Without them there are no edits. */
+  missing: string[];
+  /** The policy that applies to edits in each profile using the server, by profile name. */
+  policies: Record<string, ToolPolicySetting>;
+}
+
 /** Whether an MCP server can be reached right now, and the tools it offers. While "checking", ask again shortly. */
-export type McpServerStatus = { status: "checking" } | { status: "reachable"; tools: McpToolSummary[]; omittedTools: OmittedTool[] } | { status: "unreachable"; error: string };
+export type McpServerStatus = { status: "checking" } | { status: "reachable"; tools: McpToolSummary[]; omittedTools: OmittedTool[]; fileEdits?: FileEditsSummary } | { status: "unreachable"; error: string };
 
 export interface AlertTrigger {
   id: number;
@@ -319,12 +344,21 @@ export interface RelatedEpisode {
   latestDelegationOutcome: DelegationOutcome | null;
 }
 
+/** Where delegating an alert by hand sends it, unless another profile is chosen. */
+export interface ManualRoute {
+  /** The profile of the rule, else the default one; null when there is neither. One that a rule names may be missing from the config file. */
+  profile: string | null;
+  /** The rule that matches the alert, whose message template, timeouts and limits are used with `profile`. A disabled one only counts when no enabled one matches. */
+  rule: { name: string; enabled: boolean } | null;
+}
+
 export interface AlertDetail extends AlertListItem {
   triggers: AlertTrigger[];
   delegations: Delegation[];
   timeline: TimelineEvent[];
   /** Other episodes of this same fingerprint, most recent first. */
   relatedEpisodes: RelatedEpisode[];
+  manualRoute: ManualRoute;
 }
 
 /** Aggregates over delegations. Outcomes are counted for finished delegations only. */

@@ -18,7 +18,7 @@ const MAX_TOOL_ERROR_LENGTH = 2_000;
 const TOOL_CALL_TIMEOUT_MS = 5 * 60_000;
 /** How long after the end of a response its result, if it had one, has been handled for sure. */
 const RESPONSE_ENDED_GRACE_MS = 1_000;
-const MAY_HAVE_TAKEN_EFFECT = "the call may still have taken effect";
+const MAY_HAVE_TAKEN_EFFECT = "; the call may still have taken effect";
 
 /** A failure to talk to an MCP server. The message is safe to show: it never contains credentials. */
 export class McpServerError extends Error {
@@ -59,6 +59,13 @@ export interface McpConnection {
    * reaching it, is thrown as an McpServerError; when `signal` aborts, its reason is thrown and the server is told to stop.
    */
   callTool(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<string>;
+  /**
+   * The same for a tool that only reads, whose result is needed as the server sent it. Unlike everything
+   * else, the content has NOT been stripped of credentials: it must not be stored or shown unless clean() leaves it as it is.
+   */
+  readContent(name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult["content"]>;
+  /** Removes configured secrets, and the access tokens this session has used, from a text. */
+  clean(text: string): string;
   /** Ends the session, along with any call in progress. Never throws. */
   close(): Promise<void>;
 }
@@ -85,7 +92,7 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
   const clean = (text: string) => withoutTokens(redact(text), [...sentTokens]);
   const cleanName = (name: string) => withoutTokens(redactName(name), [...sentTokens].filter((token) => mayBeCredential(token)));
   const toError = (err: unknown, maxLength: number) => new McpServerError(clean(describeError(err)).slice(0, maxLength));
-  const toCallError = (err: unknown, { mayHaveArrived }: CallInProgress) => {
+  const toCallError = (err: unknown, { mayHaveArrived }: CallInProgress, doubt: string) => {
     const { message } = toError(err, MAX_TOOL_ERROR_LENGTH);
     // An answer of the server to the call itself. Anything else went wrong underneath.
     if (err instanceof McpError) return new McpServerError(message);
@@ -95,7 +102,7 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
     const refused = status >= 400 && status < 500 && status !== 408 && status !== 499;
     // What servers answer when they don't know the session, e.g. because they were restarted.
     const hint = status === 400 || status === 404 ? ". It refused the call, possibly because it no longer knows the session; the next call uses a new one" : "";
-    return new McpServerError(refused ? `${message}${hint}` : `${message}; ${MAY_HAVE_TAKEN_EFFECT}`, { connectionLost: true });
+    return new McpServerError(refused ? `${message}${hint}` : `${message}${doubt}`, { connectionLost: true });
   };
 
   let timer: NodeJS.Timeout | undefined;
@@ -126,49 +133,53 @@ export async function connectMcpServer(server: McpServerConfig, { timeoutMs, red
     if (err.message.startsWith("Maximum reconnection attempts")) callInProgress.getStore()?.onResponseEnded();
   };
 
+  /** Makes a call. `doubt` is added to an error that leaves open whether the server has handled it. */
+  const call = async (name: string, args: Record<string, unknown>, signal: AbortSignal, doubt: string): Promise<CallToolResult> => {
+    signal.throwIfAborted();
+    // Also aborted once the call has ended some other way, e.g. timed out: it must not reach the server after that either.
+    const ended = new AbortController();
+    const callSignal = AbortSignal.any([signal, ended.signal]);
+    // The SDK gets a signal of its own, detached once the call has ended: it never stops listening, and would report finished calls as cancelled too.
+    const cancelled = new AbortController();
+    const cancel = () => cancelled.abort(signal.reason);
+    signal.addEventListener("abort", cancel);
+    let endedTimer: NodeJS.Timeout | undefined;
+    let onResponseEnded = () => {};
+    const responseEnded = new Promise<never>((_resolve, reject) => {
+      onResponseEnded = () => {
+        endedTimer ??= setTimeout(() => reject(new Error("the connection was closed before the result arrived")), RESPONSE_ENDED_GRACE_MS);
+      };
+    });
+    const progress: CallInProgress = { signal: callSignal, mayHaveArrived: false, onResponseEnded };
+    let result: CallToolResult;
+    try {
+      // Not client.callTool(), for the same reason as in connectAndList().
+      const request = callInProgress.run(progress, () =>
+        client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { signal: cancelled.signal, timeout: TOOL_CALL_TIMEOUT_MS }),
+      );
+      result = await Promise.race([request, responseEnded]);
+    } catch (err) {
+      signal.throwIfAborted();
+      if (err instanceof McpError && err.code === ErrorCode.RequestTimeout) {
+        throw new McpServerError(`no result within ${TOOL_CALL_TIMEOUT_MS / 60_000} minutes${doubt}`, { connectionLost: true });
+      }
+      throw toCallError(err, progress, doubt);
+    } finally {
+      progress.onResponseEnded = () => {};
+      clearTimeout(endedTimer);
+      signal.removeEventListener("abort", cancel);
+      ended.abort();
+    }
+    if (result.isError) throw new McpServerError(clean(resultText(result)) || "the tool failed without saying why");
+    return result;
+  };
+
   return {
     tools,
     omittedTools,
-    async callTool(name, args, signal) {
-      signal.throwIfAborted();
-      // Also aborted once the call has ended some other way, e.g. timed out: it must not reach the server after that either.
-      const ended = new AbortController();
-      const callSignal = AbortSignal.any([signal, ended.signal]);
-      // The SDK gets a signal of its own, detached once the call has ended: it never stops listening, and would report finished calls as cancelled too.
-      const cancelled = new AbortController();
-      const cancel = () => cancelled.abort(signal.reason);
-      signal.addEventListener("abort", cancel);
-      let endedTimer: NodeJS.Timeout | undefined;
-      let onResponseEnded = () => {};
-      const responseEnded = new Promise<never>((_resolve, reject) => {
-        onResponseEnded = () => {
-          endedTimer ??= setTimeout(() => reject(new Error("the connection was closed before the result arrived")), RESPONSE_ENDED_GRACE_MS);
-        };
-      });
-      const call: CallInProgress = { signal: callSignal, mayHaveArrived: false, onResponseEnded };
-      let result: CallToolResult;
-      try {
-        // Not client.callTool(), for the same reason as in connectAndList().
-        const request = callInProgress.run(call, () =>
-          client.request({ method: "tools/call", params: { name, arguments: args } }, CallToolResultSchema, { signal: cancelled.signal, timeout: TOOL_CALL_TIMEOUT_MS }),
-        );
-        result = await Promise.race([request, responseEnded]);
-      } catch (err) {
-        signal.throwIfAborted();
-        if (err instanceof McpError && err.code === ErrorCode.RequestTimeout) {
-          throw new McpServerError(`no result within ${TOOL_CALL_TIMEOUT_MS / 60_000} minutes; ${MAY_HAVE_TAKEN_EFFECT}`, { connectionLost: true });
-        }
-        throw toCallError(err, call);
-      } finally {
-        call.onResponseEnded = () => {};
-        clearTimeout(endedTimer);
-        signal.removeEventListener("abort", cancel);
-        ended.abort();
-      }
-      const text = clean(resultText(result));
-      if (result.isError) throw new McpServerError(text || "the tool failed without saying why");
-      return text;
-    },
+    callTool: async (name, args, signal) => clean(resultText(await call(name, args, signal, MAY_HAVE_TAKEN_EFFECT))),
+    readContent: async (name, args, signal) => (await call(name, args, signal, "")).content,
+    clean,
     close: () => disconnect(client, transport),
   };
 }

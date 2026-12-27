@@ -68,6 +68,17 @@ describe("the message to the agent", () => {
     }
   });
 
+  it("is the matching rule's own template for a manual delegation, which is still named manual in it", async () => {
+    const llm = await startLlm(report());
+    const s = setup(llm);
+    const alertId = await s.fire();
+    s.addRule({ messageTemplate: "RULE by {{ruleName}}" });
+    await s.delegate(alertId);
+    await s.finished(alertId);
+
+    expect(prompt(llm)).toBe("RULE by manual");
+  });
+
   it("is the rule's own template if it has one", async () => {
     const llm = await startLlm(report());
     const s = setup(llm);
