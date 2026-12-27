@@ -442,16 +442,44 @@ describe("profile routing", () => {
     // ...but a retry after a rule naming a profile now exists follows that rule.
     createRule(db, { name: "crashloops", matchers: { alertname: "Crash" }, enabled: true, profile: "sre" });
     markManualDelegation(db, alert.id, { defaultProfile: "default" });
-    expect(getLatestDelegation(db, alert.id)!.ruleSnapshot).toEqual({ name: "manual", profile: "sre" });
+    expect(getLatestDelegation(db, alert.id)!.ruleSnapshot).toEqual({ name: "manual", profile: "sre", basedOn: "crashloops" });
   });
 
-  it("ignores a disabled rule's profile for a manual delegation", () => {
+  it("routes a manual delegation by a disabled rule only when no enabled one matches", () => {
     const db = createTestDb();
-    createRule(db, { name: "crashloops", matchers: { alertname: "Crash" }, enabled: false, profile: "sre" });
-    processWebhook(db, firingPayload("fp1", "Crash"));
+    createRule(db, { name: "crashloops", matchers: { alertname: "Crash", severity: "critical" }, enabled: false, profile: "sre" });
+    processWebhook(db, firingPayload("fp1", "Crash"), "default");
     const alert = getActiveAlert(db, "fp1");
+    expect(getLatestDelegation(db, alert.id)).toBeNull();
 
     markManualDelegation(db, alert.id, { defaultProfile: "default" });
-    expect(getLatestDelegation(db, alert.id)!.ruleSnapshot.profile).toBe("default");
+    expect(getLatestDelegation(db, alert.id)!.ruleSnapshot).toEqual({ name: "manual", profile: "sre", basedOn: "crashloops" });
+    markDispatchFailed(db, getLatestDelegation(db, alert.id)!.id, "boom");
+
+    // Broader, but it is the one that delegates such alerts now.
+    createRule(db, { name: "all critical", matchers: { severity: "critical" }, enabled: true, profile: "ops" });
+    markManualDelegation(db, alert.id, { defaultProfile: "default" });
+    expect(getLatestDelegation(db, alert.id)!.ruleSnapshot).toEqual({ name: "manual", profile: "ops", basedOn: "all critical" });
+  });
+
+  it("applies the matching rule's settings to a manual delegation, but not its yolo mode, unless another profile is chosen", () => {
+    const db = createTestDb();
+    const settings = { messageTemplate: "RULE", dispatchTimeoutMs: 1, awaitingInputTimeoutMs: 2, maxTurns: 3, maxTokens: 4 };
+    createRule(db, { name: "crashloops", matchers: { alertname: "Crash" }, enabled: false, profile: "sre", yolo: true, ...settings });
+    processWebhook(db, firingPayload("fp1", "Crash"));
+    const alert = getActiveAlert(db, "fp1");
+    const delegate = (opts: Parameters<typeof markManualDelegation>[2]) => {
+      markManualDelegation(db, alert.id, { defaultProfile: "default", ...opts });
+      const { id, ruleId, ruleSnapshot } = getLatestDelegation(db, alert.id)!;
+      markDispatchFailed(db, id, "boom");
+      expect(ruleId).toBeNull();
+      return ruleSnapshot;
+    };
+
+    const based = { name: "manual", profile: "sre", basedOn: "crashloops", ...settings };
+    expect(delegate({})).toEqual(based);
+    expect(delegate({ profile: "sre" })).toEqual(based);
+    expect(delegate({ yolo: true })).toEqual({ ...based, yolo: true });
+    expect(delegate({ profile: "default" })).toEqual({ name: "manual", profile: "default" });
   });
 });

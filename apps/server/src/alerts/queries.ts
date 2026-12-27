@@ -11,7 +11,7 @@ import type {
 import type { DbClient } from "../db/client.js";
 import { alerts, delegationEntries, type AlertRow, type AlertTriggerRow, type DelegationEntryRow, type DelegationRow } from "../db/schema.js";
 import { slotShortage } from "../delegate/slots.js";
-import { getAlertTriggers, getDelegationsForAlert, getLatestDelegation } from "../delegate/queries.js";
+import { getAlertTriggers, getDelegationsForAlert, getLatestDelegation, manualRoute } from "../delegate/queries.js";
 
 export const HISTORY_PAGE_SIZE = 25;
 
@@ -171,10 +171,12 @@ export function getLatestAlert(db: DbClient): AlertRow | null {
   return db.select().from(alerts).orderBy(desc(alerts.updatedAt), desc(alerts.id)).limit(1).get() ?? null;
 }
 
-export function getAlertDetail(db: DbClient, id: number): AlertDetail | null {
+/** `defaultProfile` names the config file's default profile, if any. */
+export function getAlertDetail(db: DbClient, id: number, defaultProfile: string | null = null): AlertDetail | null {
   const alert = getAlertById(db, id);
   if (!alert) return null;
 
+  const { rule, profile } = manualRoute(db, alert.labels, defaultProfile);
   const triggers = getAlertTriggers(db, alert.id);
   const delegationRows = getDelegationsForAlert(db, alert.id);
   const replies = delegationRows.length
@@ -191,5 +193,6 @@ export function getAlertDetail(db: DbClient, id: number): AlertDetail | null {
     delegations: delegationRows.map((row) => toDelegation(db, row)),
     timeline: buildTimeline(triggers, delegationRows, replies),
     relatedEpisodes: getRelatedEpisodes(db, alert),
+    manualRoute: { profile, rule: rule && { name: rule.name, enabled: rule.enabled } },
   };
 }

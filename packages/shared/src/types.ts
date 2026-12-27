@@ -21,6 +21,8 @@ export interface RuleSnapshot {
   name: string;
   /** Absent for "manual" delegations (operator-triggered, not caused by any rule). */
   matchers?: LabelMap;
+  /** Only for "manual" delegations: name of the rule whose profile, message template, timeouts and limits were used. */
+  basedOn?: string;
   /** Name of the remote agent that handled an old delegation. */
   agent?: string;
   /** Name of the profile this delegation was routed to, frozen at match time. Absent when there was none. The oldest history also carries it, for Hermes profiles. */
@@ -329,12 +331,21 @@ export interface RelatedEpisode {
   latestDelegationOutcome: DelegationOutcome | null;
 }
 
+/** Where delegating an alert by hand sends it, unless another profile is chosen. */
+export interface ManualRoute {
+  /** The profile of the rule, else the default one; null when there is neither. One that a rule names may be missing from the config file. */
+  profile: string | null;
+  /** The rule that matches the alert, whose message template, timeouts and limits are used with `profile`. A disabled one only counts when no enabled one matches. */
+  rule: { name: string; enabled: boolean } | null;
+}
+
 export interface AlertDetail extends AlertListItem {
   triggers: AlertTrigger[];
   delegations: Delegation[];
   timeline: TimelineEvent[];
   /** Other episodes of this same fingerprint, most recent first. */
   relatedEpisodes: RelatedEpisode[];
+  manualRoute: ManualRoute;
 }
 
 /** Aggregates over delegations. Outcomes are counted for finished delegations only. */

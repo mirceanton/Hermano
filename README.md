@@ -118,7 +118,7 @@ A rule delegates every alert that has all of its labels, e.g. `alertname=KubePod
 
 ![Rules page](.github/assets/rules.png)
 
-- A rule can be disabled. It then matches nothing, until you enable it again.
+- A rule can be disabled. It then delegates nothing by itself, until you enable it again. It can still suggest the profile for a [manual delegation](#manual-delegations).
 - Values must match exactly, and every rule needs at least one matcher. To delegate most alerts, use a broad one such as `severity=critical`.
 - **If several rules match, the one with the most matchers wins**, then the older one. A narrow rule is therefore an exception to a broad one.
 - An alert is delegated automatically once per episode. A new rule also applies to alerts that are already firing, with Alertmanager's next notification about them, unless they were delegated before.
@@ -135,7 +135,14 @@ A rule can also set:
 
 These are frozen onto a delegation when the rule matches, so editing the rule doesn't change delegations that exist. Only its message template is read when the run starts.
 
-**Manual delegations** (*Delegate now*, *Delegate again* and *Retry*) use the profile of the rule that matches the alert, if any, but none of its other settings. Only active alerts can be delegated.
+### Manual delegations
+
+You can delegate any active alert by hand, with *Delegate now*, *Delegate again* or *Retry*. It goes to the profile of the rule that matches the alert, or to the default profile if none does. Enabled rules come first, as for automatic delegations. If only disabled ones match, the best of those is used.
+
+- The rule's message template, timeouts and limits apply too, as they were when you delegated. Its yolo mode doesn't: tick the checkbox if you want it.
+- On the alert page, you can choose another profile. The rule's settings are then left out, since they are meant for its own profile.
+- If the rule names a profile that is no longer in the config file, the delegation ends as `dispatch_failed`, as an automatic one would. The alert page warns about it, so that you can choose another one.
+- In the history, it shows up as *Manual*, and the delegation's page names the rule it was based on, if any.
 
 ## Config file
 

@@ -45,6 +45,7 @@ export function DelegationHeader({ conversation: { delegation, alertName, alertA
       <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
         <Field label="Rule" title={manual ? undefined : "As it was when this delegation was created. It may have been changed or deleted since."}>
           {manual ? "Manual delegation" : rule.name}
+          {rule.basedOn && <span className="block text-xs text-muted-foreground">based on rule “{rule.basedOn}”</span>}
         </Field>
         {agent && <Field label={rule.agent ? "Agent" : "Profile"}>{agent}</Field>}
         <TimeField label="Delegated" at={delegatedAt} />
