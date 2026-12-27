@@ -1,257 +1,113 @@
-import type { FileEditsSummary, McpServerSummary, McpToolSummary, Profile, ToolPolicy, ToolPolicySetting } from "@hermano/shared"
-import { RefreshCw, TriangleAlert } from "lucide-react"
-import type { ReactNode } from "react"
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Badge } from "@/components/ui/badge"
-import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import type { McpServerSummary, Profile } from "@hermano/shared"
+import { Tabs } from "@base-ui/react/tabs"
+import { useSearchParams } from "react-router"
+import { FilterChips } from "@/components/filter-chips"
+import { PageHeader } from "@/components/page-header"
+import { SystemPrompt } from "@/components/profiles/system-prompt"
+import { ToolPolicies, UnusedServers } from "@/components/profiles/tool-policies"
 import { Skeleton } from "@/components/ui/skeleton"
-import { useMcpServerStatus, useProfiles, useRecheckMcpServer } from "@/lib/queries"
+import { useMcpServerStatuses, useProfiles } from "@/lib/queries"
 
-const POLICY_VARIANT = { allow: "default", ask: "secondary", deny: "destructive" } as const
+const TAB = "-mb-px min-h-9.5 border-b-2 border-transparent py-2 font-semibold text-muted-foreground hover:text-foreground data-active:border-foreground data-active:text-foreground max-md:min-h-11"
 
-const AUTH_LABEL = { none: "no auth", bearer: "bearer token", headers: "custom headers", oauth: "OAuth2 client credentials" } as const
-
-function PolicyBadge({ policy }: { policy: ToolPolicy }) {
-  return <Badge variant={POLICY_VARIANT[policy]}>{policy}</Badge>
-}
-
-/** A tool's policy or, if it depends on the arguments, its rules in the order they are tried. */
-function PolicySetting({ setting }: { setting: ToolPolicySetting }) {
-  if (typeof setting === "string") return <PolicyBadge policy={setting} />
-  return (
-    <ol className="flex min-w-48 flex-col gap-1.5">
-      {setting.map(({ when, policy }, i) => (
-        <li key={i} className="flex items-start gap-2">
-          <PolicyBadge policy={policy} />
-          <span className="flex flex-col">
-            {Object.entries(when).map(([argument, pattern]) => (
-              <code key={argument} className="text-xs break-all whitespace-pre-wrap">
-                {argument}: {pattern || '""'}
-              </code>
-            ))}
-          </span>
-        </li>
-      ))}
-      <li className="flex items-start gap-2 text-xs text-muted-foreground">
-        <PolicyBadge policy="deny" />
-        any other arguments
-      </li>
-    </ol>
-  )
-}
-
-/** A server's tools; the policy column is only shown for a server used by a profile. */
-function ToolTable({ tools, profile }: { tools: McpToolSummary[]; profile?: Profile }) {
-  if (tools.length === 0) return <p className="text-sm text-muted-foreground">This server offers no tools.</p>
-  return (
-    <div className="overflow-x-auto rounded-lg border">
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="border-b bg-muted/50 text-left text-xs text-muted-foreground uppercase">
-            <th className="px-3 py-2 font-medium">Tool</th>
-            <th className="px-3 py-2 font-medium">Description</th>
-            {profile && <th className="px-3 py-2 font-medium">Policy</th>}
-          </tr>
-        </thead>
-        <tbody>
-          {tools.map((tool) => (
-            <tr key={tool.name} className="border-b align-top last:border-b-0">
-              <td className="px-3 py-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <code className="text-xs">{tool.name}</code>
-                  {tool.readOnly && (
-                    <Badge variant="outline" title="Claimed by the server; it doesn't affect the policy">
-                      read-only
-                    </Badge>
-                  )}
-                </div>
-              </td>
-              <td className="px-3 py-2 text-muted-foreground">
-                <p className="line-clamp-2 min-w-40" title={tool.description}>
-                  {tool.description || "—"}
-                </p>
-              </td>
-              {profile && (
-                <td className="px-3 py-2">
-                  <PolicySetting setting={tool.policies[profile.name] ?? profile.defaultPolicy} />
-                </td>
-              )}
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  )
-}
-
-/** Hermano's own tool for exact edits, which isn't among the server's. */
-function FileEdits({ edits, profile }: { edits: FileEditsSummary; profile?: Profile }) {
-  if (edits.missing.length > 0) {
-    return <p className="text-sm break-words text-destructive">The config file turns on file edits, but this server doesn't have the tools for it, or they can't be used: {edits.missing.join(", ")}</p>
-  }
-  return (
-    <div className="flex flex-wrap items-start gap-x-3 gap-y-1.5 rounded-lg border px-3 py-2 text-sm">
-      <code className="text-xs leading-5">{edits.name}</code>
-      <span className="text-muted-foreground">
-        Hermano's own tool for exact edits of files, using <code className="text-xs">{edits.read}</code>, whose policy applies as well, and <code className="text-xs">{edits.write}</code>
-      </span>
-      {profile && <PolicySetting setting={edits.policies[profile.name] ?? "deny"} />}
-    </div>
-  )
-}
-
-function McpServerSection({ server, profile }: { server: McpServerSummary; profile?: Profile }) {
-  const { data, error } = useMcpServerStatus(server.name)
-  const recheck = useRecheckMcpServer(server.name)
-
-  const problem = data?.status === "unreachable" ? data.error : (recheck.error ?? error)?.message
-  const checking = !problem && data?.status !== "reachable"
-  const tools = data?.status === "reachable" ? data.tools : undefined
-  const exceptions = profile?.mcpServers.find((s) => s.name === server.name)?.toolPolicies ?? {}
-  const omitted = data?.status === "reachable" ? data.omittedTools : []
-  const unmatched = tools ? Object.keys(exceptions).filter((name) => ![...tools, ...omitted].some((tool) => tool.name === name)) : []
-
-  return (
-    <section className="flex flex-col gap-2" aria-label={`MCP server ${server.name}`}>
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <h3 className="text-sm font-medium">{server.name}</h3>
-        {checking ? (
-          <Badge variant="outline">connecting…</Badge>
-        ) : (
-          <Badge variant={problem ? "destructive" : "default"}>{problem ? "unreachable" : "reachable"}</Badge>
-        )}
-        <span className="text-xs break-all text-muted-foreground">
-          {server.url} · {AUTH_LABEL[server.authType]}
-        </span>
-        <Button
-          variant="ghost"
-          size="icon-sm"
-          className="ml-auto"
-          aria-label={`Check ${server.name} again`}
-          disabled={checking || recheck.isPending}
-          onClick={() => recheck.mutate()}
-        >
-          <RefreshCw className={checking || recheck.isPending ? "size-3.5 animate-spin" : "size-3.5"} />
-        </Button>
-      </div>
-      {checking && <Skeleton className="h-10" />}
-      {problem && <p className="text-sm break-words text-destructive">{problem}</p>}
-      {tools && (tools.length > 0 || omitted.length === 0) && <ToolTable tools={tools} profile={profile} />}
-      {data?.status === "reachable" && data.fileEdits && <FileEdits edits={data.fileEdits} profile={profile} />}
-      {omitted.length > 0 && (
-        <p className="text-sm break-words text-destructive">
-          {omitted.length === 1 ? "1 tool can't be used" : `${omitted.length} tools can't be used`}, because a name contains a configured credential:{" "}
-          {omitted.map(({ name, reason }) => (reason === "name" ? name : `${name} (in a parameter's name)`)).join(", ")}
-        </p>
-      )}
-      {unmatched.length > 0 && (
-        <p className="text-sm text-destructive">
-          The config file sets a policy for tools this server doesn't have{omitted.length > 0 && ", or that can't be used"}: {unmatched.join(", ")}
-        </p>
-      )}
-    </section>
-  )
-}
-
-function Fact({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div>
-      <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="mt-0.5 text-sm">{children}</dd>
-    </div>
-  )
-}
-
-function ProfileCard({ profile, servers }: { profile: Profile; servers: McpServerSummary[] }) {
+function ProfileView({ profile, servers, unused, tab, onTabChange }: {
+  profile: Profile
+  servers: McpServerSummary[]
+  unused: McpServerSummary[]
+  tab: string
+  onTabChange: (tab: string) => void
+}) {
   const used = profile.mcpServers.flatMap(({ name }) => servers.find((server) => server.name === name) ?? [])
+  const statuses = useMcpServerStatuses(used.map((server) => server.name))
+  const isCounted = statuses.every((status) => status && status.status !== "checking")
+  const toolCount = statuses.reduce(
+    (sum, status) => (status?.status === "reachable" ? sum + status.tools.length + (status.fileEdits && status.fileEdits.missing.length === 0 ? 1 : 0) : sum),
+    0,
+  )
+
   return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="flex items-center gap-2">
-          <h2>{profile.name}</h2>
-          {profile.isDefault && <Badge variant="secondary">default</Badge>}
-        </CardTitle>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-5">
-        <dl className="flex flex-wrap gap-x-10 gap-y-3">
-          <Fact label="Model">{profile.model}</Fact>
-          <Fact label="Context limit">{profile.contextLimit.toLocaleString("en-US")} tokens</Fact>
-          <Fact label="LLM connection">{profile.llm}</Fact>
-          <Fact label="Default policy">
-            <PolicyBadge policy={profile.defaultPolicy} />
-          </Fact>
-        </dl>
-        <div>
-          <p className="text-xs text-muted-foreground">System prompt</p>
-          <pre className="mt-1 max-h-60 overflow-y-auto rounded-lg bg-muted p-3 font-sans text-sm break-words whitespace-pre-wrap">
-            {profile.systemPrompt}
-          </pre>
-        </div>
-        {used.length === 0 && <p className="text-sm text-muted-foreground">This profile uses no MCP servers.</p>}
-        {used.map((server) => (
-          <McpServerSection key={server.name} server={server} profile={profile} />
-        ))}
-      </CardContent>
-    </Card>
+    <>
+      <p className="mt-3 break-words text-muted-foreground">
+        {profile.model} through {profile.llm}, with {profile.contextLimit.toLocaleString("en-US")} tokens of context.
+        {profile.isDefault && " This is the default profile."}
+      </p>
+      <Tabs.Root value={tab} onValueChange={onTabChange}>
+        <Tabs.List className="mt-3 flex gap-5 border-b" aria-label={`Profile ${profile.name}`}>
+          <Tabs.Tab value="tools" className={TAB}>
+            Tools{isCounted && ` ${toolCount}`}
+          </Tabs.Tab>
+          <Tabs.Tab value="prompt" className={TAB}>
+            System prompt
+          </Tabs.Tab>
+        </Tabs.List>
+        <Tabs.Panel value="tools" className="mt-3.5">
+          <ToolPolicies profile={profile} servers={used} />
+          {unused.length > 0 && <UnusedServers servers={unused} />}
+        </Tabs.Panel>
+        <Tabs.Panel value="prompt" className="mt-3.5">
+          <SystemPrompt prompt={profile.systemPrompt} />
+        </Tabs.Panel>
+      </Tabs.Root>
+    </>
   )
 }
 
 export function ProfilesPage() {
   const { data, isPending, error } = useProfiles()
+  const [searchParams, setSearchParams] = useSearchParams()
 
+  const profiles = data?.profiles.toSorted((a, b) => Number(b.isDefault) - Number(a.isDefault)) ?? []
+  const profile = profiles.find(({ name }) => name === searchParams.get("profile")) ?? profiles[0]
   const unused = data?.mcpServers.filter((server) => !data.profiles.some((p) => p.mcpServers.some((s) => s.name === server.name))) ?? []
+
+  function setParam(name: string, value: string | null) {
+    setSearchParams(
+      (params) => {
+        if (value === null) params.delete(name)
+        else params.set(name, value)
+        return params
+      },
+      { replace: true },
+    )
+  }
 
   return (
     <div>
-      <div className="mb-6">
-        <h1 className="text-xl font-semibold">Profiles</h1>
-        <p className="mt-1 max-w-lg text-sm text-muted-foreground">
-          The LLM, prompt, MCP servers and tool policies defined in the config file. They are read-only here: edit the file and
-          restart Hermano to change them.
-        </p>
-      </div>
+      <PageHeader title="Profiles" description="Everything here comes from the config file. To change it, edit the file and restart Hermano." />
 
       {isPending && <Skeleton className="h-60" />}
-
       {error && (
-        <Alert variant="destructive">
-          <TriangleAlert />
-          <AlertTitle>Couldn't load the profiles</AlertTitle>
-          <AlertDescription>{error.message}</AlertDescription>
-        </Alert>
+        <p role="alert" className="text-critical">
+          Couldn't load the profiles: {error.message}
+        </p>
       )}
 
       {data && !data.configured && (
-        <p className="text-sm text-muted-foreground">
-          No config file is set. Point <code className="rounded bg-muted px-1 py-0.5">HERMANO_CONFIG_FILE</code> at a YAML file to
-          define profiles.
+        <p className="text-muted-foreground">
+          No config file is set. Point <code className="text-[13px] text-foreground">HERMANO_CONFIG_FILE</code> at a YAML file to define profiles.
         </p>
       )}
-      {data?.configured && data.profiles.length === 0 && (
-        <p className="mb-4 text-sm text-muted-foreground">The config file defines no profiles yet.</p>
-      )}
+      {data?.configured && profiles.length === 0 && <p className="text-muted-foreground">The config file defines no profiles yet.</p>}
 
-      {data && (
-        <div className="flex flex-col gap-4">
-          {data.profiles.map((profile) => (
-            <ProfileCard key={profile.name} profile={profile} servers={data.mcpServers} />
-          ))}
-          {unused.length > 0 && (
-            <Card>
-              <CardHeader>
-                <CardTitle>
-                  <h2>MCP servers not used by any profile</h2>
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="flex flex-col gap-5">
-                {unused.map((server) => (
-                  <McpServerSection key={server.name} server={server} />
-                ))}
-              </CardContent>
-            </Card>
-          )}
-        </div>
+      {profile ? (
+        <>
+          <FilterChips
+            label="Profile"
+            options={profiles.map(({ name, isDefault }) => ({ value: name, label: isDefault && profiles.length > 1 ? `${name} (default)` : name }))}
+            value={profile.name}
+            onChange={(name) => setParam("profile", name)}
+          />
+          <ProfileView
+            key={profile.name}
+            profile={profile}
+            servers={data?.mcpServers ?? []}
+            unused={unused}
+            tab={searchParams.get("tab") === "prompt" ? "prompt" : "tools"}
+            onTabChange={(tab) => setParam("tab", tab === "prompt" ? tab : null)}
+          />
+        </>
+      ) : (
+        unused.length > 0 && <UnusedServers servers={unused} />
       )}
     </div>
   )

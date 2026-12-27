@@ -6,7 +6,7 @@ import { McpServerError } from "../mcp/client.js";
 import { inputQuestion } from "./approval.js";
 import { accessTo, findBuiltin, offeredTools } from "./builtins.js";
 import { toMessages, underestimate } from "./context.js";
-import { LlmError, type LlmClient, type LlmTurn } from "./llm.js";
+import { LlmError, turnText, type LlmClient, type LlmTurn } from "./llm.js";
 import { reachedLimits } from "./limits.js";
 import { LIMIT_RESULT, REPORT_REMINDER, UNKNOWN_RESULT } from "./prompt.js";
 import { isValidQuestion } from "./requests.js";
@@ -183,8 +183,8 @@ async function executeCall({ db, delegationId, tools, signal }: RunContext, call
 function lastWords(run: RunState): string | null {
   for (const step of [...run.steps].reverse()) {
     if (step.kind !== "turn") continue;
-    const text = typeof step.message.content === "string" ? step.message.content.trim() : "";
-    if (text || step.message.refusal) return text || step.message.refusal!;
+    const text = turnText(step.message);
+    if (text) return text;
   }
   return null;
 }

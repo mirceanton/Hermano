@@ -65,6 +65,32 @@ export function formatMs(ms: number): string {
   return parts.join(" ")
 }
 
+/** A length of time in its largest unit, e.g. "21m", for where there is little room. */
+export function formatShortMs(ms: number): string {
+  if (ms < MINUTE) return "<1m"
+  if (ms < HOUR) return `${Math.floor(ms / MINUTE)}m`
+  if (ms < DAY) return `${Math.floor(ms / HOUR)}h`
+  return `${Math.floor(ms / DAY)}d`
+}
+
+/** A length of time to the minute, e.g. "3h 10m" or "2d 4h". */
+export function formatSpan(ms: number): string {
+  if (ms < MINUTE) return "<1m"
+  const [days, hours, minutes] = [Math.floor(ms / DAY), Math.floor((ms % DAY) / HOUR), Math.floor((ms % HOUR) / MINUTE)]
+  const parts = days > 0 ? [`${days}d`, hours > 0 && `${hours}h`] : [hours > 0 && `${hours}h`, minutes > 0 && `${minutes}m`]
+  return parts.filter(Boolean).join(" ")
+}
+
+/** What an alert is about, in its own words if it has a summary. */
+export function alertTitle(alert: { alertName: string; annotations: Record<string, string> }): string {
+  return alert.annotations["summary"]?.trim() || alert.alertName
+}
+
+/** A tool as "server / tool", from the name it is offered to the model under. */
+export function toolLabel(offeredName: string): string {
+  return offeredName.replace("__", " / ")
+}
+
 /** Caps s at max characters (appending an ellipsis if cut), so preview text stays a predictable length. */
 export function truncate(s: string, max: number): string {
   const chars = Array.from(s.trim())

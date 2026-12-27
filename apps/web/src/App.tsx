@@ -5,10 +5,11 @@ import { AlertDetailPage } from "@/routes/alert-detail"
 import { AlertsHistoryPage } from "@/routes/alerts-history"
 import { DelegationDetailPage } from "@/routes/delegation-detail"
 import { DelegationsPage } from "@/routes/delegations"
-import { OverviewPage } from "@/routes/overview"
+import { InboxPage } from "@/routes/inbox"
 import { ProfilesPage } from "@/routes/profiles"
 import { RulesPage } from "@/routes/rules"
 import { SettingsPage } from "@/routes/settings"
+import { UsagePage } from "@/routes/usage"
 
 export default function App() {
   return (
@@ -20,13 +21,14 @@ export default function App() {
           </AuthGate>
         }
       >
-        <Route index element={<OverviewPage />} />
+        <Route index element={<InboxPage />} />
         <Route path="alerts" element={<AlertsHistoryPage />} />
         <Route path="alerts/:id" element={<AlertDetailPage />} />
         <Route path="delegations" element={<DelegationsPage />} />
         <Route path="delegations/:id" element={<DelegationDetailPage />} />
         <Route path="rules" element={<RulesPage />} />
         <Route path="profiles" element={<ProfilesPage />} />
+        <Route path="usage" element={<UsagePage />} />
         <Route path="settings" element={<SettingsPage />} />
       </Route>
     </Routes>

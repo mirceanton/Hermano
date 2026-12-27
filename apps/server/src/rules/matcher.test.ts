@@ -1,7 +1,6 @@
-import { matchesLabels, labelMapsEqual } from "@hermano/shared";
+import { labelMapsEqual, matchesLabels, matchRule } from "@hermano/shared";
 import { describe, expect, it } from "vitest";
 import type { DelegationRuleRow } from "../db/schema.js";
-import { matchRule } from "./matcher.js";
 
 describe("matchesLabels", () => {
   const labels = { alertname: "KubePodCrashLooping", severity: "critical", namespace: "default" };

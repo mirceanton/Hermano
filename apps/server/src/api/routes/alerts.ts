@@ -1,6 +1,6 @@
 import type { FastifyInstance } from "fastify";
-import type { AlertDetail, AlertListItem, Paginated } from "@hermano/shared";
-import { getAlertById, getAlertDetail, HISTORY_PAGE_SIZE, listActiveAlerts, listResolvedAlerts } from "../../alerts/queries.js";
+import type { AlertDetail, AlertHistoryPage, AlertListItem, Paginated } from "@hermano/shared";
+import { getAlertById, getAlertDetail, HISTORY_PAGE_SIZE, isAlertHandling, isAlertHistorySort, listActiveAlerts, listResolvedAlerts } from "../../alerts/queries.js";
 import type { Config } from "../../config.js";
 import type { DbClient } from "../../db/client.js";
 import { cancelDelegation, dispatch } from "../../delegate/delegate.js";
@@ -11,25 +11,30 @@ import { parsePage, parseTextFilter } from "../list-query.js";
 export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: Config): void {
   const defaultProfile = defaultProfileName(config.profiles);
 
-  app.get<{ Querystring: { status?: string; page?: string; severity?: string; search?: string } }>("/api/alerts", async (request): Promise<Paginated<AlertListItem>> => {
+  type ListQuery = { status?: string; page?: string; severity?: string; search?: string; handling?: string; sort?: string; order?: string };
+  app.get<{ Querystring: ListQuery }>("/api/alerts", async (request): Promise<Paginated<AlertListItem> | AlertHistoryPage> => {
     const status = request.query.status === "resolved" ? "resolved" : "firing";
 
     if (status === "firing") {
-      const data = listActiveAlerts(db);
+      const data = listActiveAlerts(db, config);
       return { data, total: data.length, page: 1, pageSize: data.length || 1 };
     }
 
     const page = parsePage(request.query.page, HISTORY_PAGE_SIZE);
-    const { data, total } = listResolvedAlerts(db, page, {
+    const { handling, sort, order } = request.query;
+    const history = listResolvedAlerts(db, config, page, {
       severity: parseTextFilter(request.query.severity),
       search: parseTextFilter(request.query.search),
+      handling: isAlertHandling(handling) ? handling : undefined,
+      sort: isAlertHistorySort(sort) ? sort : undefined,
+      order: order === "asc" || order === "desc" ? order : undefined,
     });
-    return { data, total, page, pageSize: HISTORY_PAGE_SIZE };
+    return { ...history, page, pageSize: HISTORY_PAGE_SIZE };
   });
 
   app.get<{ Params: { id: string } }>("/api/alerts/:id", async (request, reply) => {
     const id = Number.parseInt(request.params.id, 10);
-    const detail = getAlertDetail(db, id, defaultProfile);
+    const detail = getAlertDetail(db, config, id);
     if (!detail) {
       reply.code(404).send({ error: "alert not found" });
       return;
@@ -69,7 +74,7 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
       throw err;
     }
 
-    return getAlertDetail(db, id, defaultProfile)! satisfies AlertDetail;
+    return getAlertDetail(db, config, id)! satisfies AlertDetail;
   });
 
   app.post<{ Params: { id: string } }>("/api/alerts/:id/delegation/cancel", async (request, reply) => {
@@ -90,6 +95,6 @@ export function registerAlertRoutes(app: FastifyInstance, db: DbClient, config: 
       throw err;
     }
 
-    return getAlertDetail(db, id, defaultProfile)! satisfies AlertDetail;
+    return getAlertDetail(db, config, id)! satisfies AlertDetail;
   });
 }

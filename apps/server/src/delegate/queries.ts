@@ -1,8 +1,10 @@
-import { and, count, desc, eq, or, sql } from "drizzle-orm";
+import { and, count, desc, eq, or, sql, type SQL } from "drizzle-orm";
 import type { RunLimits } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import { containsText } from "../db/search.js";
 import {
+  agentRunMessages,
+  agentRunToolCalls,
   alertTriggers,
   alerts,
   delegationRules,
@@ -11,8 +13,7 @@ import {
   type DelegationRow,
   type DelegationRuleRow,
 } from "../db/schema.js";
-import { DELEGATION_OUTCOMES, outcomeIs, type AgentDelegationOutcome, type DelegationOutcome, type DelegationOutcomeStats, type DelegationState, type LabelMap } from "@hermano/shared";
-import { matchRule } from "../rules/matcher.js";
+import { DELEGATION_OUTCOMES, matchRule, outcomeIs, type AgentDelegationOutcome, type DelegationOutcome, type DelegationOutcomeStats, type DelegationState, type LabelMap } from "@hermano/shared";
 
 export class DelegationNotFoundError extends Error {
   constructor() {
@@ -65,6 +66,25 @@ export function getLatestDelegation(db: Pick<DbClient, "select">, alertId: numbe
       .limit(1)
       .get() ?? null
   );
+}
+
+/** For a query over alerts: the ID of the delegation that getLatestDelegation() returns, null if there is none. */
+export function latestDelegationId(): SQL<number | null> {
+  return sql`(select latest.id from ${delegations} latest where latest.alert_id = ${alerts.id} order by latest.delegated_at desc, latest.id desc limit 1)`;
+}
+
+/** The tool a run called last, whether or not the call has been made yet; null if it hasn't called any. */
+export function getLastToolName(db: DbClient, delegationId: number): string | null {
+  // Calls are stored with their turn, so the last one is of the last turn that has any. In this order it is the first row the indexes lead to.
+  const last = db
+    .select({ name: agentRunToolCalls.name })
+    .from(agentRunMessages)
+    .innerJoin(agentRunToolCalls, eq(agentRunToolCalls.messageId, agentRunMessages.id))
+    .where(eq(agentRunMessages.delegationId, delegationId))
+    .orderBy(desc(agentRunMessages.id), desc(agentRunToolCalls.id))
+    .limit(1)
+    .get();
+  return last?.name ?? null;
 }
 
 /**

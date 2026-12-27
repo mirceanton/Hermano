@@ -41,7 +41,7 @@ function MarkdownImage({ alt, src }: { alt?: string | undefined; src?: unknown }
  */
 export function SummaryMarkdown({ text }: { text: string }) {
   return (
-    <div className="flex flex-col gap-2 text-sm leading-relaxed [&_a]:text-primary [&_a]:underline [&_code]:rounded [&_code]:bg-muted [&_code]:px-1 [&_code]:py-0.5 [&_code]:text-xs [&_h1]:font-heading [&_h1]:text-base [&_h1]:font-semibold [&_h2]:font-heading [&_h2]:text-base [&_h2]:font-semibold [&_h3]:font-semibold [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:leading-relaxed [&_strong]:font-semibold [&_ul]:list-disc [&_ul]:pl-5">
+    <div className="flex min-w-0 flex-col gap-2 leading-normal wrap-anywhere [&_a]:underline [&_a]:underline-offset-[3px] [&_code]:font-mono [&_code]:text-[13px] [&_:is(h1,h2,h3,h4)]:font-semibold [&_li>:is(ol,ul)]:mt-1 [&_ol]:list-decimal [&_ol]:pl-5 [&_pre]:overflow-x-auto [&_pre]:rounded-md [&_pre]:bg-well [&_pre]:px-3 [&_pre]:py-2 [&_strong]:font-semibold [&_ul]:list-disc [&_ul]:pl-5">
       <ReactMarkdown
         components={{
           a: ({ node: _node, ...props }) => <MarkdownLink {...props} />,

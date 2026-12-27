@@ -1,16 +1,16 @@
 import { escapeDeceptive, escapeDeceptiveProse, type HitlQuestion, type HitlRequest, type HitlSignIn, type HitlTool, type SignInRequestPart } from "@hermano/shared"
-import { ExternalLink, KeyRound, ShieldQuestion } from "lucide-react"
 import { ToolArgs } from "@/components/tool-args"
+import { toolLabel } from "@/lib/format"
 
 /** The link an MCP server asked to open to sign in, with the server that asked. Only found in old conversations. */
 export function SignInLink({ signIn }: { signIn: HitlSignIn }) {
   return (
-    <div className="flex flex-col gap-1 text-sm">
+    <div className="flex flex-col gap-1">
       <div>
         <code>{signIn.server || "An MCP server"}</code> asked for a sign-in{signIn.message ? `: ${signIn.message}` : ""}
       </div>
-      <a href={signIn.url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 break-all text-primary underline-offset-4 hover:underline">
-        <ExternalLink className="size-3.5 shrink-0" /> {signIn.url}
+      <a href={signIn.url} target="_blank" rel="noopener noreferrer" className="break-all underline decoration-input underline-offset-[3px] hover:decoration-current">
+        {signIn.url}
       </a>
     </div>
   )
@@ -19,8 +19,8 @@ export function SignInLink({ signIn }: { signIn: HitlSignIn }) {
 export function ToolCallSummary({ tool }: { tool: HitlTool }) {
   return (
     <div className="flex flex-col gap-1">
-      <div className="text-sm font-medium">
-        <code className="break-all">{escapeDeceptive(tool.name) || "unknown tool"}</code>
+      <div className="font-medium">
+        <code className="break-all">{toolLabel(escapeDeceptive(tool.name)) || "unknown tool"}</code>
       </div>
       <ToolArgs args={tool.args} />
       {tool.signIn && <SignInLink signIn={tool.signIn} />}
@@ -30,7 +30,7 @@ export function ToolCallSummary({ tool }: { tool: HitlTool }) {
 
 function QuestionSummary({ question }: { question: HitlQuestion }) {
   return (
-    <div className="text-sm break-words whitespace-pre-wrap">
+    <div className="break-words whitespace-pre-wrap">
       {escapeDeceptiveProse(question.question)}
       {question.choices.length > 0 && <span className="text-muted-foreground"> ({question.choices.map(escapeDeceptiveProse).join(" / ")})</span>}
     </div>
@@ -43,10 +43,8 @@ export function HitlRequestSummary({ request }: { request: HitlRequest | SignInR
     case "approval_request":
       return (
         <div className="flex flex-col gap-2">
-          <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground uppercase">
-            <ShieldQuestion className="size-3" /> Approval needed{request.askedBy ? ` from ${request.askedBy}` : ""}
-          </div>
-          {request.hint && <p className="text-sm text-muted-foreground">{request.hint}</p>}
+          <div className="text-muted-foreground">Approval needed{request.askedBy ? ` from ${request.askedBy}` : ""}</div>
+          {request.hint && <p className="text-muted-foreground">{request.hint}</p>}
           {request.tools.map((tool) => (
             <ToolCallSummary key={tool.id} tool={tool} />
           ))}
@@ -55,8 +53,8 @@ export function HitlRequestSummary({ request }: { request: HitlRequest | SignInR
     case "question_request":
       return (
         <div className="flex flex-col gap-2">
-          <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground uppercase">
-            <ShieldQuestion className="size-3" /> Question{request.questions.length > 1 ? "s" : ""}
+          <div className="text-muted-foreground">
+            Question{request.questions.length > 1 ? "s" : ""}
             {request.askedBy ? ` from ${request.askedBy}` : ""}
           </div>
           {request.questions.map((question, i) => (
@@ -67,9 +65,7 @@ export function HitlRequestSummary({ request }: { request: HitlRequest | SignInR
     case "sign_in_request":
       return (
         <div className="flex flex-col gap-2">
-          <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground uppercase">
-            <KeyRound className="size-3" /> Sign-in requested
-          </div>
+          <div className="text-muted-foreground">Sign-in requested</div>
           <SignInLink signIn={request} />
         </div>
       )

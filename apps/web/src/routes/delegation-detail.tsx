@@ -1,43 +1,18 @@
-import type { Delegation, HitlRequest } from "@hermano/shared"
-import { ArrowLeft, CheckCheck } from "lucide-react"
+import type { Delegation } from "@hermano/shared"
 import { useEffect, useRef } from "react"
 import { Link, useParams } from "react-router"
+import { ApproveAll } from "@/components/alert/approve-all"
 import { ConversationView } from "@/components/conversation-view"
-import { HitlRequestForm } from "@/components/hitl-form"
-import { DelegationHeader } from "@/components/delegation-header"
+import { Decision } from "@/components/decision"
+import { DelegationFacts } from "@/components/delegation-header"
 import { DelegationReport } from "@/components/delegation-report"
-import { SLOT_REASON } from "@/components/status-badge"
+import { DelegationStatusText, SLOT_REASON } from "@/components/outcome-text"
 import { Button } from "@/components/ui/button"
+import { Panel, PanelTitle } from "@/components/ui/panel"
 import { Skeleton } from "@/components/ui/skeleton"
 import { useLiveDelegation } from "@/lib/delegation-stream"
-import { useApproveAllRemaining } from "@/lib/queries"
-import { YOLO_WARNING } from "@/lib/yolo"
 
-/** Approves what the agent is waiting on, if it's a tool approval, and everything it asks to approve for the rest of the run. */
-function ApproveAllButton({ delegationId }: { delegationId: number }) {
-  const approveAll = useApproveAllRemaining(delegationId)
-  return (
-    <div className="mt-4 flex items-center gap-3">
-      <Button
-        variant="outline"
-        disabled={approveAll.isPending}
-        onClick={() => {
-          if (window.confirm(`Approve this and every later tool approval in this run without asking again? Questions still wait for you. ${YOLO_WARNING}`)) {
-            approveAll.mutate()
-          }
-        }}
-      >
-        <CheckCheck className="size-4" /> Approve all remaining
-      </Button>
-      {approveAll.isError && <p className="text-sm text-destructive">{approveAll.error.message}</p>}
-    </div>
-  )
-}
-
-/** Identifies a request, so that answering one leaves what was filled in for the others alone. */
-function requestKey(request: HitlRequest): string {
-  return `${request.type}:${request.type === "approval_request" ? request.tools.map((tool) => tool.id).join() : request.id}`
-}
+const LINK = "font-medium underline decoration-input underline-offset-[3px] hover:decoration-current"
 
 /** What a delegation that isn't waiting for a person is doing. */
 function progressText({ state, waitingForSlot }: Delegation): string {
@@ -70,42 +45,97 @@ export function DelegationDetailPage() {
   return <DelegationDetail key={id} id={Number(id)} />
 }
 
-/** Everything about one delegation: its details, the outcome it ended with, and what the agent does and says, as it happens, with what it asks. */
+/** Everything about one run: its details, the outcome it ended with, and what the agent does and says, as it happens, with what it asks. */
 function DelegationDetail({ id }: { id: number }) {
   const { data, live, isPending, error } = useLiveDelegation(id)
+  const title = useRef<HTMLHeadingElement>(null)
+  const decision = useRef<HTMLDivElement>(null)
   useFollowEnd(live ?? data)
 
-  if (isPending && !data) return <Skeleton className="h-64" />
-  if (!data) return <p className="text-sm text-destructive">{error?.message ?? "Delegation not found."}</p>
+  if (isPending && !data && !error && Number.isFinite(id)) return <Skeleton className="h-64" />
+  if (!data) {
+    return (
+      <div>
+        <Link to="/delegations" className={LINK}>
+          All runs
+        </Link>
+        <p className="mt-3 text-destructive">{error?.message ?? "Run not found."}</p>
+      </div>
+    )
+  }
 
-  const { delegation, entries, pendingRequests } = data
+  const { delegation, alertName, alertActive, entries, pendingRequests } = data
   const running = delegation.state !== "finished"
+  const focusTitle = () => title.current?.focus({ preventScroll: true })
 
   return (
-    <div className="mx-auto max-w-3xl">
-      <Link to="/delegations" className="mb-4 inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
-        <ArrowLeft className="size-4" /> Delegations
-      </Link>
+    <div>
+      <div className="mb-3 flex items-baseline justify-between gap-5">
+        <Link to={`/alerts/${delegation.alertId}`} className={LINK}>
+          Back to the alert
+        </Link>
+        <Link to="/delegations" className={LINK}>
+          All runs
+        </Link>
+      </div>
 
-      <DelegationHeader conversation={data} />
-
-      {delegation.outcome && (
-        <div className="mb-8">
-          <DelegationReport delegation={delegation} />
+      <Panel className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 ref={title} tabIndex={-1} className="text-xl leading-snug font-semibold">
+            Transcript
+          </h1>
+          <p className="mt-1.5 wrap-anywhere">
+            <DelegationStatusText state={delegation.state} outcome={delegation.outcome} waitingForSlot={delegation.waitingForSlot} /> · {alertName} · {alertActive ? "still firing" : "resolved"}
+          </p>
         </div>
-      )}
+        {pendingRequests.length > 0 && (
+          <Button
+            onClick={() => {
+              decision.current?.focus({ preventScroll: true })
+              decision.current?.scrollIntoView({ block: "center" })
+            }}
+          >
+            Go to what it asks
+          </Button>
+        )}
+      </Panel>
 
-      <h2 className="mb-2 text-sm font-semibold text-muted-foreground uppercase">Conversation</h2>
-      <ConversationView entries={entries} live={live} />
+      <div className="mt-3 grid gap-3 min-[1100px]:grid-cols-[minmax(0,1fr)_300px] min-[1100px]:items-start">
+        <Panel className="min-[1100px]:order-last">
+          <PanelTitle className="mb-2">About this run</PanelTitle>
+          <DelegationFacts delegation={delegation} />
+        </Panel>
 
-      {pendingRequests.map((request) => (
-        <HitlRequestForm key={requestKey(request)} delegationId={delegation.id} request={request} />
-      ))}
-      {pendingRequests.length > 1 && <p className="mt-4 text-sm text-muted-foreground">The agent continues once all of these are answered.</p>}
+        <div className="flex min-w-0 flex-col gap-3">
+          {delegation.outcome && (
+            <Panel>
+              <PanelTitle className="mb-1.5">Report</PanelTitle>
+              <DelegationReport delegation={delegation} />
+            </Panel>
+          )}
 
-      {running && delegation.state !== "pending" && !delegation.yolo && <ApproveAllButton delegationId={delegation.id} />}
+          <Panel>
+            <PanelTitle className="mb-3">Conversation</PanelTitle>
+            <ConversationView entries={entries} live={live} />
+            {running && delegation.state !== "awaiting_input" && !live && <p className="mt-3 border-t pt-3 text-muted-foreground">{progressText(delegation)}</p>}
+          </Panel>
 
-      {running && delegation.state !== "awaiting_input" && !live && <p className="mt-4 text-sm text-muted-foreground">{progressText(delegation)}</p>}
+          {pendingRequests.length > 0 && (
+            <div ref={decision} tabIndex={-1} aria-label="What the agent asks" role="group" className="outline-none">
+              <Panel>
+                <PanelTitle className="mb-3">The agent waits for you</PanelTitle>
+                <Decision delegationId={delegation.id} requests={pendingRequests} onAnswered={focusTitle} />
+              </Panel>
+            </div>
+          )}
+
+          {running && delegation.state !== "pending" && !delegation.yolo && (
+            <Panel>
+              <ApproveAll delegationId={delegation.id} onApproved={focusTitle} />
+            </Panel>
+          )}
+        </div>
+      </div>
     </div>
   )
 }

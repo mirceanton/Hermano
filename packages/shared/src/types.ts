@@ -303,14 +303,31 @@ export interface DelegationLogEntry extends Delegation {
   alertActive: boolean;
 }
 
+/** What an agent waits for a person to decide, with what is needed to decide it without opening the delegation. */
+export interface PendingInput {
+  /** Each is answered on its own. The agent continues once all of them are. */
+  requests: HitlRequest[];
+  /** What the agent said in the turn that asks, if anything. */
+  explanation: string | null;
+  /** When the run is given up unless everything is answered by then. */
+  answerBy: number;
+}
+
 export interface LatestDelegationSummary {
   id: number;
+  /** The rule that caused it; null for a manual delegation, or if the rule has been deleted. */
+  ruleId: number | null;
   state: DelegationState;
   /** See Delegation. */
   waitingForSlot: ParallelRunLimit | null;
   outcome: DelegationOutcome | null;
   ruleName: string;
   summary: string | null;
+  followUp: string | null;
+  /** The tool the agent called last, by the name it is offered under. Null once finished, and until it calls one. */
+  lastTool: string | null;
+  /** Null unless the state is `awaiting_input`. */
+  pendingInput: PendingInput | null;
   runId: string | null;
   delegatedAt: number;
   dispatchedAt: number | null;
@@ -336,6 +353,20 @@ export interface AlertListItem {
   latestDelegation: LatestDelegationSummary | null;
   /** How many episodes (this row included) share this fingerprint, active or resolved — 1 for an alert that has never recurred. */
   episodeCount: number;
+}
+
+/**
+ * What became of a resolved alert, by its latest delegation: the agent dealt with it (a `successful` outcome),
+ * it was delegated but the agent didn't deal with it, or it was never delegated.
+ */
+export type AlertHandling = "agent" | "unsolved" | "not_delegated";
+
+/** What the list of resolved alerts can be sorted by. */
+export type AlertHistorySort = "alert" | "outcome" | "resolved" | "lasted";
+
+/** A page of resolved alerts, with how many of those that pass the other filters were handled in which way. */
+export interface AlertHistoryPage extends Paginated<AlertListItem> {
+  handlingCounts: Record<AlertHandling, number>;
 }
 
 export interface TimelineEvent {

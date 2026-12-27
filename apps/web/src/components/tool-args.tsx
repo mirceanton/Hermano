@@ -33,9 +33,9 @@ export function ToolArgs({ args }: { args: unknown }) {
     <>
       <Json value={rest} exact />
       {edits.map((edit, i) => (
-        <pre key={i} aria-label={`Edit ${i + 1}`} className="rounded bg-muted p-2 text-xs break-all whitespace-pre-wrap">
-          <Lines text={edit.old_text} sign="-" className="text-destructive" />
-          <Lines text={edit.new_text} sign="+" className="text-emerald-700 dark:text-emerald-400" />
+        <pre key={i} aria-label={`Edit ${i + 1}`} className="rounded-md bg-well px-3 py-2 font-mono text-[13px] leading-normal break-all whitespace-pre-wrap">
+          <Lines text={edit.old_text} sign="-" className="text-critical" />
+          <Lines text={edit.new_text} sign="+" className="text-success" />
         </pre>
       ))}
     </>

@@ -1,4 +1,4 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { keepPreviousData, queryOptions, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query"
 import type { DelegationConversation, HitlDecision, RuleUpdateInput, SettingsUpdateInput } from "@hermano/shared"
 import {
   cancelDelegation,
@@ -7,7 +7,8 @@ import {
   delegateAlert,
   deleteRule,
   fetchAlert,
-  fetchAlerts,
+  fetchAlertHistory,
+  fetchFiringAlerts,
   fetchAuthMe,
   fetchDelegationConversation,
   fetchDelegations,
@@ -23,7 +24,7 @@ import {
   submitDecision,
   updateRule,
   updateSettings,
-  type AlertFilters,
+  type AlertHistoryFilters,
   type DelegateOptions,
   type DelegationFilters,
 } from "./api"
@@ -57,13 +58,22 @@ export function useProfiles() {
 }
 
 /** An MCP server's live status, polled only while it's being checked: every check opens a new session on the server. */
-export function useMcpServerStatus(name: string) {
-  return useQuery({
+function mcpServerStatusOptions(name: string) {
+  return queryOptions({
     queryKey: ["mcp-servers", name],
     queryFn: ({ signal }) => fetchMcpServerStatus(name, signal),
     refetchInterval: (query) => (query.state.data?.status === "checking" ? CHECKING_INTERVAL_MS : false),
     refetchOnWindowFocus: false,
   })
+}
+
+export function useMcpServerStatus(name: string) {
+  return useQuery(mcpServerStatusOptions(name))
+}
+
+/** The status of each server, in the order of the names; undefined until it is known. */
+export function useMcpServerStatuses(names: string[]) {
+  return useQueries({ queries: names.map(mcpServerStatusOptions) }).map(({ data }) => data)
 }
 
 export function useRecheckMcpServer(name: string) {
@@ -84,10 +94,18 @@ export function useOverview() {
   })
 }
 
-export function useAlerts(filters: AlertFilters = {}) {
+export function useFiringAlerts() {
   return useQuery({
-    queryKey: ["alerts", filters],
-    queryFn: () => fetchAlerts(filters),
+    queryKey: ["alerts", "firing"],
+    queryFn: fetchFiringAlerts,
+    refetchInterval: REFETCH_INTERVAL_MS,
+  })
+}
+
+export function useAlertHistory(filters: AlertHistoryFilters = {}) {
+  return useQuery({
+    queryKey: ["alerts", "history", filters],
+    queryFn: () => fetchAlertHistory(filters),
     refetchInterval: REFETCH_INTERVAL_MS,
     // While another page or filter loads, the list stays as it was.
     placeholderData: keepPreviousData,

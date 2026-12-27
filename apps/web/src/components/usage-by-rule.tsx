@@ -1,39 +1,64 @@
-import type { RuleUsage } from "@hermano/shared"
-import { formatMs, formatTokenCount } from "@/lib/format"
+import type { RunUsage, UsageStats } from "@hermano/shared"
+import { formatMs, formatSpan } from "@/lib/format"
+import { cn } from "@/lib/utils"
 
-const COLUMNS = ["Runs", "Total tokens", "Avg tokens / run", "Total run time", "Avg run time"]
+/** A token count in full. "—" when unknown; "≥" when some usage wasn't reported. */
+export function tokenCount(tokens: number | null, incomplete: boolean): string {
+  if (tokens == null) return "—"
+  return `${incomplete ? "≥" : ""}${Math.round(tokens).toLocaleString("en-US")}`
+}
 
-/** Tokens and run time per rule, the biggest consumer of tokens first. */
-export function UsageByRule({ rules }: { rules: RuleUsage[] }) {
+const COLUMNS: Array<{ label: string; /** For readers that don't see which column it follows. */ fullLabel?: string; /** Left out where there is little room. */ minor?: boolean; value: (usage: RunUsage) => string }> = [
+  { label: "Runs", value: ({ runs }) => runs.toLocaleString("en-US") },
+  { label: "Tokens", value: ({ totalTokens, tokensIncomplete }) => tokenCount(totalTokens, tokensIncomplete) },
+  { label: "Per run", fullLabel: "Tokens per run", minor: true, value: ({ avgTokensPerRun, avgTokensIncomplete }) => tokenCount(avgTokensPerRun, avgTokensIncomplete) },
+  { label: "Run time", value: ({ avgRunTimeMs, totalRunTimeMs }) => (avgRunTimeMs == null ? "—" : formatSpan(totalRunTimeMs)) },
+  { label: "Per run", fullLabel: "Run time per run", minor: true, value: ({ avgRunTimeMs }) => (avgRunTimeMs == null ? "—" : formatMs(avgRunTimeMs)) },
+]
+
+const CELL = "px-2 py-2.5 text-right whitespace-nowrap md:px-3.5"
+const NAME_CELL = "py-2.5 pr-2 pl-3.5 text-left font-normal break-words"
+
+function Row({ name, usage, className }: { name: string; usage: RunUsage; className?: string }) {
   return (
-    <div className="overflow-x-auto rounded-xl border">
-      <table className="w-full text-sm">
+    <tr className={className}>
+      <th scope="row" className={NAME_CELL}>
+        {name}
+      </th>
+      {COLUMNS.map(({ label, fullLabel, minor, value }) => (
+        <td key={fullLabel ?? label} className={cn(CELL, minor && "max-lg:hidden")}>
+          {value(usage)}
+        </td>
+      ))}
+    </tr>
+  )
+}
+
+/** Tokens and run time per rule, in the order given, and of all runs. */
+export function UsageByRule({ usage }: { usage: UsageStats }) {
+  return (
+    <div className="rounded-xl border bg-card">
+      <table className="w-full table-auto text-[13px]">
         <thead>
-          <tr className="border-b bg-muted/50 text-xs text-muted-foreground uppercase">
-            <th className="px-3 py-2 text-left font-medium">Rule</th>
-            {COLUMNS.map((column) => (
-              <th key={column} className="px-3 py-2 text-right font-medium whitespace-nowrap">
-                {column}
+          <tr className="border-b text-muted-foreground">
+            <th scope="col" className={cn(NAME_CELL, "md:w-[30%]")}>
+              Rule
+            </th>
+            {COLUMNS.map(({ label, fullLabel, minor }) => (
+              <th key={fullLabel ?? label} scope="col" aria-label={fullLabel} className={cn(CELL, "font-normal", minor && "max-lg:hidden")}>
+                {label}
               </th>
             ))}
           </tr>
         </thead>
-        <tbody className="tabular-nums">
-          {rules.map((rule) => (
-            <tr key={rule.key} className="border-b last:border-b-0">
-              <td className="px-3 py-2 font-medium">{rule.ruleName === "manual" ? "Manual" : rule.ruleName}</td>
-              <td className="px-3 py-2 text-right">{rule.runs}</td>
-              <td className="px-3 py-2 text-right" title={rule.totalTokens?.toLocaleString()}>
-                {formatTokenCount(rule.totalTokens, rule.tokensIncomplete)}
-              </td>
-              <td className="px-3 py-2 text-right" title={rule.avgTokensPerRun?.toLocaleString()}>
-                {formatTokenCount(rule.avgTokensPerRun, rule.avgTokensIncomplete)}
-              </td>
-              <td className="px-3 py-2 text-right whitespace-nowrap">{rule.avgRunTimeMs == null ? "—" : formatMs(rule.totalRunTimeMs)}</td>
-              <td className="px-3 py-2 text-right whitespace-nowrap">{rule.avgRunTimeMs == null ? "—" : formatMs(rule.avgRunTimeMs)}</td>
-            </tr>
+        <tbody>
+          {usage.byRule.map((rule) => (
+            <Row key={rule.key} name={rule.ruleName === "manual" ? "Handed over by you" : rule.ruleName} usage={rule} className="border-b" />
           ))}
         </tbody>
+        <tfoot>
+          <Row name="Total" usage={usage.total} className="[&>*]:font-semibold" />
+        </tfoot>
       </table>
     </div>
   )

@@ -14,7 +14,7 @@ export function Pager({ list, page, onPageChange }: { list: Paginated<unknown> |
 
   if (!list || list.total <= list.pageSize) return null
   return (
-    <div className="mt-4 flex items-center justify-between text-sm text-muted-foreground">
+    <nav aria-label="Pages" className="mt-3 flex items-center justify-between text-[13px] text-muted-foreground">
       <span>
         Page {page} of {totalPages}
       </span>
@@ -26,6 +26,6 @@ export function Pager({ list, page, onPageChange }: { list: Paginated<unknown> |
           Next
         </Button>
       </div>
-    </div>
+    </nav>
   )
 }

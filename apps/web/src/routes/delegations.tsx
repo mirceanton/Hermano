@@ -1,71 +1,72 @@
 import { DELEGATION_OUTCOMES, type DelegationOutcome, type DelegationState } from "@hermano/shared"
 import { useState } from "react"
 import { Link, useSearchParams } from "react-router"
+import { DelegationStatusText, outcomeText } from "@/components/outcome-text"
+import { PageHeader } from "@/components/page-header"
 import { Pager } from "@/components/pager"
-import { outcomeLabel, StatusBadge } from "@/components/status-badge"
-import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
+import { NativeSelect } from "@/components/ui/native-select"
+import { Panel } from "@/components/ui/panel"
 import { Skeleton } from "@/components/ui/skeleton"
-import { agentNameOf, formatExactTime, formatRelativeTime } from "@/lib/format"
+import { agentNameOf, formatDuration, formatExactTime, formatRelativeTime } from "@/lib/format"
 import { usePage, useSearchTerm } from "@/lib/paging"
 import { useDelegations } from "@/lib/queries"
 
 type StatusFilter = "all" | DelegationState | DelegationOutcome
 
 const STATUS_FILTERS: Array<{ label: string; value: StatusFilter }> = [
-  { label: "All", value: "all" },
+  { label: "Any status", value: "all" },
   { label: "Queued or starting", value: "pending" },
   { label: "Running", value: "running" },
-  { label: "Awaiting input", value: "awaiting_input" },
-  ...DELEGATION_OUTCOMES.map((outcome) => ({ label: outcomeLabel(outcome), value: outcome })),
+  { label: "Waits for you", value: "awaiting_input" },
+  ...DELEGATION_OUTCOMES.map((outcome) => ({ label: outcomeText(outcome), value: outcome })),
 ]
 
 function parseStatusFilter(value: string | null): StatusFilter {
   return STATUS_FILTERS.find((f) => f.value === value)?.value ?? "all"
 }
 
+const LINK = "font-medium underline decoration-input underline-offset-[3px] hover:decoration-current"
+const HEAD = "px-4 py-2 text-left text-[13px] font-medium text-muted-foreground"
+const CELL = "px-4 py-2 align-top"
+
 export function DelegationsPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const status = parseStatusFilter(searchParams.get("status"))
-  const setStatus = (value: StatusFilter) =>
-    setSearchParams(value === "all" ? {} : { status: value }, { replace: true })
+  const setStatus = (value: StatusFilter) => setSearchParams(value === "all" ? {} : { status: value }, { replace: true })
   const [search, setSearch] = useState("")
   const searchTerm = useSearchTerm(search)
   const [page, setPage] = usePage(status, searchTerm)
   const isFiltered = status !== "all" || searchTerm !== ""
 
-  const { data, isPending, isPlaceholderData } = useDelegations({ page, status: status === "all" ? undefined : status, search: searchTerm })
+  const { data, error, isPending, isPlaceholderData } = useDelegations({ page, status: status === "all" ? undefined : status, search: searchTerm })
   const rows = data?.data ?? []
   // An empty list says nothing about the filters that are still loading.
   const isLoading = isPending || (isPlaceholderData && rows.length === 0)
 
   return (
     <div>
-      <h1 className="mb-6 text-xl font-semibold">Delegations</h1>
+      <Link to="/usage" className={`${LINK} mb-3 inline-block`}>
+        Back to usage
+      </Link>
+      <PageHeader title="Runs" description="Every time the agent was handed an alert, newest first." />
 
-      <div className="mb-4 flex flex-wrap items-center gap-3">
-        <Input
-          type="search"
-          placeholder="Search by alert or rule…"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          className="max-w-xs"
-        />
-        <div className="flex flex-wrap items-center gap-1 rounded-lg bg-muted p-[3px]">
+      <div className="mb-3 flex flex-wrap items-center gap-2.5">
+        <Input type="search" aria-label="Search runs" placeholder="Search by alert or rule" value={search} onChange={(e) => setSearch(e.target.value)} className="max-w-xs max-md:max-w-none" />
+        <NativeSelect aria-label="Status" value={status} onChange={(e) => setStatus(parseStatusFilter(e.target.value))} className="max-md:w-full">
           {STATUS_FILTERS.map((f) => (
-            <button
-              key={f.value}
-              type="button"
-              onClick={() => setStatus(f.value)}
-              className={`rounded-md px-3 py-1 text-sm font-medium transition-colors ${
-                status === f.value ? "bg-background shadow-sm" : "text-muted-foreground hover:text-foreground"
-              }`}
-            >
+            <option key={f.value} value={f.value}>
               {f.label}
-            </button>
+            </option>
           ))}
-        </div>
+        </NativeSelect>
       </div>
+
+      {error && (
+        <p role="alert" className="mb-3 text-destructive">
+          {error.message}
+        </p>
+      )}
 
       {isLoading && (
         <div className="flex flex-col gap-2">
@@ -75,49 +76,59 @@ export function DelegationsPage() {
         </div>
       )}
 
-      {!isLoading && rows.length === 0 && (
-        <p className="text-sm text-muted-foreground">{isFiltered ? "No delegations match your filters." : "No delegations yet."}</p>
-      )}
+      {!isLoading && !error && rows.length === 0 && <p className="text-muted-foreground">{isFiltered ? "No runs match." : "No runs yet."}</p>}
 
       {rows.length > 0 && (
-        <div className="overflow-x-auto rounded-xl border">
-          <table className="w-full text-sm">
+        <Panel className="p-0">
+          <table className="w-full">
             <thead>
-              <tr className="border-b bg-muted/50 text-left text-xs text-muted-foreground uppercase">
-                <th className="px-3 py-2 font-medium">Alert</th>
-                <th className="px-3 py-2 font-medium">Rule</th>
-                <th className="px-3 py-2 font-medium">Status</th>
-                <th className="px-3 py-2 font-medium">Delegated</th>
-                <th className="px-3 py-2 font-medium"></th>
+              <tr className="border-b">
+                <th scope="col" className={HEAD}>
+                  Alert
+                </th>
+                <th scope="col" className={HEAD}>
+                  Status
+                </th>
+                <th scope="col" className={`${HEAD} max-md:hidden`}>
+                  Rule
+                </th>
+                <th scope="col" className={`${HEAD} max-lg:hidden`}>
+                  Profile
+                </th>
+                <th scope="col" className={`${HEAD} max-sm:hidden`}>
+                  Handed over
+                </th>
+                <th scope="col" className={`${HEAD} max-lg:hidden`}>
+                  Duration
+                </th>
               </tr>
             </thead>
             <tbody>
               {rows.map((entry) => (
                 <tr key={entry.id} className="border-b last:border-b-0">
-                  <td className="px-3 py-2">
-                    <div className="font-medium">{entry.alertName}</div>
-                    <div className="text-xs text-muted-foreground">{entry.alertActive ? "active" : "resolved"}</div>
+                  <td className={CELL}>
+                    <Link to={`/delegations/${entry.id}`} className={`${LINK} wrap-anywhere`}>
+                      {entry.alertName}
+                    </Link>
+                    <div className="text-[13px] text-muted-foreground">
+                      {entry.alertActive ? "Still firing" : "Resolved"}
+                      <span className="sm:hidden">, {formatRelativeTime(entry.delegatedAt)}</span>
+                    </div>
                   </td>
-                  <td className="px-3 py-2 text-muted-foreground">
-                    {entry.rule.name === "manual" ? "Manual" : entry.rule.name}
-                    {agentNameOf(entry.rule) && <div className="text-xs">→ {agentNameOf(entry.rule)}</div>}
+                  <td className={CELL}>
+                    <DelegationStatusText state={entry.state} outcome={entry.outcome} waitingForSlot={entry.waitingForSlot} />
                   </td>
-                  <td className="px-3 py-2">
-                    <StatusBadge state={entry.state} outcome={entry.outcome} waitingForSlot={entry.waitingForSlot} />
-                  </td>
-                  <td className="px-3 py-2 whitespace-nowrap text-muted-foreground" title={formatExactTime(entry.delegatedAt)}>
+                  <td className={`${CELL} wrap-anywhere text-muted-foreground max-md:hidden`}>{entry.rule.name === "manual" ? "By hand" : entry.rule.name}</td>
+                  <td className={`${CELL} wrap-anywhere text-muted-foreground max-lg:hidden`}>{agentNameOf(entry.rule) ?? "—"}</td>
+                  <td className={`${CELL} whitespace-nowrap text-muted-foreground max-sm:hidden`} title={formatExactTime(entry.delegatedAt)}>
                     {formatRelativeTime(entry.delegatedAt)}
                   </td>
-                  <td className="px-3 py-2 text-right whitespace-nowrap">
-                    <Button variant="ghost" size="sm" nativeButton={false} render={<Link to={`/delegations/${entry.id}`} />}>
-                      View
-                    </Button>
-                  </td>
+                  <td className={`${CELL} whitespace-nowrap text-muted-foreground max-lg:hidden`}>{formatDuration(entry.delegatedAt, entry.dispatchedAt, entry.completedAt) || "—"}</td>
                 </tr>
               ))}
             </tbody>
           </table>
-        </div>
+        </Panel>
       )}
 
       <Pager list={data} page={page} onPageChange={setPage} />
