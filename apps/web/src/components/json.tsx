@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils"
 export function Json({ value, exact = false }: { value: unknown; exact?: boolean }) {
   const text = typeof value === "string" ? value : JSON.stringify(value, null, 2)
   return (
-    <pre className={cn("rounded bg-muted p-2 text-xs whitespace-pre-wrap", exact ? "break-all" : "max-h-64 overflow-auto")}>
+    <pre className={cn("rounded-md bg-well px-3 py-2 font-mono text-[13px] leading-normal whitespace-pre-wrap", exact ? "break-all" : "max-h-64 overflow-auto wrap-anywhere")}>
       {exact ? escapeDeceptive(text) : text}
     </pre>
   )

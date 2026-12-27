@@ -12,7 +12,7 @@ const queryClient = new QueryClient()
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <RootErrorBoundary>
-      <ThemeProvider defaultTheme="system" storageKey="hermano-theme">
+      <ThemeProvider defaultTheme="dark" storageKey="hermano-theme">
         <QueryClientProvider client={queryClient}>
           <BrowserRouter>
             <App />

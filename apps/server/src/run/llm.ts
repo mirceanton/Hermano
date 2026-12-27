@@ -329,6 +329,11 @@ function toUsage(usage: unknown): TokenUsage {
   return { input, output: input == null ? output || null : output };
 }
 
+/** What the model said in a turn, trimmed; null if nothing. */
+export function turnText({ content, refusal }: ChatCompletionAssistantMessageParam): string | null {
+  return (typeof content === "string" && content.trim()) || refusal?.trim() || null;
+}
+
 function toTurn(raw: ChatCompletionMessage, redact: (text: string) => string, offered: Set<string>): Omit<LlmTurn, "usage"> {
   const callIds = new Set<string>();
   const calls = (Array.isArray(raw.tool_calls) ? raw.tool_calls : [])

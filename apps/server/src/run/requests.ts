@@ -1,9 +1,10 @@
 import { and, asc, eq, inArray, isNotNull, isNull } from "drizzle-orm";
+import type { ChatCompletionAssistantMessageParam } from "openai/resources/chat/completions";
 import type { HitlRequest } from "@hermano/shared";
 import type { DbClient } from "../db/client.js";
 import { agentRunMessages, agentRunToolCalls, type AgentRunToolCallRow } from "../db/schema.js";
 import { ASK_TOOL_NAME, parseQuestions } from "./ask.js";
-import { parseArguments } from "./llm.js";
+import { parseArguments, turnText } from "./llm.js";
 
 /**
  * What a run asks people: to answer its questions (each `ask_user` call is a
@@ -52,4 +53,10 @@ export function callsAwaitingInput(db: DbClient, delegationId: number): AgentRun
     .where(and(inArray(agentRunToolCalls.messageId, turnIds), isNotNull(agentRunToolCalls.inputRequestedAt), isNull(agentRunToolCalls.decidedAt)))
     .orderBy(asc(agentRunToolCalls.id))
     .all();
+}
+
+/** What the model said in the turn that made a call; null if nothing. */
+export function explanationOf(db: DbClient, call: AgentRunToolCallRow): string | null {
+  const turn = db.select({ message: agentRunMessages.message }).from(agentRunMessages).where(eq(agentRunMessages.id, call.messageId)).get();
+  return turn ? turnText(turn.message as ChatCompletionAssistantMessageParam) : null;
 }

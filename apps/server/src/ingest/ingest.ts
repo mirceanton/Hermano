@@ -1,5 +1,5 @@
 import { and, count, desc, eq, isNotNull, isNull, lte } from "drizzle-orm";
-import { outcomeIs, type WebhookIngestResult } from "@hermano/shared";
+import { matchRule, outcomeIs, type WebhookIngestResult } from "@hermano/shared";
 import type { Config } from "../config.js";
 import type { DbClient } from "../db/client.js";
 import {
@@ -14,7 +14,6 @@ import { delegateByRule } from "../delegate/lifecycle.js";
 import { getLatestDelegation } from "../delegate/queries.js";
 import { defaultProfileName } from "../profiles/config.js";
 import { notifyRecurrence, notifyUnmanagedFiring, notifyUnmanagedResolved } from "../pushover/notify.js";
-import { matchRule } from "../rules/matcher.js";
 import { isZeroTimestamp, type WebhookAlert, type WebhookPayload } from "./payload.js";
 
 /**

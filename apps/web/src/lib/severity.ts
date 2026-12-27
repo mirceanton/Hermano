@@ -1,11 +1,16 @@
-/** Accent color for an alert's severity label — used sparingly against an otherwise near-monochrome UI. */
+export type SeverityLevel = "critical" | "warning" | "other"
+
+export function severityLevel(severity: string): SeverityLevel {
+  const level = severity.toLowerCase()
+  return level === "critical" || level === "warning" ? level : "other"
+}
+
+/** The severity as a word to start a line with. */
+export function severityName(severity: string): string {
+  return severity ? severity.charAt(0).toUpperCase() + severity.slice(1) : "No severity"
+}
+
+/** The colour of an alert's severity: one of the few things that have one. */
 export function severityTextClass(severity: string): string {
-  switch (severity.toLowerCase()) {
-    case "critical":
-      return "text-red-600 dark:text-red-400"
-    case "warning":
-      return "text-amber-600 dark:text-amber-400"
-    default:
-      return ""
-  }
+  return { critical: "text-critical", warning: "text-warning", other: "text-muted-foreground" }[severityLevel(severity)]
 }

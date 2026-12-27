@@ -1,5 +1,8 @@
 import type {
   AlertDetail,
+  AlertHandling,
+  AlertHistoryPage,
+  AlertHistorySort,
   AlertListItem,
   AuthMe,
   DelegationConversation,
@@ -34,22 +37,25 @@ export function fetchOverview(): Promise<OverviewStats> {
   return request<OverviewStats>("/api/overview")
 }
 
-export interface AlertFilters {
-  status?: "firing" | "resolved"
-  page?: number
-  /** Only for resolved alerts, like the search: every firing one is returned. */
-  severity?: string
-  search?: string
+/** Every firing alert. */
+export function fetchFiringAlerts(): Promise<Paginated<AlertListItem>> {
+  return request<Paginated<AlertListItem>>("/api/alerts?status=firing")
 }
 
-export function fetchAlerts(filters: AlertFilters = {}): Promise<Paginated<AlertListItem>> {
-  const params = new URLSearchParams()
-  if (filters.status) params.set("status", filters.status)
-  if (filters.page) params.set("page", String(filters.page))
-  if (filters.severity) params.set("severity", filters.severity)
-  if (filters.search) params.set("search", filters.search)
-  const query = params.toString()
-  return request<Paginated<AlertListItem>>(`/api/alerts${query ? `?${query}` : ""}`)
+export interface AlertHistoryFilters {
+  page?: number
+  severity?: string | undefined
+  search?: string | undefined
+  handling?: AlertHandling | undefined
+  sort?: AlertHistorySort
+  order?: "asc" | "desc"
+}
+
+/** A page of the alerts that have resolved. */
+export function fetchAlertHistory(filters: AlertHistoryFilters = {}): Promise<AlertHistoryPage> {
+  const params = new URLSearchParams({ status: "resolved" })
+  for (const [name, value] of Object.entries(filters)) if (value) params.set(name, String(value))
+  return request<AlertHistoryPage>(`/api/alerts?${params.toString()}`)
 }
 
 export function fetchAlert(id: number): Promise<AlertDetail> {

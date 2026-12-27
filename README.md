@@ -9,7 +9,7 @@ A small self-hosted service that receives alerts from [Alertmanager](https://pro
 > risk, preferably not exposed to the open internet. No warranties, no
 > support guarantees, no promises.
 
-![Overview page: what needs attention, statistics and the active alerts](.github/assets/overview.png)
+![The inbox: the alerts that need you, each with the decision to make](.github/assets/inbox.png)
 
 **How it works**
 
@@ -84,9 +84,9 @@ You need Docker with Compose 2.24 or later, an OpenAI-compatible LLM API whose m
    }'
    ```
 
-7. On the Overview page, click **Delegate now** on the alert. Open the alert, and when the agent asks for approval, **Reply to the agent**. After you approved its calls, it goes on and ends with a report. The pages update by themselves every 10 seconds.
+7. In the inbox, click **Hand to <profile>** next to the alert. When the agent asks for approval, the alert comes back as a card, where you can **Approve** or **Reject…** the call. The agent then goes on and ends with a report. The pages update by themselves every 10 seconds.
 
-To delegate every alert of a kind from now on, click **Forward this kind →**, which creates a [rule](#rules). Send the test alert again with `"status": "resolved"` to clear it.
+To delegate every alert of a kind from now on, click **Create a rule** next to it. See [Rules](#rules). Send the test alert again with `"status": "resolved"` to clear it.
 
 Next: [connect Alertmanager](#connect-alertmanager), set a [tool policy](#tool-policy) so that harmless tools run without asking, and read [Security](#security) before you let the agent change anything.
 
@@ -107,14 +107,14 @@ receivers:
 ```
 
 - **Repeated notifications** of a firing alert only add to its count. An alert is identified by Alertmanager's fingerprint.
-- **Resolved alerts** move to the history on the Alerts page. That needs `send_resolved: true`. If a "resolved" notification gets lost, the alert would stay active forever, so also set `HERMANO_ALERTMANAGER_URL`: Hermano then regularly asks Alertmanager which alerts it still has, and resolves the others.
-- **An alert that fires again** after it resolved is a new episode, marked *recurring* and linked to the earlier ones. It can be delegated again.
+- **Resolved alerts** move from the inbox to the History page. That needs `send_resolved: true`. If a "resolved" notification gets lost, the alert would stay active forever, so also set `HERMANO_ALERTMANAGER_URL`: Hermano then regularly asks Alertmanager which alerts it still has, and resolves the others.
+- **An alert that fires again** after it resolved is a new episode, linked to the earlier ones. It can be delegated again.
 
-![Alert history](.github/assets/alerts.png)
+![The History page: resolved alerts and what the agent did about them](.github/assets/history.png)
 
 ## Rules
 
-A rule delegates every alert that has all of its labels, e.g. `alertname=KubePodCrashLooping` and `namespace=media`. Rules are kept in the database and edited on the Rules page.
+A rule delegates every alert that has all of its labels, e.g. `alertname=KubePodCrashLooping` and `namespace=media`. Rules are kept in the database and edited on the Rules page, which also lists the firing alerts that no rule covers.
 
 ![Rules page](.github/assets/rules.png)
 
@@ -137,12 +137,12 @@ These are frozen onto a delegation when the rule matches, so editing the rule do
 
 ### Manual delegations
 
-You can delegate any active alert by hand, with *Delegate now*, *Delegate again* or *Retry*. It goes to the profile of the rule that matches the alert, or to the default profile if none does. Enabled rules come first, as for automatic delegations. If only disabled ones match, the best of those is used.
+You can hand any firing alert to the agent yourself, in the inbox or on the alert's page, also again after a run has ended. It goes to the profile of the rule that matches the alert, or to the default profile if none does. Enabled rules come first, as for automatic delegations. If only disabled ones match, the best of those is used.
 
-- The rule's message template, timeouts and limits apply too, as they were when you delegated. Its yolo mode doesn't: tick the checkbox if you want it.
+- The rule's message template, timeouts and limits apply too, as they were when you delegated. Its yolo mode doesn't: tick *Approve tool calls automatically* on the alert's page if you want it.
 - On the alert page, you can choose another profile. The rule's settings are then left out, since they are meant for its own profile.
 - If the rule names a profile that is no longer in the config file, the delegation ends as `dispatch_failed`, as an automatic one would. The alert page warns about it, so that you can choose another one.
-- In the history, it shows up as *Manual*, and the delegation's page names the rule it was based on, if any.
+- In the history, it shows up as *By hand*, and its transcript names the rule it was based on, if any.
 
 ## Config file
 
@@ -217,9 +217,9 @@ Each tool of a profile has one of three policies:
 | --- | --- |
 | `allow` | The agent can call it at any time, without you |
 | `ask` | Each call waits for your [approval](#approvals-and-questions), or is approved by [yolo mode](#yolo-mode) |
-| `deny` | Never called. The model isn't offered the tool, and nothing overrides this |
+| `deny` | Never called. The model isn't offered the tool, and nothing overrides this. The dashboard calls it *Hide* |
 
-The **Profiles** page shows the tools of each server with the policy that applies, and points out exceptions in the file that match no tool. A tool's *read-only* badge is the server's own claim and has no effect on the policy.
+The **Profiles** page shows the tools of each server with the policy that applies, and points out exceptions in the file that match no tool. That a tool is *read-only* is the server's own claim and has no effect on the policy.
 
 ![Profiles page: a profile with its tools and their policies](.github/assets/profiles.png)
 
@@ -333,15 +333,15 @@ Know the limits:
 
 ## Life of a delegation
 
-![Delegations page](.github/assets/delegations.png)
+A delegation has a state, and once it is finished, an outcome. The Usage page sums up how runs ended and what they cost, and links to the list of all runs.
 
-A delegation has a state, and once it is finished, an outcome.
+![The Usage page: how runs ended, and tokens and run time by rule](.github/assets/usage.png)
 
 | State | Shown as | Meaning |
 | --- | --- | --- |
-| `pending` | *queued* or *starting* | Waits for [its turn](#parallel-runs), or connects to the MCP servers |
-| `running` | *running* or *waiting to continue* | The agent works, or waits for its turn after your answer |
-| `awaiting_input` | *awaiting input* | The agent waits for [your answer](#approvals-and-questions) |
+| `pending` | *Queued* or *Starting* | Waits for [its turn](#parallel-runs), or connects to the MCP servers |
+| `running` | *Running* or *Waiting to continue* | The agent works, or waits for its turn after your answer |
+| `awaiting_input` | *Waits for you* | The agent waits for [your answer](#approvals-and-questions) |
 | `finished` | the outcome | The run is over |
 
 During a run:
@@ -349,14 +349,14 @@ During a run:
 - The model gets the system prompt, then the alert, rendered through the [message template](#message-template). It is offered the profile's tools as `<server>__<tool>` (with a changed name if that is too long or has special characters), and three built-in ones: `ask_user` to ask you something, `wait` to let up to 5 minutes pass while something is in progress (a check, a rollout), and `report_outcome` to end the run with a report. If it is turned on, there is also one for [exact file edits](#exact-file-edits).
 - Tool calls are made one at a time, and each may take up to 5 minutes. If one fails or is refused, the model gets the error and can react to it.
 - A model that stops without a report is reminded once. If it stops again, the run ends as `unreported`.
-- **View** on the alert page or the Delegations page shows everything about a delegation: its details, the report, and the whole conversation, which is stored. While it runs, you see what the model writes as it writes it, without the arguments of a tool call, which appear once they are complete. Tokens used are shown too, if the LLM API reports them.
+- The alert's page shows the report and what the agent did, step by step. **Full transcript** has everything about the delegation: its details, and the whole conversation, which is stored. While it runs, you see what the model writes as it writes it, without the arguments of a tool call, which appear once they are complete. Tokens used are shown too, if the LLM API reports them.
 - Turns are requested as a stream. If the LLM API doesn't support that, each appears once it is complete. The same goes for a reverse proxy that holds back server-sent events (`text/event-stream`): turn off its response buffering for `/api/delegations/`. nginx needs no setting.
-- You can cancel a delegation on its alert's page until it is finished. If the alert resolves, a delegation that is `pending` or `awaiting_input` is cancelled by itself, but one that is running goes on, and may still [ask you something](#approvals-and-questions).
+- You can stop the agent on the alert's page until the delegation is finished. If the alert resolves, a delegation that is `pending` or `awaiting_input` is cancelled by itself, but one that is running goes on, and may still [ask you something](#approvals-and-questions).
 
 <details>
-<summary>Screenshot of a finished delegation</summary>
+<summary>Screenshot of a transcript</summary>
 
-![A finished delegation: the conversation and the agent's report](.github/assets/delegation-detail.png)
+![The transcript of a finished delegation: its details, the report and the conversation](.github/assets/transcript.png)
 
 </details>
 
@@ -381,9 +381,9 @@ A report has a `summary`, and optionally the `root_cause`, `actions_taken` and a
 
 ## Approvals and questions
 
-A run waits for you when the agent calls a tool with the policy `ask`, or asks a question with `ask_user`. You get a high-priority notification, and answer in the conversation, which **Reply to the agent** on the alert page opens.
+A run waits for you when the agent calls a tool with the policy `ask`, or asks a question with `ask_user`. You get a high-priority notification, and answer in the inbox, on the alert's page or in the transcript.
 
-![A delegation that waits for a tool approval](.github/assets/approval.png)
+![An alert whose agent waits for a tool approval](.github/assets/approval.png)
 
 - **Approvals:** you see each call with its exact arguments, and approve or reject it. The model is told the reason you give for a rejection. If it asks for several at once, you decide on all of them together.
 - **Questions** are answered in free text or by picking from the given choices.
@@ -393,7 +393,7 @@ A run waits for you when the agent calls a tool with the policy `ask`, or asks a
 
 ### Yolo mode
 
-Yolo mode approves tool calls for you, so that a run doesn't wait. You can turn it on for a rule, for a manual delegation (the checkbox next to *Delegate now* on the alert page), or during a run with **Approve all remaining**, which also approves the calls it is waiting for.
+Yolo mode approves tool calls for you, so that a run doesn't wait. You can turn it on for a rule, for a manual delegation (*Approve tool calls automatically* on the alert's page), or during a run with **Approve all in this run**, which also approves the calls it is waiting for.
 
 - It only turns `ask` into `allow`. A tool with `deny` is still never called, nor is a call that the [rules by argument](#rules-by-argument) deny.
 - Questions still wait for you.

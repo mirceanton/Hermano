@@ -1,31 +1,18 @@
-import type { DelegationConversation } from "@hermano/shared"
-import type { ReactNode } from "react"
-import { Link } from "react-router"
-import { StatusBadge } from "@/components/status-badge"
+import type { Delegation } from "@hermano/shared"
+import { KeyValue, KeyValues } from "@/components/key-values"
 import { agentNameOf, formatDuration, formatExactTime, formatRelativeTime, formatTokens } from "@/lib/format"
-
-function Field({ label, title, children }: { label: string; title?: string; children: ReactNode }) {
-  return (
-    <div className="min-w-0">
-      <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="break-words" title={title}>
-        {children}
-      </dd>
-    </div>
-  )
-}
 
 function TimeField({ label, at }: { label: string; at: number | null }) {
   if (at == null) return null
   return (
-    <Field label={label} title={formatExactTime(at)}>
+    <KeyValue label={label} title={formatExactTime(at)}>
       {formatRelativeTime(at)}
-    </Field>
+    </KeyValue>
   )
 }
 
-/** What is known about a delegation besides its conversation: the alert, its status, what caused it, when it ran and what it used. */
-export function DelegationHeader({ conversation: { delegation, alertName, alertActive } }: { conversation: DelegationConversation }) {
+/** What is known about a run besides its conversation: what caused it, when it ran and what it used. */
+export function DelegationFacts({ delegation }: { delegation: Delegation }) {
   const { rule, delegatedAt, dispatchedAt, completedAt } = delegation
   const manual = rule.name === "manual"
   const matchers = Object.entries(rule.matchers ?? {})
@@ -34,45 +21,32 @@ export function DelegationHeader({ conversation: { delegation, alertName, alertA
   const tokens = formatTokens(delegation)
 
   return (
-    <header className="mb-6 rounded-xl border p-4">
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <h1 className="min-w-0 text-xl font-semibold break-words">{alertName}</h1>
-        <StatusBadge state={delegation.state} outcome={delegation.outcome} waitingForSlot={delegation.waitingForSlot} />
-        <Link to={`/alerts/${delegation.alertId}`} className="text-sm text-muted-foreground underline-offset-2 hover:underline">
-          View alert {alertActive ? "(active)" : "(resolved)"}
-        </Link>
-      </div>
-      <dl className="grid grid-cols-2 gap-3 text-sm sm:grid-cols-4">
-        <Field label="Rule" title={manual ? undefined : "As it was when this delegation was created. It may have been changed or deleted since."}>
-          {manual ? "Manual delegation" : rule.name}
-          {rule.basedOn && <span className="block text-xs text-muted-foreground">based on rule “{rule.basedOn}”</span>}
-        </Field>
-        {agent && <Field label={rule.agent ? "Agent" : "Profile"}>{agent}</Field>}
-        <TimeField label="Delegated" at={delegatedAt} />
-        <TimeField label="Started" at={dispatchedAt} />
-        <TimeField label="Finished" at={completedAt} />
-        {duration && <Field label="Duration">{duration}</Field>}
-        <Field label="Tool approvals">{delegation.yolo ? "Automatic (yolo mode)" : "Ask when needed"}</Field>
-        {delegation.runId && (
-          <Field label="Task ID">
-            <code className="text-xs break-all">{delegation.runId}</code>
-          </Field>
-        )}
-        {tokens && (
-          <div className="col-span-2">
-            <Field label="Tokens">{tokens}</Field>
-          </div>
-        )}
-      </dl>
+    <KeyValues>
+      <KeyValue label="Rule" title={manual ? undefined : "As it was when this run was created. It may have been changed or deleted since."}>
+        {manual ? "None, handed over by hand" : rule.name}
+        {rule.basedOn && <span className="block text-muted-foreground">with the settings of “{rule.basedOn}”</span>}
+      </KeyValue>
       {matchers.length > 0 && (
-        <div className="mt-3 flex flex-wrap gap-1.5">
-          {matchers.map(([k, v]) => (
-            <span key={k} className="max-w-full rounded-full bg-muted px-2 py-0.5 text-xs break-all text-muted-foreground">
-              {k}={v}
-            </span>
+        <KeyValue label="Conditions">
+          {matchers.map(([name, value]) => (
+            <code key={name} className="block font-mono text-[13px] wrap-anywhere">
+              {name}={value}
+            </code>
           ))}
-        </div>
+        </KeyValue>
       )}
-    </header>
+      {agent && <KeyValue label={rule.agent ? "Agent" : "Profile"}>{agent}</KeyValue>}
+      <TimeField label="Handed over" at={delegatedAt} />
+      <TimeField label="Started" at={dispatchedAt} />
+      <TimeField label="Finished" at={completedAt} />
+      {duration && <KeyValue label="Duration">{duration}</KeyValue>}
+      <KeyValue label="Tool calls">{delegation.yolo ? "Approved automatically" : "Ask when needed"}</KeyValue>
+      {tokens && <KeyValue label="Tokens">{tokens}</KeyValue>}
+      {delegation.runId && (
+        <KeyValue label="Task ID">
+          <code className="font-mono text-[13px] break-all">{delegation.runId}</code>
+        </KeyValue>
+      )}
+    </KeyValues>
   )
 }
