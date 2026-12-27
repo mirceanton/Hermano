@@ -31,6 +31,15 @@ mcpServers:
       clientSecret: ${STORAGE_MCP_SECRET}
       scope: mcp # optional
       audience: storage-mcp # optional
+  github:
+    url: http://github-mcp.example.internal:8080/mcp
+    bearerToken: ${GITHUB_MCP_TOKEN}
+    # Optional: lets the agent change a file by replacing exact text instead of
+    # sending the whole file. Names the server's tools to read and write it with,
+    # which must work like those of the GitHub MCP server.
+    fileEdits:
+      read: get_file_contents
+      write: create_or_update_file
   docs:
     url: http://docs-mcp.example.internal:8080/mcp # no authentication
 
@@ -64,6 +73,15 @@ profiles:
             - when: { kind: Pod, namespace: "dev-*" }
               policy: ask
       grafana: # no exceptions
+      github:
+        tools:
+          get_file_contents: allow
+          create_or_update_file: deny # no whole files
+        # The policy of exact edits, or rules about owner, repo, path, branch and
+        # message. Without it, that of create_or_update_file applies.
+        fileEdits:
+          - when: { owner: my-org, repo: home-ops, branch: "hermano/*" }
+            policy: allow
       docs:
         tools:
           search: allow

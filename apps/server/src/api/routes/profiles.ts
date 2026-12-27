@@ -4,7 +4,8 @@ import type { Config } from "../../config.js";
 import { listMcpTools } from "../../mcp/client.js";
 import { McpStatusChecker } from "../../mcp/status.js";
 import type { ProfilesConfig, ToolSetting } from "../../profiles/config.js";
-import { toolSetting } from "../../profiles/policy.js";
+import { editSetting, toolSetting } from "../../profiles/policy.js";
+import { editToolName } from "../../run/edit.js";
 
 /** How long the Profiles page waits for one MCP server before showing it as unreachable. */
 const DISCOVERY_TIMEOUT_MS = 10_000;
@@ -33,8 +34,10 @@ function toProfilesResponse(config: ProfilesConfig | null): ProfilesResponse {
 
 async function checkServer(config: ProfilesConfig, name: string, timeoutMs: number, log: FastifyBaseLogger): Promise<McpServerStatus> {
   const users = [...config.profiles.values()].filter((profile) => profile.mcpServers.has(name));
+  const server = config.mcpServers.get(name)!;
+  const { fileEdits } = server;
   try {
-    const { tools, omittedTools } = await listMcpTools(config.mcpServers.get(name)!, { timeoutMs, redact: config.redact, redactName: config.redactName });
+    const { tools, omittedTools } = await listMcpTools(server, { timeoutMs, redact: config.redact, redactName: config.redactName });
     return {
       status: "reachable",
       tools: tools.map((tool) => ({
@@ -44,6 +47,14 @@ async function checkServer(config: ProfilesConfig, name: string, timeoutMs: numb
         policies: Object.fromEntries(users.map((profile) => [profile.name, toResponseSetting(toolSetting(profile, name, tool.name))])),
       })),
       omittedTools,
+      ...(fileEdits && {
+        fileEdits: {
+          name: editToolName(name),
+          ...fileEdits,
+          missing: [fileEdits.read, fileEdits.write].filter((needed) => !tools.some((tool) => tool.name === needed)),
+          policies: Object.fromEntries(users.map((profile) => [profile.name, toResponseSetting(editSetting(profile, name, fileEdits))])),
+        },
+      }),
     };
   } catch (err) {
     const error = err instanceof Error ? err.message : String(err);

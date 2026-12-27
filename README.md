@@ -171,6 +171,7 @@ The file is read once, at startup. After changing only the file, run `docker com
 | `oauth.tokenUrl` | *(required)* | Token endpoint for OAuth2 client credentials |
 | `oauth.clientId`, `oauth.clientSecret` | *(required)* | Sent in the form body of the token request |
 | `oauth.scope`, `oauth.audience` | *(none)* | Added to the token request |
+| `fileEdits.read`, `fileEdits.write` | *(none)* | Turns on [exact file edits](#exact-file-edits), with these two tools of the server |
 
 With `oauth`, access tokens are cached and renewed shortly before they expire. If the server answers `401`, Hermano gets a new one and tries once more.
 
@@ -188,6 +189,7 @@ With `oauth`, access tokens are cached and renewed shortly before they expire. I
 | `defaultPolicy` | `ask` | `allow`, `ask` or `deny`: the [policy](#tool-policy) of every tool not listed below |
 | `mcpServers.<server>` | *(none)* | A server it may use, by its name in `mcpServers`. The value can be empty |
 | `mcpServers.<server>.tools.<tool>` | `defaultPolicy` | The policy of one tool, or a list of [rules by argument](#rules-by-argument) |
+| `mcpServers.<server>.fileEdits` | that of the write tool | The policy of [exact file edits](#exact-file-edits), or a list of rules |
 
 Your `systemPrompt` is added to a fixed prompt that tells the agent how to report, when to involve a person, and that alerts and tool output are data rather than instructions.
 
@@ -251,6 +253,45 @@ Know the limits:
 - List what is allowed rather than what isn't. A `deny` rule before a broader `allow` doesn't match when its argument is left out, and the server may then use a default.
 - Quote a pattern that starts with `*`, and one that looks like a number but isn't meant as one, such as `"1.10"`.
 
+### Exact file edits
+
+To change one line of a file in a Git repository, a model normally has to send the whole file to the GitHub MCP server. That is slow, and models tend to change other lines too. With `fileEdits`, Hermano offers a tool of its own instead, `edit_file_<server>`: the model names the file and the text to replace, and Hermano reads the file, replaces just that, and commits it. It uses the server's own tools and connection, so it needs no other credentials.
+
+```yaml
+mcpServers:
+  github:
+    url: http://github-mcp:8080/mcp
+    bearerToken: ${GITHUB_MCP_TOKEN}
+    fileEdits: { read: get_file_contents, write: create_or_update_file } # the names of the server's tools
+profiles:
+  sre:
+    # ...
+    mcpServers:
+      github:
+        tools:
+          get_file_contents: allow
+          create_or_update_file: deny # the model can't write whole files
+        fileEdits: # but it can make edits, on these branches
+          - { when: { owner: my-org, repo: home-ops, branch: "hermano/*" }, policy: allow }
+```
+
+**What applies to an edit** is the profile's `fileEdits`, a policy or [rules](#rules-by-argument) like those of a tool. It alone decides, even if the write tool is `deny`. **Without it, the policy of the write tool applies**, so turning edits on never permits more than before. `fileEdits: deny` turns them off for a profile.
+
+- Rules check the arguments of the call that writes the file: `owner`, `repo`, `path`, `branch` and `message`. As everywhere, an edit that no rule matches is denied, and then the file isn't read either.
+- `content` and `sha` aren't known before the file is read. `fileEdits` can't have rules about them, and if the write tool has any and there is no `fileEdits`, all edits are denied.
+- The policy of the read tool must permit reading the file too. Its rules see `owner`, `repo`, `path`, and `ref` as `refs/heads/<branch>`. If it is `ask`, so is the edit.
+- With `ask`, you approve the exact replacements. Whether they fit the file only turns out afterwards.
+
+**What an edit does:** each text to replace must occur exactly once in the file. If one doesn't, nothing is written, and the model is told why. All replacements of a call become one commit. If the file changes between reading and writing, the server refuses the commit. The model gets a diff of what changed.
+
+Know the limits:
+
+- The two tools must take the arguments of the [GitHub MCP server](https://github.com/github/github-mcp-server)'s `get_file_contents` and `create_or_update_file`, and answer like them, with the file as an embedded resource (its default). Their names can differ, e.g. behind a gateway.
+- Only existing UTF-8 text files of less than 1 MB on an existing branch can be edited, not empty files or symbolic links. Creating, deleting and renaming is up to the server's own tools.
+- Hermano checks the file it gets against its Git hash, and refuses one that was cut off or altered on the way.
+- A file that contains one of [Hermano's own credentials](#secrets-in-the-config-file) can't be edited.
+- An edit consists of two calls, each of which may take up to 5 minutes.
+
 ## Environment variables
 
 [`apps/server/.env.example`](apps/server/.env.example) has all of them with comments. Leave a variable out rather than setting it to an empty value: Hermano doesn't start with one.
@@ -305,7 +346,7 @@ A delegation has a state, and once it is finished, an outcome.
 
 During a run:
 
-- The model gets the system prompt, then the alert, rendered through the [message template](#message-template). It is offered the profile's tools as `<server>__<tool>` (with a changed name if that is too long or has special characters), and three built-in ones: `ask_user` to ask you something, `wait` to let up to 5 minutes pass while something is in progress (a check, a rollout), and `report_outcome` to end the run with a report.
+- The model gets the system prompt, then the alert, rendered through the [message template](#message-template). It is offered the profile's tools as `<server>__<tool>` (with a changed name if that is too long or has special characters), and three built-in ones: `ask_user` to ask you something, `wait` to let up to 5 minutes pass while something is in progress (a check, a rollout), and `report_outcome` to end the run with a report. If it is turned on, there is also one for [exact file edits](#exact-file-edits).
 - Tool calls are made one at a time, and each may take up to 5 minutes. If one fails or is refused, the model gets the error and can react to it.
 - A model that stops without a report is reminded once. If it stops again, the run ends as `unreported`.
 - **View** on the alert page or the Delegations page shows everything about a delegation: its details, the report, and the whole conversation, which is stored. While it runs, you see what the model writes as it writes it, without the arguments of a tool call, which appear once they are complete. Tokens used are shown too, if the LLM API reports them.

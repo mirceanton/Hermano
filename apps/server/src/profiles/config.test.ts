@@ -61,6 +61,10 @@ ${extra}`;
 /** A profile with this setting for the tool `t`. */
 const toolConfig = (setting: string) => profile(`    mcpServers: { kubernetes: { tools: { t: ${setting} } } }`);
 
+/** A profile with this policy for file edits. */
+const editConfig = (setting: string) =>
+  profile(`    mcpServers: { kubernetes: { fileEdits: ${setting} } }`).replace("url: http://k8s:8080/mcp", "url: http://k8s:8080/mcp, fileEdits: { read: r, write: w }");
+
 function server(fields: string): string {
   return `mcpServers:\n  k8s: { url: http://k8s/mcp, ${fields} }`;
 }
@@ -91,6 +95,7 @@ describe("parseProfilesConfig", () => {
         ["kubernetes", { pods_list: "allow", pods_exec: "deny" }],
         ["grafana", {}],
       ]),
+      fileEdits: new Map(),
     });
   });
 
@@ -158,6 +163,11 @@ describe("parseProfilesConfig", () => {
     ["a URL with credentials", server("").replace("http://k8s", "http://me:hunter2@k8s"), /mcpServers\.k8s\.url:.*credentials/],
     ["a padded name", 'mcpServers: { " k8s ": { url: http://k8s/mcp } }', /mcpServers\. k8s :.*spaces/],
     ["a padded tool name", profile('    mcpServers: { kubernetes: { tools: { " a": deny } } }'), /tools\. a:.*spaces/],
+    ["file edits without the tool to write with", server("fileEdits: { read: r }"), /k8s\.fileEdits\.write: /],
+    ["a policy for file edits on a server without them", profile("    mcpServers: { kubernetes: { fileEdits: allow } }"), /sre\.mcpServers\.kubernetes\.fileEdits: needs mcpServers\.kubernetes\.fileEdits/],
+    ["a rule for file edits about the content", editConfig("[{ when: { Content: a }, policy: deny }]"), /kubernetes\.fileEdits\.0: .*can't name content or sha/],
+    ["a rule for file edits about the SHA", editConfig("[{ when: { path: a, sha: b }, policy: allow }]"), /kubernetes\.fileEdits\.0: .*can't name content or sha/],
+    ["an unknown policy for file edits", editConfig("maybe"), /kubernetes\.fileEdits: must be allow, ask or deny, or a list of rules/],
     ["a reference in a key", "mcpServers:\n  ${LLM_API_KEY}: { url: http://k8s/mcp }", /mcpServers: \$\{LLM_API_KEY\}.*key/],
     ["an undefined alias", "llms: {}\nmcpServers: *nope", /invalid YAML.*line 2/],
     ["a context limit that is too small", profile("    contextLimit: 128"), /profiles\.sre\.contextLimit: must be at least 4000 tokens/],
@@ -184,9 +194,16 @@ describe("parseProfilesConfig", () => {
     });
   });
 
+  it("reads the tools for file edits, and the policy a profile has for them", () => {
+    const config = parseProfilesConfig(editConfig('[{ when: { owner: "${OWNER}", branch: "bot/*" }, policy: ask }]'), { OWNER: "me" });
+    expect(config.mcpServers.get("kubernetes")?.fileEdits).toEqual({ read: "r", write: "w" });
+    expect(config.profiles.get("sre")?.fileEdits).toEqual(new Map([["kubernetes", [{ when: { owner: "me", branch: "bot/*" }, shownWhen: { owner: "${OWNER}", branch: "bot/*" }, policy: "ask" }]]]));
+    expect(parseProfilesConfig(server("fileEdits: { read: r, write: w }"), {}).mcpServers.get("k8s")?.fileEdits).toEqual({ read: "r", write: "w" });
+  });
+
   it("accepts the example file", () => {
     const yaml = readFileSync(new URL("../../../../hermano.example.yaml", import.meta.url), "utf8");
-    const env = { LLM_API_KEY: "a", KUBERNETES_MCP_TOKEN: "b", GRAFANA_MCP_KEY: "c", STORAGE_MCP_SECRET: "d" };
+    const env = { LLM_API_KEY: "a", KUBERNETES_MCP_TOKEN: "b", GRAFANA_MCP_KEY: "c", STORAGE_MCP_SECRET: "d", GITHUB_MCP_TOKEN: "e" };
     expect(parseProfilesConfig(yaml, env).profiles.get("sre")?.mcpServers.get("kubernetes")?.resources_delete).toHaveLength(2);
   });
 

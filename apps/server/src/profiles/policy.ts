@@ -1,10 +1,21 @@
 import type { ToolPolicy } from "@hermano/shared";
-import type { ArgumentRule, ProfileConfig, ToolSetting } from "./config.js";
+import { foldCase, namesUnknownArgument, type ArgumentRule, type FileEditTools, type ProfileConfig, type ToolSetting } from "./config.js";
 
 /** What is configured for a tool: the profile's exception for it if there is one, otherwise the profile's default. */
 export function toolSetting(profile: ProfileConfig, serverName: string, toolName: string): ToolSetting {
   const exceptions = profile.mcpServers.get(serverName) ?? {};
   return Object.hasOwn(exceptions, toolName) ? exceptions[toolName]! : profile.defaultPolicy;
+}
+
+/**
+ * What is configured for exact edits of files on a server: the profile's own setting for them if there is
+ * one, otherwise that of the tool that writes the file. It applies to the arguments of the call of that tool.
+ * Rules that can't be checked before the file is read deny every edit, as does a file that can never be read.
+ */
+export function editSetting(profile: ProfileConfig, serverName: string, tools: FileEditTools): ToolSetting {
+  if (!isUsable(toolSetting(profile, serverName, tools.read))) return "deny";
+  const setting = profile.fileEdits.get(serverName) ?? toolSetting(profile, serverName, tools.write);
+  return typeof setting !== "string" && setting.some(({ when }) => namesUnknownArgument(when)) ? "deny" : setting;
 }
 
 /** Whether any call of a tool could be made, whatever its arguments. */
@@ -22,9 +33,6 @@ export function callPolicy(setting: ToolSetting, args: Record<string, unknown>):
   if (checked.some((name) => !names.has(name)) || new Set(checked.map(foldCase)).size < checked.length) return "deny";
   return setting.find((rule) => matchesRule(rule, args))?.policy ?? "deny";
 }
-
-/** Uppercase first, as that also turns the few letters into ASCII that only look different in lowercase, such as "ſ". */
-const foldCase = (name: string) => name.toUpperCase().toLowerCase();
 
 function matchesRule({ when }: ArgumentRule, args: Record<string, unknown>): boolean {
   const patterns = Object.entries(when);

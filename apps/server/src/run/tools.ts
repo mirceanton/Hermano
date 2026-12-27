@@ -3,8 +3,9 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { ChatCompletionFunctionTool } from "openai/resources/chat/completions";
 import { backoffDelay, sleep } from "../lib/backoff.js";
 import { connectMcpServer, McpServerError, type McpConnection } from "../mcp/client.js";
-import type { ArgumentRule, ProfileConfig, ProfilesConfig, ToolSetting } from "../profiles/config.js";
-import { argumentRefusal, callPolicy, isUsable, toolSetting } from "../profiles/policy.js";
+import type { ArgumentRule, FileEditTools, ProfileConfig, ProfilesConfig, ToolSetting } from "../profiles/config.js";
+import { argumentRefusal, callPolicy, editSetting, isUsable, toolSetting } from "../profiles/policy.js";
+import { commitOf, editDefinition, editedFile, editResult, editToolName, knownWriteArguments, parseFileEdit, readArguments, type FileEdit } from "./edit.js";
 
 /** Bounds connecting to an MCP server. Different ones are connected to at the same time. */
 const CONNECT_TIMEOUT_MS = 15_000;
@@ -68,6 +69,17 @@ interface Server {
   /** When the last attempt ended. */
   attemptedAt: number;
 }
+
+/** A server with the tools of it that files are edited with. */
+interface Editor {
+  server: Server;
+  tools: FileEditTools;
+}
+
+const hasEditTools = ({ server, tools }: Editor) => [tools.read, tools.write].every((name) => server.tools.some((tool) => tool.name === name));
+
+const NOT_ALLOWED = "this tool is not allowed by policy; it was not called";
+const INVALID_ARGUMENTS = "the arguments are not a valid JSON object";
 
 export function describeUnreachable(servers: ServerStatus[]): string {
   return servers.flatMap(({ name, error }) => (error === null ? [] : [`MCP server "${name}" is unreachable: ${error}`])).join("; ");
@@ -183,6 +195,8 @@ export class RunTools {
   /** Connects again to the servers that calls of these tools go to, where necessary. Must come before access(), which only knows the tools of servers that were reachable. */
   async reach(names: string[]): Promise<void> {
     const servers = names.flatMap((name) => {
+      const editor = this.findEditor(name);
+      if (editor) return isUsable(this.editSetting(editor)) ? [editor.server] : [];
       const found = this.find(name);
       return found && isUsable(this.setting(found)) ? [found.server] : [];
     });
@@ -209,20 +223,38 @@ export class RunTools {
     return null;
   }
 
+  /** The server that a name of Hermano's own tool for exact edits of files belongs to. Connected ones must have the tools it needs. */
+  private findEditor(name: string): Editor | null {
+    const server = this.servers.find((candidate) => editToolName(candidate.name) === name);
+    const editor = server && this.editor(server);
+    return editor && (!server.connection || hasEditTools(editor)) ? editor : null;
+  }
+
+  private editor(server: Server): Editor | null {
+    const tools = this.config.mcpServers.get(server.name)!.fileEdits;
+    return tools ? { server, tools } : null;
+  }
+
+  private editSetting({ server, tools }: Editor): ToolSetting {
+    return editSetting(this.profile, server.name, tools);
+  }
+
   private setting({ server, toolName }: { server: Server; toolName: string }): ToolSetting {
     return toolSetting(this.profile, server.name, toolName);
   }
 
   /** The tools to offer the model: all but those it could never use. */
   definitions(): ChatCompletionFunctionTool[] {
-    return this.servers.flatMap((server) =>
-      server.tools
+    return this.servers.flatMap((server) => {
+      const editor = this.editor(server);
+      const tools = server.tools
         .filter((tool) => isUsable(this.setting({ server, toolName: tool.name })))
         .map((tool) => ({
           type: "function" as const,
           function: { name: offeredToolName(server.name, tool.name), ...(tool.description && { description: tool.description }), parameters: tool.inputSchema },
-        })),
-    );
+        }));
+      return editor && hasEditTools(editor) && isUsable(this.editSetting(editor)) ? [...tools, editDefinition(server.name)] : tools;
+    });
   }
 
   /**
@@ -230,21 +262,60 @@ export class RunTools {
    * null if they aren't valid. Whatever the model was offered, this is where the policy is enforced.
    */
   access(name: string, args: Record<string, unknown> | null): ToolAccess {
+    const editor = this.findEditor(name);
+    if (editor) return this.accessEdit(name, editor, args);
     const found = this.find(name);
     if (!found) return { refused: `there is no tool named "${name}"` };
     const setting = this.setting(found);
-    if (!isUsable(setting)) return { refused: "this tool is not allowed by policy; it was not called" };
-    if (!args) return { refused: "the arguments are not a valid JSON object" };
+    if (!isUsable(setting)) return { refused: NOT_ALLOWED };
+    if (!args) return { refused: INVALID_ARGUMENTS };
     const policy = callPolicy(setting, args);
     if (policy === "deny") return { refused: argumentRefusal(setting as ArgumentRule[]) };
     if (!found.server.connection) return { refused: this.notCalled(found.server) };
-    return { needsApproval: policy !== "allow", call: (signal) => this.call(name, found, args, signal) };
+    return { needsApproval: policy !== "allow", call: (signal) => this.call(name, found.server, args, signal, (connection) => connection.callTool(found.toolName, args, signal)) };
   }
 
-  /** Makes a call, a second time only if it certainly didn't reach the server the first time. */
-  private async call(name: string, { server, toolName }: { server: Server; toolName: string }, args: Record<string, unknown>, signal: AbortSignal): Promise<string> {
+  /**
+   * access() for an edit. It is a call of the tool that writes the file, so the policy decides about the arguments of
+   * that call, and those of the call that reads the file first. The strictest of the two applies.
+   */
+  private accessEdit(name: string, editor: Editor, args: Record<string, unknown> | null): ToolAccess {
+    const setting = this.editSetting(editor);
+    if (!isUsable(setting)) return { refused: NOT_ALLOWED };
+    if (!args) return { refused: INVALID_ARGUMENTS };
+    const parsed = parseFileEdit(args);
+    if ("error" in parsed) return { refused: parsed.error };
+    const policy = callPolicy(setting, knownWriteArguments(parsed.edit));
+    if (policy === "deny") return { refused: argumentRefusal(setting as ArgumentRule[]) };
+    const readSetting = toolSetting(this.profile, editor.server.name, editor.tools.read);
+    const readPolicy = callPolicy(readSetting, readArguments(parsed.edit));
+    if (readPolicy === "deny") return { refused: `the file has to be read first, with ${JSON.stringify(readArguments(parsed.edit))}: ${argumentRefusal(readSetting as ArgumentRule[])}` };
+    if (!editor.server.connection) return { refused: this.notCalled(editor.server) };
+    return { needsApproval: policy === "ask" || readPolicy === "ask", call: (signal) => this.edit(name, editor, parsed.edit, args, signal) };
+  }
+
+  /** Reads a file, edits it and writes it back, if nothing speaks against any of it. Besides that server, only the lines around the changes go anywhere: into the result. */
+  private async edit(name: string, editor: Editor, edit: FileEdit, args: Record<string, unknown>, signal: AbortSignal): Promise<string> {
+    const { server, tools } = editor;
+    const failed = (what: string) => (err: unknown) => {
+      throw err instanceof McpServerError ? new McpServerError(`${what}: ${err.message}`) : err;
+    };
+    const file = await this.call(name, server, args, signal, async (connection) => {
+      const result = editedFile(await connection.readContent(tools.read, readArguments(edit), signal), edit, connection.clean);
+      if ("error" in result) throw new McpServerError(result.error);
+      return result;
+    }).catch(failed("nothing was written"));
+    const writeArguments = { ...knownWriteArguments(edit), content: file.after, sha: file.sha };
+    // Decided already, but only now with everything that is sent.
+    if (callPolicy(this.editSetting(editor), writeArguments) === "deny") throw new McpServerError(NOT_ALLOWED);
+    const answer = await this.call(name, server, args, signal, (connection) => connection.callTool(tools.write, writeArguments, signal)).catch(failed("writing the file failed"));
+    return editResult(edit, file, commitOf(answer));
+  }
+
+  /** Makes a call for the tool with this name, a second time only if it certainly didn't reach the server the first time. */
+  private async call<T>(name: string, server: Server, args: Record<string, unknown>, signal: AbortSignal, make: (connection: McpConnection) => Promise<T>): Promise<T> {
     try {
-      return await this.send(server, toolName, args, signal);
+      return await this.send(server, make);
     } catch (err) {
       if (!(err instanceof McpServerError && err.notSent)) throw err;
     }
@@ -254,16 +325,16 @@ export class RunTools {
     const access = this.access(name, args);
     if ("refused" in access) throw new McpServerError(access.refused);
     try {
-      return await this.send(server, toolName, args, signal);
+      return await this.send(server, make);
     } catch (err) {
       throw err instanceof McpServerError && err.notSent ? new McpServerError(this.notCalled(server, err.message)) : err;
     }
   }
 
-  private async send(server: Server, toolName: string, args: Record<string, unknown>, signal: AbortSignal): Promise<string> {
+  private async send<T>(server: Server, make: (connection: McpConnection) => Promise<T>): Promise<T> {
     const connection = server.connection!;
     try {
-      return await connection.callTool(toolName, args, signal);
+      return await make(connection);
     } catch (err) {
       if (err instanceof McpServerError && err.connectionLost) {
         server.connection = null;

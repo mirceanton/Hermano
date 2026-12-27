@@ -24,6 +24,14 @@ export interface McpServerConfig {
   /** The URL as written in the file, without its query: safe to show, as references aren't resolved. */
   displayUrl: string;
   auth: McpServerAuth;
+  /** The server's own tools that Hermano makes exact edits of files with (see run/edit.ts), if it is to offer that. */
+  fileEdits?: FileEditTools | undefined;
+}
+
+/** Names of an MCP server's tools that read and write a file, taking the arguments of the GitHub MCP server. */
+export interface FileEditTools {
+  read: string;
+  write: string;
 }
 
 /** A policy for the calls of a tool whose arguments match. */
@@ -50,6 +58,8 @@ export interface ProfileConfig {
   defaultPolicy: ToolPolicy;
   /** The MCP servers it uses, by name, each with the per-tool exceptions to defaultPolicy. */
   mcpServers: Map<string, Record<string, ToolSetting>>;
+  /** What applies to exact edits of files instead of the setting of the tool that writes them, by server (see editSetting). */
+  fileEdits: Map<string, ToolSetting>;
 }
 
 /** The parsed config file. Holds secrets: never log it or return it from the API. */
@@ -69,6 +79,12 @@ export interface ProfilesConfig {
 export function defaultProfileName(config: ProfilesConfig | null): string | null {
   return [...(config?.profiles.values() ?? [])].find((profile) => profile.isDefault)?.name ?? null;
 }
+
+/** Uppercase first, as that also turns the few letters into ASCII that only look different in lowercase, such as "ſ". */
+export const foldCase = (name: string) => name.toUpperCase().toLowerCase();
+
+/** Whether the conditions of a rule name an argument that an edit of a file only has once the file has been read. */
+export const namesUnknownArgument = (when: Record<string, string>) => Object.keys(when).some((name) => ["content", "sha"].includes(foldCase(name)));
 
 const DEFAULT_CONTEXT_LIMIT = 128_000;
 /** With less, there is hardly room for more than the base prompt and the built-in tools. */
@@ -107,7 +123,9 @@ const argumentRule = z.strictObject({
     .pipe(z.record(entryName, argumentPattern).refine((v) => Object.keys(v).length > 0, "add at least one argument")),
   policy: policySchema,
 });
-const toolSetting = z.union([z.enum(policySchema.options, "must be allow, ask or deny, or a list of rules"), z.array(argumentRule).min(1, "add at least one rule")]);
+const settingOf = <T extends z.ZodType<z.infer<typeof argumentRule>>>(rule: T) => z.union([z.enum(policySchema.options, "must be allow, ask or deny, or a list of rules"), z.array(rule).min(1, "add at least one rule")]);
+const toolSetting = settingOf(argumentRule);
+const editSetting = settingOf(argumentRule.refine(({ when }) => !namesUnknownArgument(when), "a rule for file edits can't name content or sha, which aren't known before the file is read"));
 
 const fileSchema = z.strictObject({
   llms: named(z.strictObject({ baseUrl: httpUrl, apiKey: headerValue.optional() })),
@@ -123,6 +141,7 @@ const fileSchema = z.strictObject({
         oauth: z
           .strictObject({ tokenUrl: httpUrl, clientId: text, clientSecret: text, scope: text.optional(), audience: text.optional() })
           .optional(),
+        fileEdits: z.strictObject({ read: text, write: text }).optional(),
       })
       .refine((v) => [v.bearerToken, v.headers, v.oauth].filter((auth) => auth !== undefined).length <= 1, "only one of bearerToken, headers and oauth can be set"),
   ),
@@ -136,9 +155,9 @@ const fileSchema = z.strictObject({
       defaultPolicy: policySchema.default("ask"),
       mcpServers: named(
         z
-          .strictObject({ tools: named(toolSetting) })
+          .strictObject({ tools: named(toolSetting), fileEdits: editSetting.optional() })
           .nullable()
-          .transform((v) => v?.tools ?? {}),
+          .transform((v) => v ?? { tools: {} }),
       ),
     }),
   ),
@@ -154,6 +173,8 @@ const MARKER = /\uE000\uE000([A-Za-z_][A-Za-z0-9_]*)\uE001/g;
 const markReferences = (yaml: string) => yaml.replace(REFERENCE, "\uE000\uE000$1\uE001");
 const unmarkReferences = (value: string) => value.replace(MARKER, "${$1}");
 
+/** A rule before its references are resolved. */
+type RawRule = { when: Record<string, unknown> };
 type Path = (string | number)[];
 /** Gets each string of a YAML tree with its path; a mapping's key comes with the path of that mapping. */
 type StringMapper = (value: string, path: Path, kind: "key" | "value") => string;
@@ -339,11 +360,12 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
 
   const raw = mapStrings(tree, unmarkReferences) as {
     mcpServers: Record<string, { url: string }>;
-    profiles: Record<string, { llm: string; mcpServers: Record<string, { tools: Record<string, { when: Record<string, unknown> }[]> }> }>;
+    profiles: Record<string, { llm: string; mcpServers: Record<string, { tools: Record<string, RawRule[]>; fileEdits: RawRule[] }> }>;
   };
   for (const [name, profile] of Object.entries(profiles)) {
     if (!Object.hasOwn(llms, profile.llm)) problems.push(`profiles.${name}.llm: no LLM named "${raw.profiles[name]!.llm}" is defined under llms`);
-    for (const server of Object.keys(profile.mcpServers)) {
+    for (const [server, { fileEdits }] of Object.entries(profile.mcpServers)) {
+      if (Object.hasOwn(mcpServers, server) && fileEdits && !mcpServers[server]!.fileEdits) problems.push(`profiles.${name}.mcpServers.${server}.fileEdits: needs mcpServers.${server}.fileEdits, which names the tools to read and write files with`);
       if (!Object.hasOwn(mcpServers, server)) problems.push(`profiles.${name}.mcpServers: no MCP server named "${server}" is defined under mcpServers`);
     }
   }
@@ -372,15 +394,14 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
   const byName = <T, U>(entries: Record<string, T>, build: (entry: T, name: string) => U) =>
     new Map(Object.entries(entries).map(([name, entry]) => [name, build(entry, name)]));
 
-  const withShown = (setting: z.infer<typeof toolSetting>, [profile, server, tool]: [string, string, string]): ToolSetting => {
+  const withShown = (setting: z.infer<typeof toolSetting>, written: RawRule[]): ToolSetting => {
     if (typeof setting === "string") return setting;
-    const written = raw.profiles[profile]!.mcpServers[server]!.tools[tool]!;
     return setting.map((rule, i) => ({ ...rule, shownWhen: Object.fromEntries(Object.keys(rule.when).map((argument) => [argument, redact(String(written[i]!.when[argument]))])) }));
   };
 
   return {
     llms: byName(llms, (llm, name) => ({ name, baseUrl: llm.baseUrl, apiKey: llm.apiKey })),
-    mcpServers: byName(mcpServers, ({ url, bearerToken, headers, oauth }, name) => ({
+    mcpServers: byName(mcpServers, ({ url, bearerToken, headers, oauth, fileEdits }, name) => ({
       name,
       url,
       displayUrl: raw.mcpServers[name]!.url.trim().replace(/[?#].*$/, ""),
@@ -391,12 +412,14 @@ export function parseProfilesConfig(yaml: string, env: NodeJS.ProcessEnv): Profi
           : oauth
             ? { type: "oauth", credentials: oauth }
             : { type: "none" },
+      fileEdits,
     })),
     profiles: byName(profiles, ({ default: isDefault, mcpServers: servers, ...profile }, name) => ({
       name,
       isDefault,
       ...profile,
-      mcpServers: byName(servers, (tools, server) => Object.fromEntries(Object.entries(tools).map(([tool, setting]) => [tool, withShown(setting, [name, server, tool])]))),
+      mcpServers: byName(servers, ({ tools }, server) => Object.fromEntries(Object.entries(tools).map(([tool, setting]) => [tool, withShown(setting, raw.profiles[name]!.mcpServers[server]!.tools[tool]!)]))),
+      fileEdits: new Map(Object.entries(servers).flatMap(([server, { fileEdits }]) => (fileEdits ? [[server, withShown(fileEdits, raw.profiles[name]!.mcpServers[server]!.fileEdits)]] : []))),
     })),
     redact,
     redactPartial,

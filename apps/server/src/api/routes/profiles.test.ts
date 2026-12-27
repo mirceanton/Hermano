@@ -130,6 +130,17 @@ describe("profile routes", () => {
     expect(profiles.body + JSON.stringify(status)).not.toContain("hidden-namespace");
   });
 
+  it("shows the tool for file edits with its policy in each profile, or which tools the server lacks for it", async () => {
+    const server = await startMcp();
+    const yaml = configFor(server.url)
+      .replace("bearerToken: ${MCP_TOKEN}", "bearerToken: ${MCP_TOKEN}, fileEdits: { read: pods_list, write: pods_exec }")
+      .replace("mcpServers: { kubernetes: }", 'mcpServers: { kubernetes: { fileEdits: [{ when: { branch: "bot/*" }, policy: ask }] } }');
+    const edits = { name: "edit_file_kubernetes", read: "pods_list", write: "pods_exec", missing: [], policies: { sre: "deny", trusting: [{ when: { branch: "bot/*" }, policy: "ask" }] } };
+
+    expect(await settledStatus(buildTestApp(yaml, ENV).app, "kubernetes")).toMatchObject({ fileEdits: edits });
+    expect(await settledStatus(buildTestApp(yaml.replace("write: pods_exec", "write: nope"), ENV).app, "kubernetes")).toMatchObject({ fileEdits: { missing: ["nope"] } });
+  });
+
   it("says which tools were left out because of a credential in a name", async () => {
     const server = await startMcp({ tools: [{ name: "exec_mcp-secret-value-1", inputSchema: { type: "object" } }] });
     const { app } = buildTestApp(configFor(server.url), { ...ENV, MCP_TOKEN: "mcp-secret-value-1" });

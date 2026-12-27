@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ToolPolicy } from "@hermano/shared";
-import { argumentRefusal, callPolicy, isUsable, toolSetting } from "./policy.js";
+import { argumentRefusal, callPolicy, editSetting, isUsable, toolSetting } from "./policy.js";
 import type { ArgumentRule, ProfileConfig } from "./config.js";
 
 const rule = (when: Record<string, string>, policy: ToolPolicy = "allow"): ArgumentRule => ({ when, shownWhen: when, policy });
@@ -112,6 +112,27 @@ describe("toolSetting", () => {
     const profile = { defaultPolicy: "allow", mcpServers: new Map([["k8s", { delete: rules }]]) } as unknown as ProfileConfig;
     expect(toolSetting(profile, "k8s", "delete")).toBe(rules);
     expect(toolSetting(profile, "k8s", "constructor")).toBe("allow");
+  });
+});
+
+describe("editSetting", () => {
+  const tools = { read: "get", write: "put" };
+  const setting = (settings: Record<string, unknown>, edits?: unknown, defaultPolicy: ToolPolicy = "allow") =>
+    editSetting({ defaultPolicy, mcpServers: new Map([["gh", settings]]), fileEdits: new Map(edits ? [["gh", edits]] : []) } as unknown as ProfileConfig, "gh", tools);
+
+  it("is the profile's own for file edits, otherwise that of the tool that writes", () => {
+    const rules = [rule({ branch: "bot/*" })];
+    expect(setting({ put: "deny" }, rules)).toBe(rules);
+    expect(setting({ put: "allow" }, "deny")).toBe("deny");
+    expect(setting({ put: rules })).toBe(rules);
+    expect(setting({ put: "deny" })).toBe("deny");
+    expect(setting({ get: "allow" }, undefined, "deny")).toBe("deny");
+  });
+
+  it("denies everything if the file can't be read, or a rule needs what is only known afterwards", () => {
+    expect(setting({ get: "deny" }, "allow")).toBe("deny");
+    expect(setting({ get: [rule({ path: "a" }, "deny")] }, "allow")).toBe("deny");
+    for (const name of ["content", "sha", "SHA", "\u017fha"]) expect(setting({ put: [rule({ branch: "bot/*" }), rule({ [name]: "x" }, "deny")] })).toBe("deny");
   });
 });
 

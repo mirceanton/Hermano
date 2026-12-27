@@ -3,6 +3,7 @@ import { Brain, LoaderCircle, Wrench } from "lucide-react"
 import { HitlRequestSummary } from "@/components/hitl-request"
 import { Json } from "@/components/json"
 import { SummaryMarkdown } from "@/components/summary-markdown"
+import { ToolArgs } from "@/components/tool-args"
 import { formatExactTime, formatRelativeTime } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
@@ -25,7 +26,7 @@ function Part({ part }: { part: ConversationPart }) {
           <div className="flex items-center gap-1 text-xs font-medium text-muted-foreground uppercase">
             <Wrench className="size-3" /> Tool call: <code className="normal-case">{part.name || "unknown"}</code>
           </div>
-          <Json value={part.args} exact />
+          <ToolArgs args={part.args} />
         </div>
       )
     case "tool_result":

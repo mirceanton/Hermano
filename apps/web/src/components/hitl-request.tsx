@@ -1,6 +1,6 @@
 import { escapeDeceptive, escapeDeceptiveProse, type HitlQuestion, type HitlRequest, type HitlSignIn, type HitlTool, type SignInRequestPart } from "@hermano/shared"
 import { ExternalLink, KeyRound, ShieldQuestion } from "lucide-react"
-import { Json } from "@/components/json"
+import { ToolArgs } from "@/components/tool-args"
 
 /** The link an MCP server asked to open to sign in, with the server that asked. Only found in old conversations. */
 export function SignInLink({ signIn }: { signIn: HitlSignIn }) {
@@ -22,7 +22,7 @@ export function ToolCallSummary({ tool }: { tool: HitlTool }) {
       <div className="text-sm font-medium">
         <code className="break-all">{escapeDeceptive(tool.name) || "unknown tool"}</code>
       </div>
-      <Json value={tool.args} exact />
+      <ToolArgs args={tool.args} />
       {tool.signIn && <SignInLink signIn={tool.signIn} />}
     </div>
   )

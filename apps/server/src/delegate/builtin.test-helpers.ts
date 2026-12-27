@@ -105,7 +105,7 @@ export function stubPushover(): URLSearchParams[] {
 export interface SetupOptions {
   /** The database file, for an app that is stopped and started again; one in memory by default. */
   databasePath?: string;
-  servers?: Record<string, { url: string; auth?: string; tools?: string }>;
+  servers?: Record<string, { url: string; auth?: string; tools?: string; fileEdits?: string }>;
   defaultPolicy?: string;
   env?: Record<string, string>;
   secrets?: Record<string, string>;
@@ -129,7 +129,7 @@ profiles:
     systemPrompt: ${profile.systemPrompt ?? "You look after a homelab."}
     ${profile.contextLimit ? `contextLimit: ${profile.contextLimit}` : ""}
     defaultPolicy: ${defaultPolicy}
-    mcpServers: {${entries.map(([name, { tools }]) => `"${name}": { tools: { ${tools ?? ""} } }`).join(", ")}}
+    mcpServers: {${entries.map(([name, { tools, fileEdits }]) => `"${name}": { tools: { ${tools ?? ""} }, ${fileEdits ? `fileEdits: ${fileEdits}` : ""} }`).join(", ")}}
 `;
   const config: Config = {
     ...loadConfig({ HERMANO_DATABASE_PATH: "/data/hermano.sqlite3", ...env }),

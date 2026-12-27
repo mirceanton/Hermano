@@ -108,8 +108,21 @@ export interface OmittedTool {
   reason: "name" | "parameter";
 }
 
+/** Hermano's own tool for exact edits of files, for a server that the config file sets it up for. */
+export interface FileEditsSummary {
+  /** The name the model is offered it under. */
+  name: string;
+  /** The server's tools it uses. */
+  read: string;
+  write: string;
+  /** Those of the two that the server doesn't offer. Without them there are no edits. */
+  missing: string[];
+  /** The policy that applies to edits in each profile using the server, by profile name. */
+  policies: Record<string, ToolPolicySetting>;
+}
+
 /** Whether an MCP server can be reached right now, and the tools it offers. While "checking", ask again shortly. */
-export type McpServerStatus = { status: "checking" } | { status: "reachable"; tools: McpToolSummary[]; omittedTools: OmittedTool[] } | { status: "unreachable"; error: string };
+export type McpServerStatus = { status: "checking" } | { status: "reachable"; tools: McpToolSummary[]; omittedTools: OmittedTool[]; fileEdits?: FileEditsSummary } | { status: "unreachable"; error: string };
 
 export interface AlertTrigger {
   id: number;
