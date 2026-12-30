@@ -80,10 +80,10 @@ importers:
         version: 1.10.0(@types/react@19.3.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
       '@fontsource-variable/jetbrains-mono':
         specifier: ^6.0.0
-        version: 6.0.0
+        version: 6.0.1
       '@fontsource-variable/public-sans':
         specifier: ^6.0.0
-        version: 6.0.0
+        version: 6.0.1
       '@hermano/shared':
         specifier: workspace:*
         version: link:../../packages/shared
@@ -823,11 +823,11 @@ packages:
   '@floating-ui/utils@0.2.12':
     resolution: {integrity: sha512-HpCo8tmWzLVad5s2d19EhAz5zqrrQ6s69qd6moPMQvkOuSwDT1YgRfWSVuc4ennqrgv3OHppiOGMQ7oC13yIww==}
 
-  '@fontsource-variable/jetbrains-mono@6.0.0':
-    resolution: {integrity: sha512-AT+eaG6UbSPcSRfaavnNI7qQMYWUW8lZEOM88VXM5LnTjCyIcLEkQvq8SK2/tvMpSUnBB3m40Ac6WoqhVR4eXg==}
+  '@fontsource-variable/jetbrains-mono@6.0.1':
+    resolution: {integrity: sha512-pEUszzkFWBr/FrxImOcZTdfCiTFD1iZZzgQUfz78UpTJdCBpvJvixxseHjzBzlwPRW31JtKlJ8xT7jCurnUqOg==}
 
-  '@fontsource-variable/public-sans@6.0.0':
-    resolution: {integrity: sha512-5G+7BS+mDoOMOZycpelFS2Q9K0sSOyS67Gurt6yg8aZi94zMfwxhoh1VPQCoEdRjrGpVzWBZhefovgE5bViOLA==}
+  '@fontsource-variable/public-sans@6.0.1':
+    resolution: {integrity: sha512-6A2JiIdb8PaBqPjeM024fi8WpLzuFtsXfydsGz3uUqZe59GdS+i1AWE3pBrCPwB7v6IvvY8d7vaAA35u47VvcQ==}
 
   '@hono/node-server@2.1.13':
     resolution: {integrity: sha512-/GunSCimhJKMmv3jREzs5qk1DlWxjETtyxlqsQBSEsG7LUUeVpD2VEwrDsCqU4jdedRodnhJpOHW/64iugnQiw==}
@@ -3919,9 +3919,9 @@ snapshots:
 
   '@floating-ui/utils@0.2.12': {}
 
-  '@fontsource-variable/jetbrains-mono@6.0.0': {}
+  '@fontsource-variable/jetbrains-mono@6.0.1': {}
 
-  '@fontsource-variable/public-sans@6.0.0': {}
+  '@fontsource-variable/public-sans@6.0.1': {}
 
   '@hono/node-server@2.1.13(hono@4.13.27)':
     dependencies:
